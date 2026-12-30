@@ -9,7 +9,9 @@ The server implements both incremental delivery formats in use and picks one fro
 | `multipart/mixed;deferSpec=20220824` | Legacy, as Apollo Router writes it |
 | `multipart/mixed` alone | Legacy: urql sends this |
 
-The code on this page has not been run against Relay or Apollo Client.
+CI runs the Apollo Client 4 and Relay code on this page against a server built from this
+library (`interop/`), with Apollo Client 4.3.12 and relay-runtime 21.0.1. Apollo Client 3 is not
+tested.
 
 ## Apollo Client
 
