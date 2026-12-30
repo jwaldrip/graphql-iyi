@@ -346,6 +346,33 @@ test "a reserved stream refuses what it cannot run" do
   end
 end
 
+test "a reserved stream holds at most max_operations at once" do
+  bus = PubSub(String).new
+  engine = GraphqlIyi::Engine.build(query: Query.new, mutation: Mutation.new, subscription: Subscription.new(bus))
+  streams = Streams.new(2, 0, 2)
+  socket = IyiSocket.listen("127.0.0.1", 0)
+  url = "http://127.0.0.1:#{socket.local_port}"
+  group do |g|
+    g.spawn do
+      Server.serve(socket) do |request|
+        streams.answer(engine, request) { |r| NoContext.new }
+      end
+    end
+    token = reserve(url)
+    group do |inner|
+      open(inner, "GET", url + "/events?token=#{token}", {"Accept" => "text/event-stream"})
+      assert_eq "202 ", submit(url, token, "1", posts("a"))
+      assert_eq "202 ", submit(url, token, "2", posts("b"))
+      assert_eq %(429 {"errors":[{"message":"The stream has too many operations.","extensions":{"code":"BAD_REQUEST"}}]}), submit(url, token, "3", posts("c"))
+      assert_eq "200 ", withdraw(url, token, "1")
+      assert_eq "202 ", submit(url, token, "3", posts("c"))
+      settle(bus, "c", 1)
+      inner.cancel_children
+    end
+    g.cancel_children
+  end
+end
+
 # --- the client ----------------------------------------------------------------------------------
 
 def ask(client : SSETransport, request : Request) : String

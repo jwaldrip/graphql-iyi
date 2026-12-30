@@ -11,6 +11,7 @@ import execution::{Source, Later, Call}
 import pubsub::{PubSub}
 import ws
 import ws::{WSOptions, WSTransport}
+import http/options::{HTTPOptions}
 import wire::{Context, NoContext, Request, Payload, GraphQLError, Incremental, Service, Sink, stream}
 
 class Query
@@ -26,6 +27,14 @@ class Query
     info.async do
       sleep(20)
       "late"
+    end
+  end
+
+  @[Field]
+  def slower(info : Call) : Later(String)
+    info.async do
+      sleep(1000)
+      "later"
     end
   end
 end
@@ -430,6 +439,135 @@ test "a panic ends its operation or socket, not the server, and keeps the text i
     assert_eq %({"id":"1","type":"complete"}), hear(client)
     client.close
     g.cancel_children
+  end
+end
+
+# --- who may open a socket, and how much it may run ---------------------------------------------
+
+# A server that says which cookie its context block was given.
+def cookied(options : WSOptions, &use : String, Channel(String) -> Nil) : Nil
+  engine = GraphqlIyi::Engine.build(query: Query.new)
+  socket = IyiSocket.listen("127.0.0.1", 0)
+  url = "ws://127.0.0.1:#{socket.local_port}/ws"
+  seen = Channel(String).new(8)
+  group do |g|
+    g.spawn do
+      Server.serve(socket) do |request|
+        GraphqlIyi::Ws.upgrade(engine, request, options) do |r, init|
+          seen.send("cookie #{r.header("Cookie")}") if seen.send_ready?
+          NoContext.new
+        end
+      end
+    end
+    use.call(url, seen)
+    g.cancel_children
+  end
+  nil
+end
+
+# What the server did with an upgrade from *origin* carrying a cookie.
+def knock(url : String, seen : Channel(String), origin : String?) : String
+  headers = {"Cookie" => "s=1"}
+  if o = origin
+    headers["Origin"] = o
+  end
+  got = WebSocket.connect(url, headers, ["graphql-transport-ws"])
+  return "refused " + got.message unless got.is_a?(WebSocket)
+  say(got, %({"type":"connection_init"}))
+  assert_eq %({"type":"connection_ack"}), hear(got)
+  got.close
+  cookie = seen.receive
+  cookie.is_a?(String) ? cookie : "nothing"
+end
+
+test "an upgrade is refused for another site's page, by the list Http.answer has" do
+  cookied(quiet) do |url, seen|
+    assert_eq "cookie s=1", knock(url, seen, nil)
+    assert_eq "cookie s=1", knock(url, seen, "http://" + url.split("/")[2])
+    assert knock(url, seen, "https://evil.example").includes?("403")
+  end
+  listed = HTTPOptions.new(origins: ["https://app.example"], credentials: true)
+  cookied(WSOptions.new(ping_ms: 0, cors: listed)) do |url, seen|
+    assert_eq "cookie s=1", knock(url, seen, "https://app.example")
+    assert knock(url, seen, "https://evil.example").includes?("403")
+  end
+  cookied(WSOptions.new(ping_ms: 0, cors: HTTPOptions.new(origins: ["*"]))) do |url, seen|
+    assert_eq "cookie ", knock(url, seen, "https://evil.example")
+  end
+end
+
+def crowded(id : String, most : Int32) : String
+  %({"id":"#{id}","type":"error","payload":[{"message":"This socket is running #{most} operations already.","extensions":{"code":"BAD_REQUEST"}}]})
+end
+
+test "a socket runs at most max_operations at once, and stays open" do
+  served(WSOptions.new(ping_ms: 0, max_operations: 2)) do |url, bus|
+    socket = greeted(url)
+    watch(socket, "1", "a")
+    watch(socket, "2", "b")
+    settle(bus, "a", 1)
+    settle(bus, "b", 1)
+    watch(socket, "3", "c")
+    assert_eq crowded("3", 2), hear(socket)
+    assert_eq 0, bus.subscribers("c")
+    say(socket, %({"id":"1","type":"complete"}))
+    settle(bus, "a", 0)
+    watch(socket, "3", "c")
+    settle(bus, "c", 1)
+    nothing_more(socket)
+    socket.close
+  end
+end
+
+test "operations stopped but still running count against the socket" do
+  served(WSOptions.new(ping_ms: 0, max_operations: 2)) do |url, bus|
+    socket = greeted(url)
+    i = 1
+    while i <= 4
+      subscribe(socket, "#{i}", "{ slower }")
+      say(socket, %({"id":"#{i}","type":"complete"}))
+      i += 1
+    end
+    subscribe(socket, "5", "{ hello }")
+    assert_eq crowded("5", 2), hear(socket)
+    socket.close
+  end
+end
+
+test "a client that does not read has its operation stopped, not queued without end" do
+  served(quiet) do |url, bus|
+    group do |g|
+      client = WSTransport.connect(g, url, max_unread: 3)
+      raise client.text unless client.is_a?(WSTransport)
+      heard = [] of String
+      g.spawn(unit: :same) do
+        stream(client, posts("a")) do |p|
+          heard << p.to_any.to_json
+          # The first is read slowly; the rest arrive meanwhile.
+          sleep(200) if heard.size == 1
+          true
+        end
+        heard << "over"
+        nil
+      end
+      settle(bus, "a", 1)
+      bus.publish("a", "0")
+      reach(heard, 1)
+      i = 1
+      while i <= 10
+        bus.publish("a", "#{i}")
+        sleep(5)
+        i += 1
+      end
+      settle(bus, "a", 0)
+      reach(heard, 6)
+      assert_eq %({"data":{"posts":"0"}} {"data":{"posts":"1"}} {"data":{"posts":"2"}} {"data":{"posts":"3"}}), heard[0, 4].join(" ")
+      assert_eq %({"errors":[{"message":"The operation was stopped: 3 payloads were waiting to be read.","extensions":{"code":"NETWORK_ERROR"}}]}), heard[4]
+      assert_eq "over", heard[5]
+      # The socket is still good.
+      assert_eq %({"data":{"hello":"hello, you"}}), ask(client, Request.new("{ hello }"))
+      client.close
+    end
   end
 end
 

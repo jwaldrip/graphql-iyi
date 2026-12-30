@@ -22,7 +22,13 @@ def distinct_answer(service : Service, request : ::Std::Http::Request, heartbeat
   r = incoming(request)
   return r if r.is_a?(Response)
   r.context = context.call(request)
-  r.incremental = wanted(request)
+  respond(service, r, request.header("Accept"), heartbeat_ms)
+end
+
+# The event stream that answers a request already read and given its context;
+# *accept* is the request's `Accept`, which may ask for the Legacy shape.
+pub def respond(service : Service, r : Request, accept : String?, heartbeat_ms : Int32 = 12000) : Response
+  r.incremental = wanted(accept)
   Response.stream(200, stream_headers) do |writer|
     distinct(service, r, Events.new(writer), heartbeat_ms)
   end
@@ -64,9 +70,8 @@ def refused(status : Int32, message : String, code : String = "BAD_REQUEST", hea
 end
 
 # The Legacy shape of @defer and @stream for a reader that asks for it, else V2.
-def wanted(request : ::Std::Http::Request) : Incremental
-  accept = request.header("Accept") || ""
-  accept.includes?("deferSpec=20220824") ? Incremental::Legacy : Incremental::V2
+def wanted(accept : String?) : Incremental
+  accept && accept.includes?("deferSpec=20220824") ? Incremental::Legacy : Incremental::V2
 end
 
 # A browser may post a `text/plain` body across origins without asking first; JSON it may not.
@@ -256,11 +261,11 @@ def evict(held : Hash(String, Reservation)) : Bool
   true
 end
 
-def accept_job(held : Hash(String, Reservation), token : String, job : Job) : Int32
+def accept_job(held : Hash(String, Reservation), token : String, job : Job, most : Int32) : Int32
   r = held[token]?
   return 404 unless r
   return 409 if r.ops.has_key?(job.id)
-  return 429 unless r.jobs.send_ready?
+  return 429 unless r.ops.size < most && r.jobs.send_ready?
   r.seq += 1
   r.ops[job.id] = r.seq
   r.jobs.send(job.numbered(r.seq))
@@ -303,9 +308,10 @@ end
 # graphql-sse, single connection: the reservations a server holds. Share; one per process.
 # `PUT` reserves a stream, `GET` opens it, `POST` runs an operation whose results go to it, and
 # `DELETE ?operationId=` stops one. A request with no token is served as `answer` serves it.
-# At *capacity* the oldest reservation nobody opened makes room.
+# At *capacity* the oldest reservation nobody opened makes room. A stream holds
+# at most *max_operations* operations at once; one more is refused with 429.
 pub class Streams
-  def initialize(@capacity : Int32 = 10000, @heartbeat_ms : Int32 = 12000)
+  def initialize(@capacity : Int32 = 10000, @heartbeat_ms : Int32 = 12000, @max_operations : Int32 = 100)
     @held = Mutex(Hash(String, Reservation)).new { {} of String => Reservation }
   end
 
@@ -342,7 +348,7 @@ pub class Streams
     status = @held.get { |h| (r = h[token]?) ? (r.open ? 409 : 200) : 404 }
     return refused(404, "Stream not found.") if status == 404
     return refused(409, "The stream is already open.") unless status == 200
-    legacy = wanted(request).legacy?
+    legacy = wanted(request.header("Accept")).legacy?
     Response.stream(200, stream_headers) do |writer|
       events = Events.new(writer)
       events.legacy = legacy
@@ -421,7 +427,7 @@ pub class Streams
     request = op.request
     request.context = context.call(http)
     # The stream's reader or the operation's sender may ask for Legacy.
-    request.incremental = events.legacy || wanted(http).legacy? ? Incremental::Legacy : Incremental::V2
+    request.incremental = events.legacy || wanted(http.header("Accept")).legacy? ? Incremental::Legacy : Incremental::V2
     return unless op.live
     encoder = Encoder.new(request.incremental)
     sink = BlockSink.new(->(p : Payload) { deliver(jobs, events, encoder, p, job.id, op) })
@@ -462,12 +468,13 @@ pub class Streams
     checked = request_of(h)
     return refused(400, checked.text) if checked.is_a?(GraphQLError)
     job = Job.new(id, 0, false, request.method, request.path, request.query, headers_text(request.headers), text, request.remote_address)
-    status = @held.get { |held| accept_job(held, token, job) }
+    most = @max_operations
+    status = @held.get { |held| accept_job(held, token, job, most) }
     case status
     when 202 then Response.new(202, "")
     when 404 then refused(404, "Stream not found.")
     when 409 then refused(409, "Operation with ID already exists.")
-    else          refused(429, "The stream has too many operations waiting.")
+    else          refused(429, "The stream has too many operations.")
     end
   end
 

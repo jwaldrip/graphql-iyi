@@ -1,0 +1,153 @@
+module http/upload
+
+import std/http
+import std/http::{Part}
+import std/json::{JSON, Any}
+import std/socket::{SocketError}
+import std/text
+import http/options::{HTTPOptions}
+import wire::{Request, UploadFile, GraphQLError}
+import ws::{request_of}
+
+# The server side of the graphql-multipart-request-spec: `operations`, then
+# `map`, then the files. Each file is held in `Request#uploads` under its part's
+# name, which takes the place of the `null` the map points at. Files are read
+# into memory, at most `max_uploads` of them, `max_upload_size` bytes each.
+
+# The request a multipart body describes, or the requests of a batch when
+# `operations` is an array (with `max_batch`). A refusal for size says the limit
+# it passed in `extensions.limit`.
+pub def read(request : ::Std::Http::Request, options : HTTPOptions) : Request | Array(Request) | GraphQLError
+  parts = request.multipart
+  return bad("The body must be multipart/form-data with a boundary.") unless parts
+
+  operations = json_part(parts.next_part, "operations", options)!
+  made = [] of Request
+  list = operations.as_a?
+  if list
+    return bad("A batch of #{list.size} operations is not served.") if list.empty? || list.size > options.max_batch
+    list.each do |item|
+      h = item.as_h?
+      return bad("Each operation must be an object.") unless h
+      made << request_of(h)!
+      nil
+    end
+  else
+    h = operations.as_h?
+    return bad("\"operations\" must be an object.") unless h
+    made << request_of(h)!
+  end
+
+  map = json_part(parts.next_part, "map", options)!.as_h?
+  return bad("\"map\" must be an object.") unless map
+  return bad("More than #{options.max_uploads} files.") if map.size > options.max_uploads
+  # Which operations each file belongs to.
+  owners = {} of String => Array(Int32)
+  map.each do |token, paths|
+    steps = paths.as_a?
+    return bad("\"map\" must give each file a list of paths.") if steps.nil? || steps.empty?
+    at = [] of Int32
+    steps.each do |path|
+      text = path.as_s?
+      found = text ? place(made, list != nil, text, token) : nil
+      return bad("A \"map\" path must name a null in \"variables\".") unless found
+      at << found
+      nil
+    end
+    owners[token] = at
+    nil
+  end
+
+  while true
+    part = parts.next_part
+    break if part.nil?
+    return bad(part.message) unless part.is_a?(Part)
+    name = part.name
+    at = name ? owners[name]? : nil
+    return bad("A part that \"map\" does not name.") if name.nil? || at.nil?
+    return bad("The file \"#{name}\" is sent twice.") if made[at[0]].uploads.has_key?(name)
+    content = text_of(part, options.max_upload_size)!
+    file = UploadFile.new(part.filename || "", part.content_type || "application/octet-stream", content)
+    at.each do |i|
+      made[i].uploads[name] = file
+      nil
+    end
+  end
+  owners.each do |token, at|
+    return bad("\"map\" names a file that was not sent.") unless made[at[0]].uploads.has_key?(token)
+    nil
+  end
+  list ? made : made[0]
+end
+
+# The next part, which must be *name* and hold JSON.
+# Not `field`: in a consumer's build that name is the DSL's macro.
+def json_part(part : Part | Nil | Cancelled | SocketError | ::Std::Http::HTTPError, name : String, options : HTTPOptions) : Any | GraphQLError
+  return bad("The multipart body ends before \"#{name}\".") if part.nil?
+  return bad(part.message) unless part.is_a?(Part)
+  return bad("The parts must be \"operations\", \"map\", then the files.") unless part.name == name
+  text = text_of(part, options.max_body)!
+  JSON.parse?(text) || bad("\"#{name}\" must be JSON.")
+end
+
+def text_of(part : Part, limit : Int32) : String | GraphQLError
+  got = part.read_all(limit.to_i64)
+  return got if got.is_a?(String)
+  if got.is_a?(::Std::Http::HTTPError) && got.status == 413
+    return GraphQLError.new("A part is over #{limit} bytes.", "BAD_REQUEST", extensions: {"limit" => Any.new(limit.to_i64)})
+  end
+  bad(got.message)
+end
+
+def bad(message : String) : GraphQLError
+  GraphQLError.new(message, "BAD_REQUEST")
+end
+
+# Puts *token* where *path* finds a null in one operation's variables, and says
+# which operation; nil when it finds none. A batch's paths start with the index.
+def place(requests : Array(Request), batch : Bool, path : String, token : String) : Int32?
+  steps = path.split('.')
+  index = 0
+  if batch
+    found = steps.empty? ? nil : position(steps[0], requests.size)
+    return nil unless found
+    index = found
+    steps.shift
+  end
+  return nil unless steps.size > 1 && steps[0] == "variables"
+  variables = requests[index].variables
+  child = variables[steps[1]]?
+  return nil unless child
+  if steps.size == 2
+    return nil unless child.raw.nil?
+    variables[steps[1]] = Any.new(token)
+    return index
+  end
+  set(child, steps, 2, token) ? index : nil
+end
+
+def set(node : Any, steps : Array(String), at : Int32, token : String) : Bool
+  last = at == steps.size - 1
+  if h = node.as_h?
+    child = h[steps[at]]?
+    return false unless child
+    return set(child, steps, at + 1, token) unless last
+    return false unless child.raw.nil?
+    h[steps[at]] = Any.new(token)
+    return true
+  end
+  items = node.as_a?
+  return false unless items
+  i = position(steps[at], items.size)
+  return false unless i
+  return set(items[i], steps, at + 1, token) unless last
+  return false unless items[i].raw.nil?
+  items[i] = Any.new(token)
+  true
+end
+
+# *text* as an index into a list of *size*.
+def position(text : String, size : Int32) : Int32?
+  i = text.to_i64?
+  i && i >= 0 && i < size ? i.to_i32 : nil
+end

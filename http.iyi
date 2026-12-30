@@ -12,7 +12,11 @@ import language
 import cache
 import sse
 import encoding::{Encoder, Decoder}
+import http/explorer
+import http/guard
 import http/options::{HTTPOptions}
+import http/upload
+import ws::{request_of}
 import wire::{Service, Shape, Sink, BlockSink, Request, Payload, Context, GraphQLError, Incremental, stream}
 
 # Both sides of GraphQL over HTTP: `answer` serves a Service, and
@@ -41,26 +45,48 @@ struct Offer
 end
 
 # Answers one HTTP request: a GraphQL request by `GET` or `POST`, answered the
-# way `Accept` asks. `@defer`, `@stream` and subscription responses are written
-# as they are produced. The block makes the request's context, or answers a
-# Response (a 401, a redirect) that is sent as it is.
+# way `Accept` asks, a batch of them, a multipart upload, or a CORS preflight.
+# `@defer`, `@stream` and subscription responses are written as they are
+# produced. The block makes the request's context, once for each operation of a
+# batch, or answers a Response (a 401, a redirect) that is sent as it is, with
+# the CORS headers added.
 pub def answer(service : Service, request : ::Std::Http::Request, options : HTTPOptions = HTTPOptions.new, &context : ::Std::Http::Request -> Context | Response) : Response
+  got = route(service, request, options, context)
+  ::GraphqlIyi::Http::Guard.headers(request, options).each do |name, value|
+    if name == "Vary" && (held = got.headers["Vary"]?)
+      got.headers["Vary"] = held + ", " + value
+    else
+      got.headers[name] = value unless got.headers.has_key?(name)
+    end
+    nil
+  end
+  got
+end
+
+def route(service : Service, request : ::Std::Http::Request, options : HTTPOptions, context : Proc(::Std::Http::Request, Context | Response)) : Response
   offers = accepted(request.header("Accept"))
   plain = negotiate(offers, [Reply::GraphQL, Reply::Json]) || Reply::Json
+  # A browser's own navigation sends no header a guard could ask for, and runs nothing.
+  return explorer(request.path) if options.explorer && request.method == "GET" && browsing?(offers)
+  if refused = ::GraphqlIyi::Http::Guard.refuse(request, options)
+    return refused
+  end
   r = read_request(request, options, plain)
   return r if r.is_a?(Response)
+  return batch(service, request, r, offers, context) if r.is_a?(Array(Request))
   c = context.call(request)
   return c if c.is_a?(Response)
   r.context = c
 
-  # The content type is chosen before anything runs.
+  # The content type is chosen before anything runs. A query or a mutation is an
+  # event stream only for a caller that takes nothing else: urql names
+  # `text/event-stream` on every query it sends.
   shape = service.shape(r)
-  rows = case shape
-         when Shape::Incremental then [Reply::V2, Reply::Legacy, Reply::Mixed, Reply::Sse, Reply::GraphQL, Reply::Json]
-         when Shape::Events      then [Reply::Apollo, Reply::Sse]
-         else                         [Reply::Sse, Reply::GraphQL, Reply::Json]
-         end
-  reply = negotiate(offers, rows)
+  reply = case shape
+          when Shape::Events      then negotiate(offers, [Reply::Apollo, Reply::Sse])
+          when Shape::Incremental then negotiate(offers, [Reply::V2, Reply::Legacy, Reply::Mixed, Reply::GraphQL, Reply::Json]) || negotiate(offers, [Reply::Sse])
+          else                         negotiate(offers, [Reply::GraphQL, Reply::Json]) || negotiate(offers, [Reply::Sse])
+          end
   # A response that streams has sent its status before the service can refuse a GET.
   if r.read_only && reply != Reply::Sse && (shape.events? || (shape.incremental? && !query?(r)))
     return refusal(plain, 405, "Only queries may run over GET.", "METHOD_NOT_ALLOWED", {"Allow" => "POST"})
@@ -77,34 +103,102 @@ pub def answer(service : Service, request : ::Std::Http::Request, options : HTTP
   when Reply::Apollo
     events(service, r, options.heartbeat_ms)
   when Reply::Sse
-    held = r.context
-    got = ::GraphqlIyi::Sse.answer(service, request) { |x| held }
-    got.headers["Vary"] = "Accept"
-    got
+    ::GraphqlIyi::Sse.respond(service, r, request.header("Accept"), options.heartbeat_ms)
   else
     single(service, r, reply)
   end
 end
 
+def explorer(path : String) : Response
+  headers = {"Content-Type" => "text/html; charset=utf-8", "Vary" => "Accept", "X-Frame-Options" => "DENY"}
+  Response.new(200, ::GraphqlIyi::Http::Explorer.page(path), headers)
+end
+
+# Whether `Accept` asks for a page before it asks for JSON.
+def browsing?(offers : Array(Offer)) : Bool
+  html = named(offers, "text/html")
+  return false unless html && html > 0.0
+  html >= (named(offers, "application/json") || 0.0)
+end
+
+# Runs a batch's operations one after another, each with its own context, and
+# answers their results in order. `@defer` and `@stream` run inline, and a
+# subscription is refused.
+def batch(service : Service, request : ::Std::Http::Request, operations : Array(Request), offers : Array(Offer), context : Proc(::Std::Http::Request, Context | Response)) : Response
+  reply = negotiate(offers, [Reply::Json, Reply::GraphQL])
+  return refusal(Reply::Json, 406, "A batch is answered as application/json.", "BAD_REQUEST") unless reply
+  # Every context is made before anything runs, so a refusal refuses the whole batch.
+  i = 0
+  while i < operations.size
+    c = context.call(request)
+    return c if c.is_a?(Response)
+    operations[i].context = c
+    i += 1
+  end
+  results = [] of Any
+  operations.each do |r|
+    results << result_of(service, r)
+    nil
+  end
+  json(200, Any.new(results), reply)
+end
+
+def result_of(service : Service, r : Request) : Any
+  if service.shape(r).events?
+    return Payload.new(errors: [GraphQLError.new("A batch cannot hold a subscription.", "BAD_REQUEST")]).to_any
+  end
+  got = [] of Payload
+  stream(service, r) do |p|
+    got << p
+    false
+  end
+  return Payload.new(errors: [GraphQLError.new("Internal server error.", "INTERNAL_SERVER_ERROR")]).to_any if got.empty?
+  ::GraphqlIyi::Cache.take(got[0])
+  got[0].to_any
+end
+
 # ---- reading the request --------------------------------------------------
 
-def read_request(request : ::Std::Http::Request, options : HTTPOptions, plain : Reply) : Request | Response
+# The operation a request carries, the operations of a batch, or the response
+# that refuses it.
+def read_request(request : ::Std::Http::Request, options : HTTPOptions, plain : Reply) : Request | Array(Request) | Response
   r = case request.method
       when "GET" then from_url(request.query)
       when "POST"
-        return refusal(plain, 415, "The content type must be application/json.", "BAD_REQUEST") unless json?(request.header("Content-Type"))
-        text = request.body
-        return refusal(plain, 413, "The body is over #{options.max_body} bytes.", "BAD_REQUEST") if text.bytesize > options.max_body
-        from_body(text)
+        type = request.header("Content-Type")
+        if options.max_uploads > 0 && form?(type)
+          ::GraphqlIyi::Http::Upload.read(request, options)
+        else
+          return refusal(plain, 415, "The content type must be application/json.", "BAD_REQUEST") unless json?(type)
+          text = request.body
+          return refusal(plain, 413, "The body is over #{options.max_body} bytes.", "BAD_REQUEST") if text.bytesize > options.max_body
+          from_body(text, options.max_batch)
+        end
       else
         return refusal(plain, 405, "Only GET and POST are served.", "METHOD_NOT_ALLOWED", {"Allow" => "GET, POST"})
       end
-  return refusal(plain, 400, r.text, "BAD_REQUEST") if r.is_a?(GraphQLError)
-  unless r.query || r.document_id || r.extensions.has_key?("persistedQuery")
-    return refusal(plain, 400, "Must provide query string.", "BAD_REQUEST")
+  if r.is_a?(GraphQLError)
+    extensions = r.extensions
+    status = extensions && extensions.has_key?("limit") ? 413 : 400
+    return json(status, Payload.new(errors: [r]).to_any, plain)
   end
+  if r.is_a?(Array(Request))
+    return refusal(plain, 400, "Must provide query string.", "BAD_REQUEST") unless r.all? { |one| asks?(one) }
+    return r
+  end
+  return refusal(plain, 400, "Must provide query string.", "BAD_REQUEST") unless asks?(r)
   r.read_only = request.method == "GET"
   r
+end
+
+# Whether a request names something to run.
+def asks?(r : Request) : Bool
+  !r.query.nil? || !r.document_id.nil? || r.extensions.has_key?("persistedQuery")
+end
+
+def form?(content_type : String?) : Bool
+  parsed = content_type ? MIME.parse?(content_type) : nil
+  parsed ? parsed[0] == "multipart/form-data" : false
 end
 
 def json?(content_type : String?) : Bool
@@ -114,11 +208,24 @@ def json?(content_type : String?) : Bool
   charset.nil? || charset.downcase == "utf-8"
 end
 
-def from_body(text : String) : Request | GraphQLError
+# The operation a JSON body holds, or with `max_batch` the operations of an array.
+def from_body(text : String, max_batch : Int32) : Request | Array(Request) | GraphQLError
   parsed = JSON.parse?(text)
+  list = parsed && max_batch > 0 ? parsed.as_a? : nil
+  if list
+    return GraphQLError.new("A batch holds 1 to #{max_batch} operations.", "BAD_REQUEST") if list.empty? || list.size > max_batch
+    made = [] of Request
+    list.each do |item|
+      h = item.as_h?
+      return GraphQLError.new("Each operation of a batch must be an object.", "BAD_REQUEST") unless h
+      made << request_of(h)!
+      nil
+    end
+    return made
+  end
   h = parsed ? parsed.as_h? : nil
-  return GraphQLError.new("The body must be a JSON object.") unless h
-  describe(h)
+  return GraphQLError.new("The body must be a JSON object.", "BAD_REQUEST") unless h
+  request_of(h)
 end
 
 # A GET's parameters as the object a POST would have sent.
@@ -140,31 +247,7 @@ def from_url(query : String?) : Request | GraphQLError
     end
     nil
   end
-  describe(h)
-end
-
-# The request a JSON object describes, or why it describes none.
-def describe(h : Hash(String, Any)) : Request | GraphQLError
-  r = Request.new
-  r.query = member(h, "query")!
-  r.operation_name = member(h, "operationName")!
-  r.document_id = member(h, "documentId")! || member(h, "doc_id")! || member(h, "id")!
-  r.variables = object(h, "variables")!
-  r.extensions = object(h, "extensions")!
-  r
-end
-
-# An optional string: absent and null are the same.
-def member(h : Hash(String, Any), name : String) : String? | GraphQLError
-  v = h[name]?
-  return nil if v.nil? || v.raw.nil?
-  v.as_s? || GraphQLError.new("\"#{name}\" must be a string.")
-end
-
-def object(h : Hash(String, Any), name : String) : Hash(String, Any) | GraphQLError
-  v = h[name]?
-  return {} of String => Any if v.nil? || v.raw.nil?
-  v.as_h? || GraphQLError.new("\"#{name}\" must be an object.")
+  request_of(h)
 end
 
 # Whether the operation a streaming answer would run is a query.

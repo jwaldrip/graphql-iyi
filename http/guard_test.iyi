@@ -1,0 +1,198 @@
+module http/guard_test
+
+import std/http
+import std/http::{Server, HTTP, Response}
+import std/socket::{IyiSocket}
+import std/text
+import dsl::*
+import engine
+import http
+import http/guard
+import http/options::{HTTPOptions}
+import wire::{NoContext}
+
+class Query
+  graphql_type
+  @[Field]
+  def hello : String
+    "hello"
+  end
+end
+
+class Mutation
+  graphql_type
+
+  # Says so each time it runs.
+  def initialize(@ran : Channel(Int32))
+  end
+
+  @[Field]
+  def bump : Int32
+    @ran.send(1) if @ran.send_ready?
+    1
+  end
+end
+
+APP  = "https://app.example"
+EVIL = "https://evil.example"
+BUMP = %({"query":"mutation { bump }"})
+
+def served(options : HTTPOptions, &use : String, Channel(Int32) -> Nil) : Nil
+  ran = Channel(Int32).new(64)
+  engine = GraphqlIyi::Engine.build(query: Query.new, mutation: Mutation.new(ran))
+  socket = IyiSocket.listen("127.0.0.1", 0)
+  url = "http://127.0.0.1:#{socket.local_port}/graphql"
+  group do |g|
+    g.spawn do
+      Server.serve(socket) do |request|
+        GraphqlIyi::Http.answer(engine, request, options) do |r|
+          r.header("Authorization") == "bad" ? Response.new(401, "who?") : NoContext.new
+        end
+      end
+    end
+    use.call(url, ran)
+    g.cancel_children
+  end
+  nil
+end
+
+def listed : HTTPOptions
+  HTTPOptions.new(origins: [APP], credentials: true)
+end
+
+def send(method : String, url : String, headers : Hash(String, String), body : String = "") : Response
+  got = HTTP.request(method, url, headers, body)
+  got.is_a?(Response) ? got : Response.new(599, got.message)
+end
+
+def times(ran : Channel(Int32)) : Int32
+  n = 0
+  while ran.receive_ready?
+    ran.receive
+    n += 1
+  end
+  n
+end
+
+def cors(a : Response) : String
+  "#{a.header("Access-Control-Allow-Origin")} #{a.header("Access-Control-Allow-Credentials")} #{a.header("Vary")}"
+end
+
+test "a cross-origin simple POST that would run a mutation is refused, and nothing runs" do
+  served(listed) do |url, ran|
+    ["text/plain;charset=UTF-8", "application/x-www-form-urlencoded", "multipart/form-data; boundary=b", "nonsense"].each do |type|
+      a = send("POST", url, {"Origin" => EVIL, "Content-Type" => type}, BUMP)
+      assert_eq 400, a.status
+      nil
+    end
+    a = send("POST", url, {"Origin" => EVIL}, BUMP)
+    assert_eq %(400 {"errors":[{"message":"A web page can send this request without asking: send it as application/json, or add the GraphQL-Require-Preflight header.","extensions":{"code":"BAD_REQUEST"}}]}), "#{a.status} #{a.body}"
+    assert_eq "  Accept, Origin", cors(a)
+    assert_eq 0, times(ran)
+    # JSON across origins is preflighted by the browser, which gets no leave.
+    ok = send("POST", url, {"Origin" => APP, "Content-Type" => "application/json"}, BUMP)
+    assert_eq %(200 {"data":{"bump":1}}), "#{ok.status} #{ok.body}"
+    assert_eq "#{APP} true Accept, Origin", cors(ok)
+    assert_eq 1, times(ran)
+  end
+end
+
+test "a GET needs a header that makes a browser ask, unless require_preflight is off" do
+  served(HTTPOptions.new) do |url, ran|
+    query = url + "?query=%7Bhello%7D"
+    assert_eq 400, send("GET", query, {} of String => String).status
+    ["GraphQL-Require-Preflight", "Apollo-Require-Preflight", "X-Apollo-Operation-Name"].each do |name|
+      a = send("GET", query, {name => "1"})
+      assert_eq %(200 {"data":{"hello":"hello"}}), "#{a.status} #{a.body}"
+      nil
+    end
+    assert_eq 400, send("GET", query, {"Apollo-Require-Preflight" => " "}).status
+    # An event stream is a GET like any other.
+    assert_eq 400, send("GET", query, {"Accept" => "text/event-stream"}).status
+    put = send("PUT", url, {} of String => String)
+    assert_eq 405, put.status
+  end
+  served(HTTPOptions.new(require_preflight: false)) do |url, ran|
+    a = send("GET", url + "?query=%7Bhello%7D", {} of String => String)
+    assert_eq 200, a.status
+    # Still no mutation by GET.
+    b = send("GET", url + "?query=mutation%7Bbump%7D", {} of String => String)
+    assert_eq 405, b.status
+    assert_eq 0, times(ran)
+  end
+end
+
+test "a preflight gives leave to a listed origin only" do
+  served(listed) do |url, ran|
+    asked = {"Origin" => APP, "Access-Control-Request-Method" => "POST", "Access-Control-Request-Headers" => "content-type,authorization"}
+    a = send("OPTIONS", url, asked)
+    assert_eq 204, a.status
+    assert_eq "#{APP} true Origin", cors(a)
+    assert_eq "GET, POST", a.header("Access-Control-Allow-Methods")
+    assert_eq "content-type,authorization", a.header("Access-Control-Allow-Headers")
+    assert_eq "600", a.header("Access-Control-Max-Age")
+    b = send("OPTIONS", url, {"Origin" => EVIL, "Access-Control-Request-Method" => "POST"})
+    assert_eq 204, b.status
+    assert_eq "  Origin", cors(b)
+    assert_eq nil, b.header("Access-Control-Allow-Methods")
+  end
+end
+
+test "no origins means no CORS headers, and * is answered only without credentials" do
+  json = {"Origin" => EVIL, "Content-Type" => "application/json"}
+  served(HTTPOptions.new) do |url, ran|
+    assert_eq "  Accept", cors(send("POST", url, json, BUMP))
+    assert_eq "  ", cors(send("OPTIONS", url, {"Origin" => EVIL}))
+  end
+  served(HTTPOptions.new(origins: ["*"])) do |url, ran|
+    assert_eq "*  Accept, Origin", cors(send("POST", url, json, BUMP))
+  end
+  served(HTTPOptions.new(origins: ["*", APP], credentials: true)) do |url, ran|
+    assert_eq "  Accept, Origin", cors(send("POST", url, json, BUMP))
+    assert_eq "#{APP} true Accept, Origin", cors(send("POST", url, {"Origin" => APP, "Content-Type" => "application/json"}, BUMP))
+  end
+end
+
+test "a response from the context block can be read by the page too" do
+  served(listed) do |url, ran|
+    a = send("POST", url, {"Origin" => APP, "Content-Type" => "application/json", "Authorization" => "bad"}, BUMP)
+    assert_eq "401 who?", "#{a.status} #{a.body}"
+    assert_eq "#{APP} true Origin", cors(a)
+  end
+end
+
+def upgrade(headers : Hash(String, String)) : ::Std::Http::Request
+  ::Std::Http::Request.new("GET", "/ws", nil, headers, "")
+end
+
+# What the context block of an upgrade would see of the cookie, or that it is refused.
+def seen(headers : Hash(String, String), options : HTTPOptions) : String
+  got = GraphqlIyi::Http::Guard.socket(upgrade(headers), options)
+  got ? "#{got.header("Cookie")}|#{got.header("Authorization")}|#{got.header("Host")}" : "refused"
+end
+
+def socket_headers(origin : String?) : Hash(String, String)
+  headers = {"Host" => "api.example:4000", "Cookie" => "s=1", "authorization" => "Basic eA=="}
+  if o = origin
+    headers["Origin"] = o
+  end
+  headers
+end
+
+test "a WebSocket is admitted by Origin, and keeps its cookies only where CORS would send them" do
+  whole = "s=1|Basic eA==|api.example:4000"
+  bare = "||api.example:4000"
+  none = HTTPOptions.new
+  # No Origin is not a web page; the server's own pages are its own.
+  assert_eq whole, seen(socket_headers(nil), none)
+  assert_eq whole, seen(socket_headers("https://api.example:4000"), none)
+  assert_eq whole, seen(socket_headers("http://API.example:4000"), none)
+  assert_eq "refused", seen(socket_headers("https://api.example"), none)
+  assert_eq "refused", seen(socket_headers(EVIL), none)
+  assert_eq "refused", seen(socket_headers("null"), none)
+  assert_eq whole, seen(socket_headers(APP), listed)
+  assert_eq bare, seen(socket_headers(APP), HTTPOptions.new(origins: [APP]))
+  assert_eq "refused", seen(socket_headers(EVIL), listed)
+  assert_eq bare, seen(socket_headers(EVIL), HTTPOptions.new(origins: ["*"]))
+  assert_eq "refused", seen(socket_headers(EVIL), HTTPOptions.new(origins: ["*"], credentials: true))
+end

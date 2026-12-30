@@ -1,0 +1,39 @@
+module http/explorer
+
+import std/json::{Any}
+import std/text
+
+# GraphiQL, served by `Http.answer` to a browser when `explorer` is set. The page
+# loads React and GraphiQL from jsDelivr at exact versions, and a browser refuses
+# any file whose bytes do not match its integrity hash. It runs queries,
+# mutations, `@defer` and `@stream`; not subscriptions.
+
+# The page for a GraphQL endpoint at *path* on the same server.
+pub def page(path : String) : String
+  # Inside a script element, so a "<" may not be written as itself.
+  url = Any.new(path).to_json.gsub('<', "\\u003c")
+  <<-HTML
+  <!doctype html>
+  <html lang="en">
+  <head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex">
+  <title>GraphiQL</title>
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/graphiql@3.9.0/graphiql.min.css" integrity="sha384-QMux00XgRtwRLSYIY3kw2rj1ovk5AuuliAchk+HSQbqdbGFnz9GYuqIlOqxhwCE2" crossorigin="anonymous">
+  <style>body, #graphiql { height: 100vh; margin: 0; overflow: hidden; }</style>
+  </head>
+  <body>
+  <div id="graphiql">Loading GraphiQL...</div>
+  <script src="https://cdn.jsdelivr.net/npm/react@18.3.1/umd/react.production.min.js" integrity="sha384-DGyLxAyjq0f9SPpVevD6IgztCFlnMF6oW/XQGmfe+IsZ8TqEiDrcHkMLKI6fiB/Z" crossorigin="anonymous"></script>
+  <script src="https://cdn.jsdelivr.net/npm/react-dom@18.3.1/umd/react-dom.production.min.js" integrity="sha384-gTGxhz21lVGYNMcdJOyq01Edg0jhn/c22nsx0kyqP0TxaV5WVdsSH1fSDUf5YJj1" crossorigin="anonymous"></script>
+  <script src="https://cdn.jsdelivr.net/npm/graphiql@3.9.0/graphiql.min.js" integrity="sha384-8NGfVj4CVlqHajlZj+bPJT4thxPMHMJYn7DWK2CvtopLd02E7qsPHazniBYvVjOO" crossorigin="anonymous"></script>
+  <script>
+  // GraphiQL merges the path-based incremental format, so it asks for that one.
+  const fetcher = GraphiQL.createFetcher({ url: #{url}, headers: { accept: "multipart/mixed;deferSpec=20220824, application/json" } });
+  ReactDOM.createRoot(document.getElementById("graphiql")).render(React.createElement(GraphiQL, { fetcher }));
+  </script>
+  </body>
+  </html>
+  HTML
+end

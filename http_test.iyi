@@ -187,8 +187,9 @@ def post(url : String, body : String, accept : String? = nil, type : String? = "
   send("POST", url, headers, body)
 end
 
+# A GET as a client that may preflight sends it; http/guard_test.iyi holds the refusals.
 def get(url : String, params : String, accept : String? = nil) : Answer
-  headers = {} of String => String
+  headers = {"GraphQL-Require-Preflight" => "1"}
   if a = accept
     headers["Accept"] = a
   end
@@ -270,9 +271,13 @@ test "graphql-http 2C94 MUST accept POST requests" do
 end
 
 test "graphql-http 9ABE SHOULD respond with 4xx status code if content-type is not supplied on POST requests" do
-  assert_eq 415, audited(TYPENAME, nil, nil).status
+  # The CSRF guard answers first: either could have come from any web page.
+  assert_eq 400, audited(TYPENAME, nil, nil).status
   # What a fetch sends for a string body with no header of its own.
-  assert_eq 415, audited(TYPENAME, nil, "text/plain;charset=UTF-8").status
+  assert_eq 400, audited(TYPENAME, nil, "text/plain;charset=UTF-8").status
+  served do |url|
+    assert_eq 415, send("POST", url, {"Content-Type" => "text/plain", "GraphQL-Require-Preflight" => "1"}, TYPENAME).status
+  end
 end
 
 test "graphql-http 03D4 MUST accept application/json POST requests" do
@@ -481,6 +486,82 @@ test "a deeply nested query from the network does not take the server down" do
     assert_eq 400, post(url, "{\"query\":\"{ hello }\",\"variables\":{\"a\":#{nest}}}").status
     assert_eq 400, get(url, "query=%7Bhello%7D&variables=#{"%5B" * 3000}#{"%5D" * 3000}").status
     assert_eq %({"data":{"hello":"hello, x"}}), post(url, query("{ hello(name: \"x\") }")).body
+  end
+end
+
+# ---- batches ---------------------------------------------------------------
+
+test "a batch answers each operation in order, with its own context" do
+  seen = Channel(String).new(8)
+  serving(build(Channel(Int32).new(16)), seen, HTTPOptions.new(max_batch: 4)) do |url|
+    a = post(url, "[#{query("{ hello }")},#{query("mutation { bump }")},#{query("{ nope }")},#{query("subscription { count }")}]")
+    assert_eq 200, a.status
+    assert_eq "application/json; charset=utf-8", a.type
+    assert a.body.starts_with?("[{\"data\":{\"hello\":\"hello, world\"}},{\"data\":{\"bump\":1}},{\"errors\":[{\"message\":\"Cannot query field")
+    assert a.body.ends_with?(%({"errors":[{"message":"A batch cannot hold a subscription.","extensions":{"code":"BAD_REQUEST"}}]}]))
+    # Pieces cannot be told apart in a batch, so @defer runs inline.
+    b = post(url, "[#{query(QUICK)}]", V2 + ", application/json")
+    assert_eq %(200 [{"data":{"hello":"hello, world","slow":"done"}}]), "#{b.status} #{b.body}"
+    typed = post(url, "[#{query("{ price }")}]", RESPONSE_JSON)
+    assert_eq "application/graphql-response+json; charset=utf-8", typed.type
+    assert_eq nil, typed.cache
+    assert_eq %([{"data":{"price":7}}]), typed.body
+    assert_eq 406, post(url, "[#{query("{ hello }")}]", "text/event-stream").status
+    denied = send("POST", url, {"Content-Type" => "application/json", "Authorization" => "bad"}, "[#{TYPENAME}]")
+    assert_eq "401 who?", "#{denied.status} #{denied.body}"
+  end
+end
+
+test "a batch that is too long, empty, malformed or not served is 400" do
+  served do |url|
+    assert_eq 400, post(url, "[#{TYPENAME}]").status
+  end
+  serving(build(Channel(Int32).new(1)), Channel(String).new(8), HTTPOptions.new(max_batch: 2)) do |url|
+    assert_eq 200, post(url, "[#{TYPENAME},#{TYPENAME}]").status
+    ["[#{TYPENAME},#{TYPENAME},#{TYPENAME}]", "[]", "[1]", "[#{TYPENAME},{}]", "[#{TYPENAME},{\"query\":1}]"].each do |body|
+      assert_eq 400, post(url, body).status
+      nil
+    end
+  end
+end
+
+# What urql sends with every query and mutation.
+URQL = "application/graphql-response+json, application/graphql+json, application/json, text/event-stream, multipart/mixed"
+
+test "a query or mutation is an event stream only when the caller takes nothing else" do
+  served do |url|
+    typed = "200 application/graphql-response+json; charset=utf-8"
+    single = "200 application/json; charset=utf-8"
+    stream_type = "200 text/event-stream"
+    assert_eq typed, chosen(url, "{ hello }", URQL)
+    assert_eq typed, chosen(url, "mutation { bump }", URQL)
+    assert_eq "200 multipart/mixed; boundary=\"-\"", chosen(url, QUICK, URQL)
+    assert_eq single, chosen(url, "{ hello }", "text/event-stream, application/json")
+    assert_eq single, chosen(url, "{ hello }", "text/event-stream, */*;q=0.5")
+    assert_eq single, chosen(url, QUICK, "text/event-stream, application/json")
+    assert_eq stream_type, chosen(url, "{ hello }", "text/event-stream")
+    assert_eq stream_type, chosen(url, "{ hello }", "text/event-stream, application/json;q=0")
+    assert_eq stream_type, chosen(url, "subscription { count }", "text/event-stream, application/json")
+  end
+end
+
+test "an event stream over Http.answer keeps the server's heartbeat" do
+  closed = Channel(Int32).new(16)
+  serving(build(closed), Channel(String).new(8), HTTPOptions.new(heartbeat_ms: 30)) do |url|
+    headers = {"Content-Type" => "application/json", "Accept" => "text/event-stream"}
+    got = HTTP.open("POST", url, headers, query("subscription { ticks }"), timeout_ms: 2000) do |response|
+      text = ""
+      # One comment opens the stream; the rest are the heartbeat.
+      while text.split(":\n").size < 4
+        piece = response.body_io.read
+        break unless piece.is_a?(String) && piece.bytesize > 0
+        text += piece
+      end
+      text
+    end
+    assert got.is_a?(String)
+    assert got.to_s.split(":\n").size >= 4
+    assert_eq 2, reported(closed)
   end
 end
 
