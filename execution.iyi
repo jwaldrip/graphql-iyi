@@ -1390,7 +1390,7 @@ pub class Exec
       return
     end
     child = Slot.new(slot, key, d.type, slot.work, hash: map, owner: type)
-    args = Coercion.arguments(@schema, d.args, g.node.arguments, @variables)
+    args = Coercion.arguments(@schema, d.args, g.node.arguments, @variables, d.args.empty? ? "" : type + "." + name)
     if args.is_a?(GraphQLError)
       fail(child, g, args)
       return
