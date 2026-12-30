@@ -117,6 +117,36 @@ jobs:
           echo "$got"
           test "$got" = '{"data":{"hello":"hello, ada"}}'
 
+  # Each probes/bad program must fail to build with the message in its .err.
+  compile-errors:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: jwaldrip/stoop@v0
+        with:
+          scope: compile-errors
+          identity-env: IYI_VERSION
+      # Not wrapped: it installs the toolchain, which a skip would skip.
+      - name: Install iyi
+        shell: bash
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/iyilang/iyi/master/install.sh | IYI_PREFIX="$HOME/.iyi" sh
+          echo "$HOME/.iyi/bin" >> "$GITHUB_PATH"
+      - working-directory: probes
+        shell: stoop sh {0}
+        run: |
+          for program in bad/*.iyi; do
+            echo "== $program"
+            if out=$(iyi build "$program" -o "$RUNNER_TEMP/bad" 2>&1); then
+              echo "it built, and it must not"
+              exit 1
+            fi
+            case "$out" in
+              *"$(cat "${program%.iyi}.err")"*) ;;
+              *) echo "$out"; exit 1 ;;
+            esac
+          done
+
   probes:
     runs-on: ubuntu-24.04
     steps:

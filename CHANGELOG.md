@@ -5,3 +5,6 @@
 - The thin path: classes marked `graphql_type` build an engine, `Http.answer` serves `POST application/json`, `HTTPTransport` and the typed client ask it, and the parser reads operations with variables, aliases, arguments, nested selections and literal values.
 - `encoding`: `Encoder` and `Decoder` for incremental delivery V2 (`incrementalSpec=v0.2`) and Legacy (`deferSpec=20220824`); `Assembler` now applies entries for ids announced in the same payload.
 - `Limits` are enforced before any resolver runs, with safe defaults (depth 32, fragment depth 64, cost 100000, tokens 15000); aliases and introspection can be limited too.
+- `language`: lexer, parser and printer for the September 2026 grammar (empty selection sets, descriptions on variables, directives on directive definitions) with graphql-js 17 error messages and a 200-level nesting ceiling; `Sdl.parse` and `Sdl.build` turn SDL into a `Schema`.
+- Coercion of variables, arguments, literals and input values with graphql-js 17.2.0 messages, every variable error at once (up to 50), and a 64-level nesting limit.
+- DSL: `Int64`, `DateTime`, `UUID`, `JSON` and `Upload` scalars; enum names, descriptions, deprecations and open enums; `graphql_type directives:` and `@[Arg]` on parameters; compile errors that name the field and the fix; two types with one name stop `Engine.build`.
