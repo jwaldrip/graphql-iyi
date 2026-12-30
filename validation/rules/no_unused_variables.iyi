@@ -1,0 +1,33 @@
+module validation/rules/no_unused_variables
+
+import std/set
+import ast::*
+import validation/rules/walk::{Rule}
+import validation/rules/context::{Checker, shorten}
+
+# Every variable an operation declares is used by it or by its fragments.
+pub class NoUnusedVariablesRule
+  def initialize(@ctx : Checker)
+  end
+end
+
+impl Rule for NoUnusedVariablesRule
+  def enter_operation(node : OperationDefinition) : Nil
+    return nil if node.variables.empty?
+    used = Set(String).new
+    @ctx.all_usages(node).each do |u|
+      used << u.node.name
+      nil
+    end
+    node.variables.each do |v|
+      unless used.includes?(v.name)
+        name = node.name
+        text = "Variable \"$#{shorten(v.name)}\" is never used"
+        text += " in operation \"#{shorten(name)}\"" if name
+        @ctx.report.error(text + ".", [v.loc])
+      end
+      nil
+    end
+    nil
+  end
+end

@@ -1,0 +1,35 @@
+module validation/rules/no_undefined_variables
+
+import std/set
+import ast::*
+import validation/rules/walk::{Rule}
+import validation/rules/context::{Checker, shorten}
+
+# Every variable an operation uses, fragments included, is one it declares.
+pub class NoUndefinedVariablesRule
+  def initialize(@ctx : Checker)
+  end
+end
+
+impl Rule for NoUndefinedVariablesRule
+  def enter_operation(node : OperationDefinition) : Nil
+    usages = @ctx.all_usages(node)
+    return nil if usages.empty?
+    declared = Set(String).new
+    node.variables.each do |v|
+      declared << v.name
+      nil
+    end
+    i = 0
+    while i < usages.size && !@ctx.report.aborted
+      used = usages[i].node
+      i += 1
+      next if declared.includes?(used.name)
+      name = node.name
+      text = "Variable \"$#{shorten(used.name)}\" is not defined"
+      text += " by operation \"#{shorten(name)}\"" if name
+      @ctx.report.error(text + ".", [used.loc, node.loc])
+    end
+    nil
+  end
+end

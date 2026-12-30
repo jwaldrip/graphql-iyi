@@ -1,0 +1,36 @@
+module validation/rules/known_directives
+
+import ast::*
+import validation/rules/walk::{Rule}
+import validation/rules/context::{Checker}
+
+# Every directive is declared and written where it may be.
+pub class KnownDirectivesRule
+  def initialize(@ctx : Checker)
+    @declared = {} of String => Array(String)
+    ctx.document.definitions.each do |d|
+      @declared[d.name] = d.locations if d.is_a?(DirectiveDefinition) && !d.extension
+      nil
+    end
+  end
+
+  def locations(name : String) : Array(String)?
+    if found = @declared[name]?
+      return found
+    end
+    d = @ctx.schema.directives[name]?
+    d ? d.locations : nil
+  end
+end
+
+impl Rule for KnownDirectivesRule
+  def enter_directive(node : Directive, location : String) : Nil
+    allowed = locations(node.name)
+    unless allowed
+      @ctx.report.error("Unknown directive \"@#{node.name}\".", [node.loc])
+      return nil
+    end
+    @ctx.report.error("Directive \"@#{node.name}\" may not be used on #{location}.", [node.loc]) unless allowed.includes?(location)
+    nil
+  end
+end

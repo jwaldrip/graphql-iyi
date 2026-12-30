@@ -1,0 +1,66 @@
+module validation/rules/unique_directives_per_location
+
+import std/set
+import ast::*
+import validation/rules/walk::{Rule}
+import validation/rules/context::{Checker}
+
+# A directive that may not repeat is written once on each node.
+pub class UniqueDirectivesPerLocationRule
+  def initialize(@ctx : Checker)
+    @repeatable = {} of String => Bool
+    ctx.document.definitions.each do |d|
+      @repeatable[d.name] = d.repeatable if d.is_a?(DirectiveDefinition) && !d.extension
+      nil
+    end
+  end
+
+  def once?(name : String) : Bool
+    held = @repeatable[name]?
+    return !held unless held.nil?
+    d = @ctx.schema.directives[name]?
+    d ? !d.repeatable : false
+  end
+
+  def check(directives : Array(Directive)) : Nil
+    return nil if directives.size < 2
+    seen = {} of String => Loc
+    directives.each do |d|
+      if once?(d.name)
+        if first = seen[d.name]?
+          @ctx.report.error("The directive \"@#{d.name}\" can only be used once at this location.", [first, d.loc])
+        else
+          seen[d.name] = d.loc
+        end
+      end
+      nil
+    end
+    nil
+  end
+end
+
+impl Rule for UniqueDirectivesPerLocationRule
+  def enter_operation(node : OperationDefinition) : Nil
+    check(node.directives)
+  end
+
+  def enter_fragment(node : FragmentDefinition) : Nil
+    check(node.directives)
+  end
+
+  def enter_variable_definition(node : VariableDefinition) : Nil
+    check(node.directives)
+  end
+
+  def enter_field(node : Field) : Nil
+    check(node.directives)
+  end
+
+  def enter_fragment_spread(node : FragmentSpread) : Nil
+    check(node.directives)
+  end
+
+  def enter_inline_fragment(node : InlineFragment) : Nil
+    check(node.directives)
+  end
+end

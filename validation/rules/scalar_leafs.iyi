@@ -1,0 +1,27 @@
+module validation/rules/scalar_leafs
+
+import ast::*
+import validation/rules/walk::{Rule, has_selection_set?}
+import validation/rules/context::{Checker}
+
+# A scalar or enum field has no selections; any other field has some.
+pub class ScalarLeafsRule
+  def initialize(@ctx : Checker)
+  end
+end
+
+impl Rule for ScalarLeafsRule
+  def enter_field(node : Field) : Nil
+    held = @ctx.types.type
+    return nil unless held
+    t = @ctx.schema.type?(held.name)
+    return nil unless t
+    if t.kind.scalar? || t.kind.enum?
+      return nil unless has_selection_set?(node)
+      @ctx.report.error("Field \"#{node.name}\" must not have a selection since type \"#{held}\" has no subfields.", [node.selections_loc])
+    elsif !has_selection_set?(node)
+      @ctx.report.error("Field \"#{node.name}\" of type \"#{held}\" must have a selection of subfields. Did you mean \"#{node.name} { ... }\"?", [node.loc])
+    end
+    nil
+  end
+end

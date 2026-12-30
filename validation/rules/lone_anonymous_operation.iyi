@@ -1,0 +1,28 @@
+module validation/rules/lone_anonymous_operation
+
+import ast::*
+import validation/rules/walk::{Rule}
+import validation/rules/context::{Checker}
+
+# An operation without a name is the only operation.
+pub class LoneAnonymousOperationRule
+  def initialize(@ctx : Checker)
+    @operations = 0
+  end
+end
+
+impl Rule for LoneAnonymousOperationRule
+  def enter_document(document : Document) : Nil
+    @operations = 0
+    document.definitions.each do |d|
+      @operations += 1 if d.is_a?(OperationDefinition)
+      nil
+    end
+    nil
+  end
+
+  def enter_operation(node : OperationDefinition) : Nil
+    return nil unless node.name.nil? && @operations > 1
+    @ctx.report.error("This anonymous operation must be the only defined operation.", [node.loc])
+  end
+end

@@ -1,0 +1,21 @@
+module validation/rules/stream_directive_on_list_field
+
+import ast::*
+import validation/rules/walk::{Rule}
+import validation/rules/context::{Checker}
+
+# `@stream` is used on list fields only.
+pub class StreamDirectiveOnListFieldRule
+  def initialize(@ctx : Checker)
+  end
+end
+
+impl Rule for StreamDirectiveOnListFieldRule
+  def enter_directive(node : Directive, location : String) : Nil
+    return nil unless node.name == "stream"
+    found = @ctx.types.field_def
+    parent = @ctx.types.parent_type
+    return nil unless found && parent && !found.type.list?
+    @ctx.report.error("Directive \"@stream\" cannot be used on non-list field \"#{parent}.#{found.name}\".", [node.loc])
+  end
+end

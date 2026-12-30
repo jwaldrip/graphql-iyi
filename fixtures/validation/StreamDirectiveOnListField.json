@@ -1,0 +1,8 @@
+[
+{"name":"Stream on list field","query":"\n      fragment objectFieldSelection on Human {\n        pets @stream(initialCount: 0) {\n          name\n        }\n      }\n    ","errors":[]},
+{"name":"Stream on non-null list field","query":"\n      fragment objectFieldSelection on Human {\n        relatives @stream(initialCount: 0) {\n          name\n        }\n      }\n    ","errors":[]},
+{"name":"Doesn't validate other directives on list fields","query":"\n    fragment objectFieldSelection on Human {\n      pets @include(if: true) {\n        name\n      }\n    }\n    ","errors":[]},
+{"name":"Doesn't validate other directives on non-list fields","query":"\n      fragment objectFieldSelection on Human {\n        pets {\n          name @include(if: true)\n        }\n      }\n    ","errors":[]},
+{"name":"Doesn't validate misplaced stream directives","query":"\n      fragment objectFieldSelection on Human {\n        ... @stream(initialCount: 0) {\n          name\n        }\n      }\n    ","errors":[]},
+{"name":"reports errors when stream is used on non-list field","query":"\n      fragment objectFieldSelection on Human {\n        name @stream(initialCount: 0)\n      }\n    ","errors":[{"message":"Directive \"@stream\" cannot be used on non-list field \"Human.name\".","locations":[{"line":3,"column":14}]}]}
+]

@@ -1,0 +1,85 @@
+module validation/rules/fields_on_correct_type
+
+import std/set
+import ast::*
+import coercion
+import validation/rules/walk::{Rule}
+import validation/rules/context::{Checker, suggestion, close_to}
+
+# Every field selected is one the type has.
+pub class FieldsOnCorrectTypeRule
+  def initialize(@ctx : Checker)
+  end
+
+  # Types a field *name* is found on, of those an abstract *type* can be: the
+  # ones most implementations share first, an interface before its subtypes.
+  def types_having(of : String, name : String) : Array(String)
+    return [] of String unless @ctx.abstract?(of)
+    found = [] of String
+    count = {} of String => Int32
+    @ctx.schema.possible(of).each do |possible|
+      t = @ctx.schema.type?(possible)
+      if t && t.field?(name)
+        found << possible unless count.has_key?(possible)
+        count[possible] = 1
+        t.interfaces.each do |i|
+          face = @ctx.schema.type?(i)
+          if face && face.field?(name)
+            found << i unless count.has_key?(i)
+            count[i] = (count[i]? || 0) + 1
+          end
+          nil
+        end
+      end
+      nil
+    end
+    ranked(found, count)
+  end
+
+  # Binary insertion, as V8 sorts a short list: the order below is not
+  # transitive, so another algorithm would answer another message.
+  private def ranked(found : Array(String), count : Hash(String, Int32)) : Array(String)
+    placed = [] of String
+    found.each do |name|
+      low = 0
+      high = placed.size
+      while low < high
+        middle = (low + high) // 2
+        if order(name, placed[middle], count) < 0
+          high = middle
+        else
+          low = middle + 1
+        end
+      end
+      placed.insert(low, name)
+      nil
+    end
+    placed
+  end
+
+  private def order(a : String, b : String, count : Hash(String, Int32)) : Int32
+    by_use = count[b] - count[a]
+    return by_use if by_use != 0
+    ta = @ctx.schema.type?(a)
+    return -1 if ta && ta.kind.interface? && @ctx.subtype?(a, b)
+    tb = @ctx.schema.type?(b)
+    return 1 if tb && tb.kind.interface? && @ctx.subtype?(b, a)
+    Coercion.natural(a, b)
+  end
+end
+
+impl Rule for FieldsOnCorrectTypeRule
+  def enter_field(node : Field) : Nil
+    parent = @ctx.types.parent_type
+    return nil unless parent && @ctx.types.field_def.nil?
+    return nil if @ctx.report.aborted
+    hint = suggestion(types_having(parent, node.name), "to use an inline fragment on ")
+    if hint.empty?
+      t = @ctx.schema.type?(parent)
+      if t && (t.kind.object? || t.kind.interface?)
+        hint = close_to(node.name, t.fields.map { |f| f.name })
+      end
+    end
+    @ctx.report.error("Cannot query field \"#{node.name}\" on type \"#{parent}\"." + hint, [node.loc])
+  end
+end

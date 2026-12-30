@@ -1,0 +1,632 @@
+module validation/rules_test
+
+import std/file
+import std/json::{JSON, Any}
+import std/set
+import ast::{Document, Definition, FragmentDefinition}
+import language
+import sdl
+import schema::{Schema, TypeDef, TypeRef, FieldDef, InputValueDef}
+import wire::{GraphQLError}
+import validation/rules
+import validation/rules/walk::{Rule}
+import validation/rules/context::{Checker}
+import validation/rules/executable_definitions::{ExecutableDefinitionsRule}
+import validation/rules/known_operation_types::{KnownOperationTypesRule}
+import validation/rules/unique_operation_names::{UniqueOperationNamesRule}
+import validation/rules/lone_anonymous_operation::{LoneAnonymousOperationRule}
+import validation/rules/single_field_subscriptions::{SingleFieldSubscriptionsRule}
+import validation/rules/known_type_names::{KnownTypeNamesRule}
+import validation/rules/fragments_on_composite_types::{FragmentsOnCompositeTypesRule}
+import validation/rules/variables_are_input_types::{VariablesAreInputTypesRule}
+import validation/rules/scalar_leafs::{ScalarLeafsRule}
+import validation/rules/fields_on_correct_type::{FieldsOnCorrectTypeRule}
+import validation/rules/unique_fragment_names::{UniqueFragmentNamesRule}
+import validation/rules/known_fragment_names::{KnownFragmentNamesRule}
+import validation/rules/no_unused_fragments::{NoUnusedFragmentsRule}
+import validation/rules/possible_fragment_spreads::{PossibleFragmentSpreadsRule}
+import validation/rules/no_fragment_cycles::{NoFragmentCyclesRule}
+import validation/rules/unique_variable_names::{UniqueVariableNamesRule}
+import validation/rules/no_undefined_variables::{NoUndefinedVariablesRule}
+import validation/rules/no_unused_variables::{NoUnusedVariablesRule}
+import validation/rules/known_directives::{KnownDirectivesRule}
+import validation/rules/unique_directives_per_location::{UniqueDirectivesPerLocationRule}
+import validation/rules/defer_stream_directive_on_root_field::{DeferStreamDirectiveOnRootFieldRule}
+import validation/rules/defer_stream_directive_on_valid_operations::{DeferStreamDirectiveOnValidOperationsRule}
+import validation/rules/defer_stream_directive_label::{DeferStreamDirectiveLabelRule}
+import validation/rules/stream_directive_on_list_field::{StreamDirectiveOnListFieldRule}
+import validation/rules/known_argument_names::{KnownArgumentNamesRule}
+import validation/rules/unique_argument_names::{UniqueArgumentNamesRule}
+import validation/rules/values_of_correct_type::{ValuesOfCorrectTypeRule}
+import validation/rules/provided_required_arguments::{ProvidedRequiredArgumentsRule}
+import validation/rules/variables_in_allowed_position::{VariablesInAllowedPositionRule}
+import validation/rules/overlapping_fields_can_be_merged::{OverlappingFieldsCanBeMergedRule}
+import validation/rules/unique_input_field_names::{UniqueInputFieldNamesRule}
+import validation/rules/max_introspection_depth::{MaxIntrospectionDepthRule}
+
+# The cases are graphql-js v17.2.0's `validation/__tests__`
+# (fixtures/validation/LICENSE-graphql-js). Each rule has one fixture file, the
+# cases that need code are written here, and `skipped.json` says why the rest
+# are not ported. Every test named upstream must be in one of the three, or the
+# rule fails. SDL cases belong to `Validation.Types`. Run with `-v` to see the
+# counts.
+
+DIR = "fixtures/validation/"
+
+def rule_named(name : String, c : Checker) : Rule
+  case name
+  when "ExecutableDefinitions"                 then ExecutableDefinitionsRule.new(c)
+  when "KnownOperationTypes"                   then KnownOperationTypesRule.new(c)
+  when "UniqueOperationNames"                  then UniqueOperationNamesRule.new(c)
+  when "LoneAnonymousOperation"                then LoneAnonymousOperationRule.new(c)
+  when "SingleFieldSubscriptions"              then SingleFieldSubscriptionsRule.new(c)
+  when "KnownTypeNames"                        then KnownTypeNamesRule.new(c)
+  when "FragmentsOnCompositeTypes"             then FragmentsOnCompositeTypesRule.new(c)
+  when "VariablesAreInputTypes"                then VariablesAreInputTypesRule.new(c)
+  when "ScalarLeafs"                           then ScalarLeafsRule.new(c)
+  when "FieldsOnCorrectType"                   then FieldsOnCorrectTypeRule.new(c)
+  when "UniqueFragmentNames"                   then UniqueFragmentNamesRule.new(c)
+  when "KnownFragmentNames"                    then KnownFragmentNamesRule.new(c)
+  when "NoUnusedFragments"                     then NoUnusedFragmentsRule.new(c)
+  when "PossibleFragmentSpreads"               then PossibleFragmentSpreadsRule.new(c)
+  when "NoFragmentCycles"                      then NoFragmentCyclesRule.new(c)
+  when "UniqueVariableNames"                   then UniqueVariableNamesRule.new(c)
+  when "NoUndefinedVariables"                  then NoUndefinedVariablesRule.new(c)
+  when "NoUnusedVariables"                     then NoUnusedVariablesRule.new(c)
+  when "KnownDirectives"                       then KnownDirectivesRule.new(c)
+  when "UniqueDirectivesPerLocation"           then UniqueDirectivesPerLocationRule.new(c)
+  when "DeferStreamDirectiveOnRootField"       then DeferStreamDirectiveOnRootFieldRule.new(c)
+  when "DeferStreamDirectiveOnValidOperations" then DeferStreamDirectiveOnValidOperationsRule.new(c)
+  when "DeferStreamDirectiveLabel"             then DeferStreamDirectiveLabelRule.new(c)
+  when "StreamDirectiveOnListField"            then StreamDirectiveOnListFieldRule.new(c)
+  when "KnownArgumentNames"                    then KnownArgumentNamesRule.new(c)
+  when "UniqueArgumentNames"                   then UniqueArgumentNamesRule.new(c)
+  when "ValuesOfCorrectType"                   then ValuesOfCorrectTypeRule.new(c)
+  when "ProvidedRequiredArguments"             then ProvidedRequiredArgumentsRule.new(c)
+  when "VariablesInAllowedPosition"            then VariablesInAllowedPositionRule.new(c)
+  when "OverlappingFieldsCanBeMerged"          then OverlappingFieldsCanBeMergedRule.new(c)
+  when "UniqueInputFieldNames"                 then UniqueInputFieldNamesRule.new(c)
+  when "MaxIntrospectionDepth"                 then MaxIntrospectionDepthRule.new(c)
+  else                                              raise "no rule #{name}"
+  end
+end
+
+def schema_of(source : String) : Schema
+  built = GraphqlIyi::Sdl.parse(source)
+  raise "schema does not parse: #{source}" unless built.is_a?(Schema)
+  built
+end
+
+def test_schema : Schema
+  schema_of(File.read(DIR + "schema.graphql"))
+end
+
+def parsed(source : String) : Document
+  document = GraphqlIyi::Language.parse(source)
+  raise "does not parse: #{source}" if document.is_a?(GraphqlIyi::Language::SyntaxError)
+  document
+end
+
+# One rule alone, as graphql-js's harness runs it.
+def only(rule : String, schema : Schema, query : String, fragment_work : Int32 = 50000) : Array(GraphQLError)
+  c = Checker.new(schema, parsed(query))
+  c.fragment_work = fragment_work
+  c.run([rule_named(rule, c)] of Rule).errors
+end
+
+def whole(schema : Schema, query : String, max_errors : Int32 = 100) : Array(GraphQLError)
+  GraphqlIyi::Validation::Rules.check(schema, parsed(query), max_errors)
+end
+
+def shown(e : GraphQLError) : String
+  e.locations.empty? ? e.text : e.text + " @ " + e.locations.map { |l| "#{l.line}:#{l.column}" }.join(" ")
+end
+
+def texts(errors : Array(GraphQLError)) : Array(String)
+  errors.map { |e| e.text }
+end
+
+def expected(errors : Any) : Array(String)
+  errors.as_a.map do |e|
+    at = e["locations"]?
+    if at
+      e["message"].as_s + " @ " + at.as_a.map { |l| "#{l["line"].as_i64}:#{l["column"].as_i64}" }.join(" ")
+    else
+      e["message"].as_s
+    end
+  end
+end
+
+# What one rule's cases found.
+class Tally
+  getter ran : Set(String)
+  getter failures : Array(String)
+
+  def initialize
+    @ran = Set(String).new
+    @failures = [] of String
+  end
+
+  def same(name : String, got : Array(String), want : Array(String)) : Nil
+    @ran << name
+    return nil if got == want
+    @failures << "#{name}\n    got  #{got.join("\n         ")}\n    want #{want.join("\n         ")}"
+    nil
+  end
+
+  def check(name : String, ok : Bool, got : Array(GraphQLError)) : Nil
+    @ran << name
+    return nil if ok
+    @failures << "#{name}\n    got  #{got.map { |e| shown(e) }.join("\n         ")}"
+    nil
+  end
+end
+
+def from_fixture(rule : String, tally : Tally) : Nil
+  cases = JSON.parse(File.read(DIR + rule + ".json")).as_a
+  base = test_schema
+  cases.each do |c|
+    name = c["name"].as_s
+    own = c["schema"]?
+    s = own ? schema_of(own.as_s) : base
+    got = only(rule, s, c["query"].as_s)
+    if messages = c["messages"]?
+      tally.same(name, texts(got), messages.as_a.map { |m| m.as_s })
+    else
+      tally.same(name, got.map { |e| shown(e) }, expected(c["errors"]))
+    end
+    nil
+  end
+  nil
+end
+
+# Every upstream case is run or accounted for.
+def report(rule : String, fixtures : Set(String), written : Set(String), failures : Array(String)) : Nil
+  upstream = JSON.parse(File.read(DIR + "upstream.json"))[rule]
+  skipped = Set(String).new
+  JSON.parse(File.read(DIR + "skipped.json")).as_a.each do |s|
+    skipped << s["name"].as_s if s["rule"].as_s == rule
+    nil
+  end
+  from_file = 0
+  by_code = 0
+  left_out = 0
+  total = 0
+  missing = [] of String
+  upstream["names"].as_a.each do |n|
+    name = n.as_s
+    total += 1
+    if fixtures.includes?(name)
+      from_file += 1
+    elsif written.includes?(name)
+      by_code += 1
+    elsif skipped.includes?(name)
+      left_out += 1
+    else
+      missing << name
+    end
+    nil
+  end
+  sdl = upstream["sdl"].as_i64.to_i32
+  puts "#{rule}: #{total + sdl} upstream = #{from_file} in #{rule}.json + #{by_code} in code + #{left_out} skipped + #{sdl} SDL"
+  unless missing.empty?
+    failures << "#{rule}: not ported and not skipped: " + missing.join("; ")
+  end
+  raise "#{rule}: #{failures.size} failed\n" + failures.join("\n") unless failures.empty?
+  nil
+end
+
+def ported(rule : String) : Nil
+  files = Tally.new
+  from_fixture(rule, files)
+  written = Tally.new
+  by_hand(rule, written)
+  written.failures.each do |f|
+    files.failures << f
+    nil
+  end
+  report(rule, files.ran, written.ran, files.failures)
+end
+
+# --- the cases that need code -----------------------------------------------
+
+def nested(name : String, levels : Int32) : String
+  "child { " * levels + name + " }" * levels
+end
+
+def cycle_path(t : Tally) : Nil
+  letters = ["A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K"]
+  lines = [] of String
+  i = 0
+  while i < letters.size
+    lines << "      fragment #{letters[i]} on Dog { ...#{letters[(i + 1) % letters.size]} }"
+    i += 1
+  end
+  got = only("NoFragmentCycles", test_schema, "\n" + lines.join("\n") + "\n    ")
+  at = ["2:27", "3:27", "4:27", "5:27", "6:27", "7:27", "8:27", "9:27", "10:27", "12:27"]
+  t.same("limits the cycle path and keeps the closing spread location", got.map { |e| shown(e) }, ["Cannot spread fragment \"A\" within itself via \"B\", \"C\", \"D\", \"E\", \"F\", \"G\", \"H\", \"I\", \"J\", ... @ " + at.join(" ")])
+end
+
+def conflict_text(name : String, reason : String) : String
+  "Fields \"#{name}\" conflict because #{reason}. Use different aliases on the fields to fetch both if this was intentional."
+end
+
+def overlap(s : String, query : String) : Array(GraphQLError)
+  only("OverlappingFieldsCanBeMerged", schema_of(s), query)
+end
+
+def overlapping(t : Tally) : Nil
+  typename = overlap("type Query { result: Result } union Result = A | B type A { id: ID! } type B { id: ID! }", "{ result { ... on A { value: __typename } ... on B { value: id } } }")
+  t.same("compares the type of __typename across mutually exclusive fragments", texts(typename), [conflict_text("value", "they return conflicting types \"String!\" and \"ID!\"")])
+
+  wrapped = overlap("type Query { result: Result } union Result = A | B type A { value: [Int!]! } type B { value: [String!]! }", "{ result { ... on A { value value } ... on B { value value } } }")
+  one = conflict_text("value", "they return conflicting types \"[Int!]!\" and \"[String!]!\"")
+  t.same("compares wrapped return types across object types", texts(wrapped), [one, one, one, one])
+
+  tree = "type Query { child: Query, left: Int, right: Int }"
+  side = ->(name : String) : String { "early: child { cause: #{name} } middle: #{nested("leaf: " + name, 10)} late: #{nested("leaf: " + name, 10)}" }
+  first = overlap(tree, "{ child { #{side.call("left")} } child { #{side.call("right")} } }")
+  t.check("retains the first described conflict when abbreviating locations", first.size == 1 && first[0].text.includes?("subfields \"early\" conflict") && first[0].locations.size == 40, first)
+
+  long = overlap(tree, "{ #{nested("same: left", 21)} #{nested("same: right", 21)} }")
+  t.check("retains leaf locations when abbreviating a long conflict path", long.size == 1 && long[0].locations.size == 40, long)
+
+  small = overlap(tree, "{ #{nested("same: left", 7)} #{nested("same: right", 7)} }")
+  t.check("retains small nested descriptions and conflict locations", small.size == 1 && small[0].text.includes?("\"left\" and \"right\" are different fields") && small[0].locations.size == 16, small)
+
+  name = "name" * 260
+  named = overlap("type Query { field(value: Int): String }", "{ #{name}: #{name} #{name}: field }")
+  t.check("abbreviates long names in conflict messages", named.size == 1 && named[0].text.includes?(name[0, 1000] + "...") && !named[0].text.includes?(name) && named[0].locations.size == 2, named)
+
+  lefts = [] of String
+  rights = [] of String
+  i = 0
+  while i < 5
+    alias_name = "field#{i}_" + "detail" * 40
+    lefts << alias_name + ": left"
+    rights << alias_name + ": right"
+    i += 1
+  end
+  many = overlap(tree, "{ child { #{lefts.join(" ")} } child { #{rights.join(" ")} } }")
+  t.check("abbreviates long lists of nested reasons", many.size == 1 && many[0].text.includes?("...") && many[0].text.size < 1200 && many[0].locations.size == 12, many)
+
+  plain = whole(schema_of("type Query { field(value: Int): String }"), "{ field(value: 1) field(value: 2) }")
+  t.same("reports conflicts without source locations", texts(plain), [conflict_text("field", "they have differing arguments")])
+
+  deep = "[" * 50 + "ID" + "]!" * 50
+  wrappers = overlap("type Query { result: Result } union Result = A | B type A { ids: #{deep} } type B { ids: #{deep} }", "{ result { ... on A { ids } ... on B { #{"ids " * 5001}} } }")
+  t.same("counts each wrapper when checking a group of simple fields", texts(wrappers), ["Validation aborted."])
+
+  values = ["1", "1.0", "\"1\"", "\"\"\"1\"\"\"", "true", "false", "null", "VALUE", "$value", "[]", "{}", "[1, 2]", "[2, 1]", "{ a: 1 }", "{ b: 1 }", "{ a: 2 }", "{ a: 1, a: 2 }", "{ a: 2, a: 1 }"]
+  input = schema_of("scalar Input type Query { field(value: Input): String }")
+  wrong = [] of String
+  values.each do |a|
+    values.each do |b|
+      found = only("OverlappingFieldsCanBeMerged", input, "{ field(value: #{a}) field(value: #{b}) }")
+      wrong << a + " and " + b unless found.size == (a == b ? 0 : 1)
+      nil
+    end
+    nil
+  end
+  t.same("distinguishes value kinds, string forms, and collection order", wrong, [] of String)
+
+  same = only("OverlappingFieldsCanBeMerged", input, "{ field(value: { z: [{ b: 2, a: 1 }], a: true, a: false }) field(value: { a: true, z: [{ a: 1, b: 2 }], a: false }) }")
+  t.same("compares object fields without changing the source AST", texts(same), [] of String)
+
+  shared = parsed("{ node { ...First ...Second } } fragment First on First { value } fragment Second on Second { value }")
+  s = schema_of("type Query { node: Union } union Union = First | Second type First { value: Int } type Second { value: String }")
+  parts = shared.definitions
+  first_fragment = parts[1]
+  second_fragment = parts[2]
+  if first_fragment.is_a?(FragmentDefinition) && second_fragment.is_a?(FragmentDefinition)
+    doubled = FragmentDefinition.new("Second", "Second", second_fragment.directives, first_fragment.selections)
+    found = GraphqlIyi::Validation::Rules.check(s, Document.new([parts[0], first_fragment, doubled] of Definition))
+    t.same("keeps field definitions separate when a selection set is shared between types", texts(found), [conflict_text("value", "they return conflicting types \"Int\" and \"String\"")])
+  end
+  nil
+end
+
+def leafs(t : Tally) : Nil
+  s = test_schema
+  t.same("object type having no selections is allowed by default", texts(only("ScalarLeafs", s, "{ human { } }")), [] of String)
+  t.same("scalar selection is still rejected with allowEmptySelectionSets", only("ScalarLeafs", s, "{ human { name { } } }").map { |e| shown(e) }, ["Field \"name\" must not have a selection since type \"String\" has no subfields. @ 1:16"])
+end
+
+SUBSCRIPTIONS = "type Message { body: String sender: String } type SubscriptionRoot { importantEmails: [String] notImportantEmails: [String] moreImportantEmails: [String] spamEmails: [String] deletedEmails: [String] newMessage: Message } type QueryRoot { dummy: String } schema { query: QueryRoot subscription: SubscriptionRoot }"
+
+def subscriptions(t : Tally) : Nil
+  s = schema_of(SUBSCRIPTIONS)
+  twice = "subscription Emails { ...Inbox } subscription MoreEmails { ...Inbox } fragment Inbox on SubscriptionRoot { ... @defer(if: false, label: \"inbox\") { importantEmails } }"
+  enough = texts(only("SingleFieldSubscriptions", s, twice, 3))
+  short = texts(only("SingleFieldSubscriptions", s, twice, 2))
+  t.same("counts repeated subscription directives without their arguments", [enough.join, short.join], ["", "Validation aborted."])
+
+  scans = "subscription Emails { ...Inbox } subscription MoreEmails { ...Inbox } fragment Inbox on SubscriptionRoot { importantEmails }"
+  t.same("charges repeated subscription scans with only the subscription rule", texts(only("SingleFieldSubscriptions", s, scans, 0)), ["Validation aborted."])
+
+  operations = [] of String
+  i = 0
+  while i < 200
+    operations << "subscription Inbox#{i} { ...Inbox }"
+    i += 1
+  end
+  document = "fragment Inbox on SubscriptionRoot { #{"importantEmails " * 249}} " + operations.join("\n")
+  a = texts(only("SingleFieldSubscriptions", s, document))
+  b = texts(only("SingleFieldSubscriptions", s, document + " subscription Extra { importantEmails }"))
+  c = texts(only("SingleFieldSubscriptions", s, document + " subscription Extra { ...Inbox } subscription Last { ...Inbox }"))
+  t.same("shares subscription root field work across operations", [a.join, b.join, c.join], ["", "", "Validation aborted."])
+end
+
+def scalars(t : Tally) : Nil
+  s = schema_of("scalar Any type Query { anyArg(arg: Any): String }")
+  got = only("ValuesOfCorrectType", s, "{ test1: anyArg(arg: 123) test2: anyArg(arg: \"abc\") test3: anyArg(arg: [123, \"abc\"]) test4: anyArg(arg: {deep: [123, \"abc\"]}) }")
+  t.same("allows custom scalar to accept complex literals", texts(got), [] of String)
+end
+
+TYPE_REF = "kind name ofType { name kind ofType { name kind ofType { name kind ofType { name kind ofType { name kind ofType { name kind ofType { name kind ofType { name kind ofType { name kind } } } } } } } } }"
+
+# graphql-js `getIntrospectionQuery`, plain and with every option it defaults off.
+def introspection_query(all : Bool) : String
+  by = all ? "specifiedByURL" : ""
+  repeatable = all ? "isRepeatable" : ""
+  about = all ? "description" : ""
+  old = all ? "(includeDeprecated: true)" : ""
+  gone = all ? "isDeprecated deprecationReason" : ""
+  "query IntrospectionQuery { __schema { #{about} queryType { name kind } mutationType { name kind } subscriptionType { name kind } types { ...FullType } directives { name description #{repeatable} locations args#{old} { ...InputValue } } } } " +
+    "fragment FullType on __Type { kind name description #{by} fields(includeDeprecated: true) { name description args#{old} { ...InputValue } type { ...TypeRef } isDeprecated deprecationReason } inputFields#{old} { ...InputValue } interfaces { ...TypeRef } enumValues(includeDeprecated: true) { name description isDeprecated deprecationReason } possibleTypes { ...TypeRef } } " +
+    "fragment InputValue on __InputValue { name description type { ...TypeRef } defaultValue #{gone} } fragment TypeRef on __Type { #{TYPE_REF} }"
+end
+
+def depth(t : Tally) : Nil
+  s = test_schema
+  t.same("default introspection query", texts(only("MaxIntrospectionDepth", s, introspection_query(false))), [] of String)
+  t.same("all options introspection query", texts(only("MaxIntrospectionDepth", s, introspection_query(true))), [] of String)
+end
+
+def by_hand(rule : String, t : Tally) : Nil
+  case rule
+  when "NoFragmentCycles"             then cycle_path(t)
+  when "OverlappingFieldsCanBeMerged" then overlapping(t)
+  when "ScalarLeafs"                  then leafs(t)
+  when "SingleFieldSubscriptions"     then subscriptions(t)
+  when "ValuesOfCorrectType"          then scalars(t)
+  when "MaxIntrospectionDepth"        then depth(t)
+  end
+  nil
+end
+
+test "ExecutableDefinitions" do
+  ported("ExecutableDefinitions")
+end
+
+test "KnownOperationTypes" do
+  ported("KnownOperationTypes")
+end
+
+test "UniqueOperationNames" do
+  ported("UniqueOperationNames")
+end
+
+test "LoneAnonymousOperation" do
+  ported("LoneAnonymousOperation")
+end
+
+test "SingleFieldSubscriptions" do
+  ported("SingleFieldSubscriptions")
+end
+
+test "KnownTypeNames" do
+  ported("KnownTypeNames")
+end
+
+test "FragmentsOnCompositeTypes" do
+  ported("FragmentsOnCompositeTypes")
+end
+
+test "VariablesAreInputTypes" do
+  ported("VariablesAreInputTypes")
+end
+
+test "ScalarLeafs" do
+  ported("ScalarLeafs")
+end
+
+test "FieldsOnCorrectType" do
+  ported("FieldsOnCorrectType")
+end
+
+test "UniqueFragmentNames" do
+  ported("UniqueFragmentNames")
+end
+
+test "KnownFragmentNames" do
+  ported("KnownFragmentNames")
+end
+
+test "NoUnusedFragments" do
+  ported("NoUnusedFragments")
+end
+
+test "PossibleFragmentSpreads" do
+  ported("PossibleFragmentSpreads")
+end
+
+test "NoFragmentCycles" do
+  ported("NoFragmentCycles")
+end
+
+test "UniqueVariableNames" do
+  ported("UniqueVariableNames")
+end
+
+test "NoUndefinedVariables" do
+  ported("NoUndefinedVariables")
+end
+
+test "NoUnusedVariables" do
+  ported("NoUnusedVariables")
+end
+
+test "KnownDirectives" do
+  ported("KnownDirectives")
+end
+
+test "UniqueDirectivesPerLocation" do
+  ported("UniqueDirectivesPerLocation")
+end
+
+test "DeferStreamDirectiveOnRootField" do
+  ported("DeferStreamDirectiveOnRootField")
+end
+
+test "DeferStreamDirectiveOnValidOperations" do
+  ported("DeferStreamDirectiveOnValidOperations")
+end
+
+test "DeferStreamDirectiveLabel" do
+  ported("DeferStreamDirectiveLabel")
+end
+
+test "StreamDirectiveOnListField" do
+  ported("StreamDirectiveOnListField")
+end
+
+test "KnownArgumentNames" do
+  ported("KnownArgumentNames")
+end
+
+test "UniqueArgumentNames" do
+  ported("UniqueArgumentNames")
+end
+
+test "ValuesOfCorrectType" do
+  ported("ValuesOfCorrectType")
+end
+
+test "ProvidedRequiredArguments" do
+  ported("ProvidedRequiredArguments")
+end
+
+test "VariablesInAllowedPosition" do
+  ported("VariablesInAllowedPosition")
+end
+
+test "OverlappingFieldsCanBeMerged" do
+  ported("OverlappingFieldsCanBeMerged")
+end
+
+test "UniqueInputFieldNames" do
+  ported("UniqueInputFieldNames")
+end
+
+test "MaxIntrospectionDepth" do
+  ported("MaxIntrospectionDepth")
+end
+
+# --- every rule together (graphql-js `validation-test`) ---------------------
+
+test "validates queries" do
+  s = test_schema
+  assert_eq texts(whole(s, "query { human { pets { ... on Cat { meowsVolume } ... on Dog { barkVolume } } } }")), [] of String
+  assert_eq whole(s, "\n      {\n        unknown\n      }\n    ").map { |e| shown(e) }, ["Cannot query field \"unknown\" on type \"QueryRoot\". @ 3:9"]
+end
+
+test "errors stop at the limit" do
+  s = test_schema
+  query = "{ firstUnknownField secondUnknownField thirdUnknownField }"
+  unknown = ->(name : String) : String { "Cannot query field \"#{name}\" on type \"QueryRoot\"." }
+  assert_eq texts(whole(s, query, 3)), [unknown.call("firstUnknownField"), unknown.call("secondUnknownField"), unknown.call("thirdUnknownField")]
+  assert_eq texts(whole(s, query, 2)), [unknown.call("firstUnknownField"), unknown.call("secondUnknownField"), "Too many validation errors, error limit reached. Validation aborted."]
+end
+
+test "fragment work is bounded" do
+  s = test_schema
+  cards = "query First { ...Card } query Second { ...Card ...Other } fragment Card on QueryRoot { ...Name ...Name ...Age } fragment Age on QueryRoot { __typename } fragment Name on QueryRoot { __typename } fragment Other on QueryRoot { __typename }"
+  with_work = ->(units : Int32) : Array(String) {
+    c = Checker.new(s, parsed(cards))
+    c.fragment_work = units
+    texts(c.run([NoUnusedFragmentsRule.new(c), NoUndefinedVariablesRule.new(c)] of Rule).errors)
+  }
+  assert_eq with_work.call(2), [] of String
+  assert_eq with_work.call(1), ["Validation aborted."]
+end
+
+# Misplaced directives, as graphql-js's case without its fragment variable.
+test "misplaced directives" do
+  s = schema_of("type Query { human: Query name: String someField: String } type Mutation { someField: String } type Subscription { someField: String } directive @onQuery on QUERY directive @onMutation on MUTATION")
+  query = "query ($var: Boolean @onQuery) @onMutation {\n  human @onQuery {\n    ...Frag @onQuery\n    ... @onQuery {\n      name @onQuery\n    }\n  }\n}\nmutation @onQuery { someField @onQuery }\nsubscription @onQuery { someField @onQuery }\nfragment Frag on Query @onQuery { name @onQuery }"
+  got = only("KnownDirectives", s, query)
+  found = got.map { |e| e.text.gsub("Directive \"@onQuery\" may not be used on ", "").gsub("Directive \"@onMutation\" may not be used on ", "") + " " + e.locations[0].line.to_s }
+  assert_eq found, ["VARIABLE_DEFINITION. 1", "QUERY. 1", "FIELD. 2", "FRAGMENT_SPREAD. 3", "INLINE_FRAGMENT. 4", "FIELD. 5", "MUTATION. 9", "FIELD. 9", "SUBSCRIPTION. 10", "FIELD. 10", "FRAGMENT_DEFINITION. 11", "FIELD. 11"]
+end
+
+# --- hostile documents -------------------------------------------------------
+
+TREE = "type Query { child: Query left: Int right: Int value(x: Int): Int list: [Query] } type Mutation { child: Query } type Subscription { child: Query }"
+
+# Validation on a fiber's 256 KiB of stack, as the engine runs it.
+def on_fiber(query : String) : Array(GraphQLError)
+  s = schema_of(TREE)
+  document = parsed(query)
+  got = [] of GraphQLError
+  group do |g|
+    g.spawn do
+      GraphqlIyi::Validation::Rules.check(s, document).each do |e|
+        got << e
+        nil
+      end
+      nil
+    end
+    nil
+  end
+  got
+end
+
+# `fragment F0 on Query { <before>...F1<after> }` and so on; the last holds *tail*.
+def chain(name : String, length : Int32, before : String, after : String, tail : String, on : String = "Query") : String
+  parts = [] of String
+  i = 0
+  while i < length
+    parts << "fragment #{name}#{i} on #{on} { #{before}...#{name}#{i + 1}#{after} }"
+    i += 1
+  end
+  parts << "fragment #{name}#{length} on #{on} { #{tail} }"
+  parts.join(" ")
+end
+
+test "3000 repeats of one field" do
+  assert_eq texts(on_fiber("{ " + "left " * 3000 + "}")), [] of String
+  assert_eq texts(on_fiber("{ " + "value(x: 1) " * 3000 + "}")), ["Validation aborted."]
+  assert_eq texts(on_fiber("{ " + "child { left } " * 3000 + "}")), ["Validation aborted."]
+end
+
+test "a long spread chain answers errors" do
+  # Past the 443 chained fragments that overflow an unguarded walk.
+  flat = on_fiber("{ ...F0 } " + chain("F", 3000, "", "", "missing"))
+  assert_eq texts(flat), ["Cannot query field \"missing\" on type \"Query\"."]
+  variable = on_fiber("query Q { ...F0 } " + chain("F", 3000, "", "", "value(x: $x)"))
+  assert_eq texts(variable), ["Variable \"$x\" is not defined by operation \"Q\"."]
+  cycle = on_fiber("{ ...F0 } " + chain("F", 3000, "", "", "...F0"))
+  assert_eq cycle.size, 1
+  assert_eq cycle[0].text.starts_with?("Cannot spread fragment \"F0\" within itself via \"F1\", \"F2\""), true
+  root = on_fiber("subscription { ...F0 } " + chain("F", 3000, "", "", "child { ... @defer { left } }", "Subscription"))
+  assert_eq texts(root), ["Defer directive not supported on subscription operations. Disable `@defer` by setting the `if` argument to `false`."]
+  mutation = on_fiber("mutation { ...F0 } " + chain("F", 3000, "", "", "... @defer { child { left } }", "Mutation"))
+  assert_eq texts(mutation), ["Defer directive cannot be used on root mutation type \"Mutation\"."]
+end
+
+test "a spread chain through fields answers errors" do
+  deep = on_fiber("{ ...F0 } " + chain("F", 1000, "child { ", " }", "missing"))
+  assert_eq texts(deep), ["Cannot query field \"missing\" on type \"Query\"."]
+  introspection = on_fiber("{ __type(name: \"Query\") { ...F0 } } " + chain("F", 1000, "", "", "fields { args { inputFields { name } } }"))
+  assert_eq texts(introspection).includes?("Maximum introspection depth exceeded"), true
+  # Two chains whose ends disagree, so the comparison goes all the way down.
+  clash = on_fiber("{ ...A0 ...B0 } " + chain("A", 300, "child { ", " }", "x: left") + " " + chain("B", 300, "child { ", " }", "x: right"))
+  assert_eq clash.size, 1
+  assert_eq clash[0].text.starts_with?("Fields \"child\" conflict because subfields \"child\" conflict because"), true
+end
+
+test "selections nested as deep as the parser allows" do
+  query = "{ " + "child { left " * 190 + "missing" + " }" * 190 + " " + "child { left " * 190 + "left" + " }" * 190 + " }"
+  assert_eq texts(on_fiber(query)), ["Cannot query field \"missing\" on type \"Query\"."]
+end

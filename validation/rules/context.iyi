@@ -1,0 +1,319 @@
+module validation/rules/context
+
+import std/set
+import ast::*
+import coercion
+import schema::{Schema, TypeRef}
+import validation/rules/walk::{Rule, Report, TypeInfo, Walker}
+
+# What the rules share about one document: its fragments, the variables each
+# definition uses, and the schema questions several of them ask.
+
+# Fragment work that may be repeated before validation gives up, as graphql-js.
+FRAGMENT_WORK = 50_000
+
+pub class Usage
+  getter node : Variable
+  getter type : TypeRef?
+  getter parent_type : TypeRef?
+  getter object_field : Bool
+  getter has_default : Bool
+
+  def initialize(@node : Variable, @type : TypeRef?, @parent_type : TypeRef?, @object_field : Bool, @has_default : Bool)
+  end
+end
+
+# Gathers the variables a definition writes, without its variable definitions.
+class UsageCollector
+  getter found : Array(Usage)
+
+  def initialize(@types : TypeInfo)
+    @found = [] of Usage
+    @object_field = false
+  end
+end
+
+impl Rule for UsageCollector
+  def enter_object_field(node : Argument) : Nil
+    @object_field = node.value.is_a?(Variable)
+    nil
+  end
+
+  def enter_variable(node : Variable) : Nil
+    @found << Usage.new(node, @types.input_type, @types.parent_input_type, @object_field, @types.has_default?)
+    @object_field = false
+    nil
+  end
+end
+
+pub class Checker
+  getter schema : Schema
+  getter document : Document
+  getter report : Report
+  getter types : TypeInfo
+  # Fragment work left; a test may lower it.
+  property fragment_work : Int32
+
+  def initialize(@schema : Schema, @document : Document, max_errors : Int32 = 100)
+    @report = Report.new(max_errors)
+    @types = TypeInfo.new(schema)
+    @fragment_work = FRAGMENT_WORK
+    @fragments = {} of String => FragmentDefinition
+    document.definitions.each do |d|
+      @fragments[d.name] = d if d.is_a?(FragmentDefinition)
+      nil
+    end
+    @spreads = {} of UInt64 => Array(FragmentSpread)
+    @names = {} of UInt64 => Array(String)
+    @visited = Set(UInt64).new
+    @referenced = {} of UInt64 => Array(FragmentDefinition)
+    @local = {} of UInt64 => Array(Usage)
+    @recursive = {} of UInt64 => Array(Usage)
+    @possible = {} of String => Set(String)
+  end
+
+  # Runs *rules* over the document and answers what they found.
+  def run(rules : Array(Rule)) : Report
+    Walker.new(@types, @report, rules).document(@document)
+    @report
+  end
+
+  # The last definition of a name, as graphql-js resolves a spread.
+  def fragment(name : String) : FragmentDefinition?
+    @fragments[name]?
+  end
+
+  # --- fragment spreads ------------------------------------------------------
+
+  # Every spread written in a set or in the sets inside it, fields and inline
+  # fragments included, in graphql-js's order: a set's own first, then the last
+  # set found.
+  def spreads(selections : Array(Selection)) : Array(FragmentSpread)
+    held = @spreads[selections.object_id]?
+    return held if held
+    found = [] of FragmentSpread
+    pending = [selections]
+    while !pending.empty?
+      set = pending.pop
+      set.each do |s|
+        case s
+        when FragmentSpread then found << s
+        when Field          then pending << s.selections unless s.selections.empty?
+        when InlineFragment then pending << s.selections unless s.selections.empty?
+        end
+        nil
+      end
+    end
+    @spreads[selections.object_id] = found
+    found
+  end
+
+  # Charges for going over a collection again. The first walk of each is free.
+  def spend(key : UInt64, size : Int32) : Nil
+    return nil if size == 0
+    unless @visited.includes?(key)
+      @visited << key
+      return nil
+    end
+    @fragment_work -= size
+    @report.stop("Validation aborted.") if @fragment_work < 0
+    nil
+  end
+
+  # The names spread directly by *spreads*, each once.
+  private def distinct(spreads : Array(FragmentSpread)) : Array(String)
+    held = @names[spreads.object_id]?
+    return held if held
+    seen = Set(String).new
+    names = [] of String
+    spreads.each do |s|
+      unless seen.includes?(s.name)
+        seen << s.name
+        names << s.name
+      end
+      nil
+    end
+    @names[spreads.object_id] = names
+    names
+  end
+
+  # Every fragment reachable from *roots*, in the order found. *charged* counts
+  # the walk against the fragment work.
+  def reachable(roots : Array(String), charged : Bool) : Array(FragmentDefinition)
+    found = [] of FragmentDefinition
+    seen = Set(String).new
+    queue = [] of String
+    roots.each do |n|
+      unless seen.includes?(n)
+        seen << n
+        queue << n
+      end
+      nil
+    end
+    i = 0
+    while i < queue.size && !@report.aborted
+      d = fragment(queue[i])
+      i += 1
+      next unless d
+      found << d
+      inner = spreads(d.selections)
+      next if inner.empty?
+      names = distinct(inner)
+      if charged
+        inner.size == 1 ? spend(inner.object_id, 1) : spend(names.object_id, names.size)
+      end
+      names.each do |n|
+        unless seen.includes?(n)
+          seen << n
+          queue << n
+        end
+        nil
+      end
+    end
+    found
+  end
+
+  def referenced(operation : OperationDefinition) : Array(FragmentDefinition)
+    held = @referenced[operation.object_id]?
+    return held if held
+    found = reachable(distinct(spreads(operation.selections)), true)
+    @referenced[operation.object_id] = found
+    found
+  end
+
+  # --- variables -------------------------------------------------------------
+
+  # The variables written in one definition.
+  def usages(node : OperationDefinition | FragmentDefinition) : Array(Usage)
+    held = @local[node.object_id]?
+    return held if held
+    types = TypeInfo.new(@schema)
+    collector = UsageCollector.new(types)
+    Walker.new(types, Report.new(1), [collector] of Rule).usages_of(node)
+    @local[node.object_id] = collector.found
+    collector.found
+  end
+
+  # The variables an operation writes, itself or through its fragments.
+  def all_usages(operation : OperationDefinition) : Array(Usage)
+    return usages(operation) if spreads(operation.selections).empty?
+    held = @recursive[operation.object_id]?
+    return held if held
+    fragments = referenced(operation)
+    spend(fragments.object_id, fragments.size)
+    found = [] of Usage
+    usages(operation).each do |u|
+      found << u
+      nil
+    end
+    i = 0
+    while i < fragments.size && !@report.aborted
+      local = usages(fragments[i])
+      spend(local.object_id, local.size)
+      local.each do |u|
+        found << u
+        nil
+      end
+      i += 1
+    end
+    @recursive[operation.object_id] = found
+    found
+  end
+
+  # --- types -----------------------------------------------------------------
+
+  def abstract?(name : String) : Bool
+    t = @schema.type?(name)
+    t ? t.kind.interface? || t.kind.union? : false
+  end
+
+  # The object types an abstract type can be, kept.
+  def possible(name : String) : Set(String)
+    held = @possible[name]?
+    return held if held
+    made = Set(String).new
+    @schema.possible(name).each do |n|
+      made << n
+      nil
+    end
+    @possible[name] = made
+    made
+  end
+
+  # Whether *sub*, an object or interface, is one of the things *super* can be.
+  def subtype?(super_name : String, sub : String) : Bool
+    t = @schema.type?(super_name)
+    return false unless t
+    return t.members.includes?(sub) if t.kind.union?
+    return false unless t.kind.interface?
+    s = @schema.type?(sub)
+    s ? s.interfaces.includes?(super_name) : false
+  end
+
+  def overlap?(a : String, b : String) : Bool
+    return true if a == b
+    if abstract?(a)
+      if abstract?(b)
+        others = possible(b)
+        possible(a).each do |n|
+          return true if others.includes?(n)
+          nil
+        end
+        return false
+      end
+      return subtype?(a, b)
+    end
+    abstract?(b) ? subtype?(b, a) : false
+  end
+
+  # Whether a value of type *given* fits a place of type *wanted*.
+  def fits?(given : TypeRef, wanted : TypeRef) : Bool
+    if wanted.non_null?
+      return given.non_null? && fits?(given.nullable, wanted.nullable)
+    end
+    return fits?(given.nullable, wanted) if given.non_null?
+    if wanted.wrap.list?
+      return given.wrap.list? && fits?(given.item, wanted.item)
+    end
+    return false if given.wrap.list?
+    return true if given.name == wanted.name
+    t = @schema.type?(given.name)
+    return false unless t && abstract?(wanted.name) && (t.kind.interface? || t.kind.object?)
+    subtype?(wanted.name, given.name)
+  end
+end
+
+# ` Did you mean "a", "b", or "c"?` for up to five names in the given order.
+pub def suggestion(names : Array(String), lead : String = "") : String
+  return "" if names.empty?
+  shown = [] of String
+  i = 0
+  while i < names.size && i < 5
+    shown << "\"" + names[i] + "\""
+    i += 1
+  end
+  list = ""
+  if shown.size == 1
+    list = shown[0]
+  elsif shown.size == 2
+    list = shown[0] + " or " + shown[1]
+  else
+    i = 0
+    while i < shown.size - 1
+      list += shown[i] + ", "
+      i += 1
+    end
+    list += "or " + shown[shown.size - 1]
+  end
+  " Did you mean " + lead + list + "?"
+end
+
+# The names closest to *word*.
+pub def close_to(word : String, names : Array(String)) : String
+  Coercion.did_you_mean(word, names, "")
+end
+
+# A name as graphql-js prints it in a message: at most 100 characters.
+pub def shorten(name : String) : String
+  Coercion.truncate(name, 100)
+end

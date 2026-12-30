@@ -1,0 +1,36 @@
+module validation/rules/possible_fragment_spreads
+
+import ast::*
+import validation/rules/walk::{Rule, composite_type?}
+import validation/rules/context::{Checker}
+
+# A fragment is spread only where its type can apply.
+pub class PossibleFragmentSpreadsRule
+  def initialize(@ctx : Checker)
+  end
+
+  # *type* when it is composite and can never be a *parent*.
+  def never(found : String?, parent : String?) : Bool
+    return false unless found && parent
+    return false unless composite_type?(@ctx.schema, found) && composite_type?(@ctx.schema, parent)
+    !@ctx.overlap?(found, parent)
+  end
+end
+
+impl Rule for PossibleFragmentSpreadsRule
+  def enter_inline_fragment(node : InlineFragment) : Nil
+    t = @ctx.types.type
+    found = t ? t.name : nil
+    parent = @ctx.types.parent_type
+    return nil unless never(found, parent)
+    @ctx.report.error("Fragment cannot be spread here as objects of type \"#{parent}\" can never be of type \"#{found}\".", [node.loc])
+  end
+
+  def enter_fragment_spread(node : FragmentSpread) : Nil
+    d = @ctx.fragment(node.name)
+    return nil unless d
+    parent = @ctx.types.parent_type
+    return nil unless never(d.type_condition, parent)
+    @ctx.report.error("Fragment \"#{node.name}\" cannot be spread here as objects of type \"#{parent}\" can never be of type \"#{d.type_condition}\".", [node.loc])
+  end
+end

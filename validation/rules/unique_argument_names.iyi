@@ -1,0 +1,42 @@
+module validation/rules/unique_argument_names
+
+import ast::*
+import validation/rules/walk::{Rule}
+import validation/rules/context::{Checker}
+
+# No field or directive is given an argument twice.
+pub class UniqueArgumentNamesRule
+  def initialize(@ctx : Checker)
+  end
+
+  def check(args : Array(Argument)) : Nil
+    return nil if args.size < 2
+    names = [] of String
+    places = {} of String => Array(Loc)
+    args.each do |a|
+      unless found = places[a.name]?
+        found = [] of Loc
+        places[a.name] = found
+        names << a.name
+      end
+      found << a.loc
+      nil
+    end
+    names.each do |name|
+      locs = places[name]
+      @ctx.report.error("There can be only one argument named \"#{name}\".", locs) if locs.size > 1
+      nil
+    end
+    nil
+  end
+end
+
+impl Rule for UniqueArgumentNamesRule
+  def enter_field(node : Field) : Nil
+    check(node.arguments)
+  end
+
+  def enter_directive(node : Directive, location : String) : Nil
+    check(node.arguments)
+  end
+end

@@ -1,0 +1,545 @@
+module validation/rules/walk
+
+import ast::*
+import schema::{Schema, TypeRef, TypeDef, FieldDef, InputValueDef, DirectiveDef}
+import wire::{GraphQLError, Location}
+
+# One visit of a document for many rules at once, as graphql-js's parallel
+# visitor does it, so errors come out in the same order. Selection sets are
+# walked with a list of their own: a request decides how deep they go.
+
+# What a rule may hear. Every hook does nothing unless a rule says otherwise.
+pub trait Rule
+  def enter_document(document : Document) : Nil
+  end
+
+  def leave_document(document : Document) : Nil
+  end
+
+  def enter_operation(node : OperationDefinition) : Nil
+  end
+
+  def leave_operation(node : OperationDefinition) : Nil
+  end
+
+  def enter_fragment(node : FragmentDefinition) : Nil
+  end
+
+  def enter_variable_definition(node : VariableDefinition) : Nil
+  end
+
+  # A type name: in a variable's type or a type condition.
+  def enter_named_type(name : String, loc : Loc) : Nil
+  end
+
+  # *location* is the directive location the node written on stands for.
+  def enter_directive(node : Directive, location : String) : Nil
+  end
+
+  def leave_directive(node : Directive) : Nil
+  end
+
+  # *directive* is nil for a field's argument.
+  def enter_argument(node : Argument, directive : Directive?) : Nil
+  end
+
+  # Not called for an inline fragment's set, which is part of its parent's.
+  def enter_selection_set(selections : Array(Selection)) : Nil
+  end
+
+  def enter_field(node : Field) : Nil
+  end
+
+  def leave_field(node : Field) : Nil
+  end
+
+  def enter_fragment_spread(node : FragmentSpread) : Nil
+  end
+
+  def enter_inline_fragment(node : InlineFragment) : Nil
+  end
+
+  # A literal. *nested*: it is inside a list or an object.
+  def enter_value(node : Value, nested : Bool) : Nil
+  end
+
+  def enter_object_value : Nil
+  end
+
+  def leave_object_value : Nil
+  end
+
+  def enter_object_field(node : Argument) : Nil
+  end
+
+  def enter_variable(node : Variable) : Nil
+  end
+end
+
+# The errors found, and whether validation has given up.
+pub class Report
+  getter errors : Array(GraphQLError)
+  getter aborted : Bool
+
+  def initialize(@max_errors : Int32)
+    @errors = [] of GraphQLError
+    @aborted = false
+  end
+
+  def add(error : GraphQLError) : Nil
+    return nil if @aborted
+    if @errors.size >= @max_errors
+      stop("Too many validation errors, error limit reached. Validation aborted.")
+      return nil
+    end
+    @errors << error
+    nil
+  end
+
+  def error(text : String, locs : Array(Loc)) : Nil
+    add(GraphQLError.new(text, "GRAPHQL_VALIDATION_FAILED", places(locs)))
+  end
+
+  # Ends validation with one last error, past the limit if need be.
+  def stop(text : String) : Nil
+    return nil if @aborted
+    @aborted = true
+    @errors << GraphQLError.new(text, "GRAPHQL_VALIDATION_FAILED")
+    nil
+  end
+end
+
+pub def places(locs : Array(Loc)) : Array(Location)
+  made = [] of Location
+  locs.each do |l|
+    made << Location.new(l.line, l.column) if l.line > 0
+    nil
+  end
+  made
+end
+
+# A type as the schema sees it, or nil when the schema has no such name.
+pub def type_from(schema : Schema, node : TypeNode) : TypeRef?
+  case node
+  when NamedType
+    schema.type?(node.name) ? TypeRef.named(node.name) : nil
+  when ListType
+    of = type_from(schema, node.of)
+    of ? of.list : nil
+  else
+    of = type_from(schema, node.of)
+    of ? of.non_null : nil
+  end
+end
+
+pub def composite_type?(schema : Schema, name : String) : Bool
+  t = schema.type?(name)
+  return false if t.nil?
+  t.kind.object? || t.kind.interface? || t.kind.union?
+end
+
+pub def input?(schema : Schema, name : String) : Bool
+  t = schema.type?(name)
+  return false if t.nil?
+  t.kind.scalar? || t.kind.enum? || t.kind.input_object?
+end
+
+pub def output?(schema : Schema, name : String) : Bool
+  t = schema.type?(name)
+  t ? !t.kind.input_object? : false
+end
+
+# What the schema says of the place the walk is at (graphql-js TypeInfo).
+pub class TypeInfo
+  getter directive : DirectiveDef?
+
+  def initialize(@schema : Schema)
+    @types = [] of TypeRef?
+    @parents = [] of String?
+    @inputs = [] of TypeRef?
+    @fields = [] of FieldDef?
+    @defaults = [] of Bool
+    @directive = nil
+  end
+
+  # The output type of the field or condition the walk is in.
+  def type : TypeRef?
+    @types.empty? ? nil : @types[@types.size - 1]
+  end
+
+  # The composite type the selections are read on.
+  def parent_type : String?
+    @parents.empty? ? nil : @parents[@parents.size - 1]
+  end
+
+  def input_type : TypeRef?
+    @inputs.empty? ? nil : @inputs[@inputs.size - 1]
+  end
+
+  def parent_input_type : TypeRef?
+    @inputs.size < 2 ? nil : @inputs[@inputs.size - 2]
+  end
+
+  def field_def : FieldDef?
+    @fields.empty? ? nil : @fields[@fields.size - 1]
+  end
+
+  # Whether the place the walk is at has a default of its own.
+  def has_default? : Bool
+    @defaults.empty? ? false : @defaults[@defaults.size - 1]
+  end
+
+  def enter_selection_set : Nil
+    t = type
+    name = t ? t.name : nil
+    @parents << (name && composite_type?(@schema, name) ? name : nil)
+    nil
+  end
+
+  def leave_selection_set : Nil
+    @parents.pop
+    nil
+  end
+
+  def enter_operation(node : OperationDefinition) : Nil
+    name = root_name(node.kind)
+    t = name ? @schema.type?(name) : nil
+    @types << (name && t && t.kind.object? ? TypeRef.named(name) : nil)
+    nil
+  end
+
+  def root_name(kind : OperationKind) : String?
+    case kind
+    when OperationKind::Query    then @schema.query
+    when OperationKind::Mutation then @schema.mutation
+    else                              @schema.subscription
+    end
+  end
+
+  def enter_field(node : Field) : Nil
+    parent = parent_type
+    found = parent ? @schema.field_on(parent, node.name) : nil
+    @fields << found
+    @types << (found && output?(@schema, found.type.name) ? found.type : nil)
+    nil
+  end
+
+  def leave_field : Nil
+    @fields.pop
+    @types.pop
+    nil
+  end
+
+  def enter_fragment(condition : String?) : Nil
+    name = condition
+    if name.nil?
+      t = type
+      name = t ? t.name : nil
+    end
+    @types << (name && output?(@schema, name) ? TypeRef.named(name) : nil)
+    nil
+  end
+
+  def leave_type : Nil
+    @types.pop
+    nil
+  end
+
+  def enter_variable_definition(node : VariableDefinition) : Nil
+    t = type_from(@schema, node.type)
+    @inputs << (t && input?(@schema, t.name) ? t : nil)
+    nil
+  end
+
+  def leave_input : Nil
+    @inputs.pop
+    nil
+  end
+
+  def enter_directive(node : Directive) : Nil
+    @directive = @schema.directives[node.name]?
+    nil
+  end
+
+  def leave_directive : Nil
+    @directive = nil
+    nil
+  end
+
+  def enter_argument(node : Argument) : Nil
+    args = nil
+    if d = @directive
+      args = d.args
+    elsif f = field_def
+      args = f.args
+    end
+    found = args ? args.find { |a| a.name == node.name } : nil
+    push_input(found)
+    nil
+  end
+
+  def enter_list : Nil
+    t = input_type
+    item : TypeRef? = nil
+    if t && t.list?
+      item = t.item
+    end
+    @defaults << false
+    @inputs << (item && input?(@schema, item.name) ? item : nil)
+    nil
+  end
+
+  def enter_object_field(node : Argument) : Nil
+    t = input_type
+    object = t ? @schema.type?(t.name) : nil
+    found = object && object.kind.input_object? ? object.input_fields.find { |f| f.name == node.name } : nil
+    push_input(found)
+    nil
+  end
+
+  def leave_value : Nil
+    @defaults.pop
+    @inputs.pop
+    nil
+  end
+
+  private def push_input(found : InputValueDef?) : Nil
+    @defaults << (found ? !found.default.nil? : false)
+    @inputs << (found && input?(@schema, found.type.name) ? found.type : nil)
+    nil
+  end
+end
+
+# A selection set still being walked, and what it hangs from.
+pub class Open
+  getter selections : Array(Selection)
+  getter origin : Field | InlineFragment | Nil
+  property index : Int32
+
+  def initialize(@selections : Array(Selection), @origin : Field | InlineFragment | Nil)
+    @index = 0
+  end
+end
+
+pub def has_selection_set?(node : Field) : Bool
+  node.braces || !node.selections.empty?
+end
+
+pub class Walker
+  def initialize(@types : TypeInfo, @report : Report, @rules : Array(Rule))
+  end
+
+  def document(node : Document) : Nil
+    @rules.each { |r| r.enter_document(node) }
+    node.definitions.each do |d|
+      definition(d) unless @report.aborted
+      nil
+    end
+    return nil if @report.aborted
+    @rules.each { |r| r.leave_document(node) }
+    nil
+  end
+
+  def definition(node : Definition) : Nil
+    case node
+    when OperationDefinition then operation(node)
+    when FragmentDefinition  then fragment(node)
+    end
+    nil
+  end
+
+  # A definition without its variable definitions, for what it uses.
+  def usages_of(node : OperationDefinition | FragmentDefinition) : Nil
+    case node
+    when OperationDefinition
+      @types.enter_operation(node)
+      directives(node.directives, operation_location(node.kind))
+      selections(node.selections)
+      @types.leave_type
+    when FragmentDefinition
+      fragment(node)
+    end
+    nil
+  end
+
+  private def operation(node : OperationDefinition) : Nil
+    @types.enter_operation(node)
+    @rules.each { |r| r.enter_operation(node) }
+    node.variables.each do |v|
+      variable_definition(v) unless @report.aborted
+      nil
+    end
+    directives(node.directives, operation_location(node.kind))
+    selections(node.selections)
+    @rules.each { |r| r.leave_operation(node) } unless @report.aborted
+    @types.leave_type
+    nil
+  end
+
+  private def fragment(node : FragmentDefinition) : Nil
+    @types.enter_fragment(node.type_condition)
+    @rules.each { |r| r.enter_fragment(node) }
+    node_name(node.type_condition, node.type_condition_loc)
+    directives(node.directives, "FRAGMENT_DEFINITION")
+    selections(node.selections)
+    @types.leave_type
+    nil
+  end
+
+  private def variable_definition(node : VariableDefinition) : Nil
+    @types.enter_variable_definition(node)
+    @rules.each { |r| r.enter_variable_definition(node) }
+    named = node.type
+    while true
+      case named
+      when NamedType
+        node_name(named.name, named.loc)
+        break
+      when ListType then named = named.of
+      else               named = named.of
+      end
+    end
+    if default = node.default
+      value(default, false)
+    end
+    directives(node.directives, "VARIABLE_DEFINITION")
+    @types.leave_input
+    nil
+  end
+
+  private def node_name(name : String, loc : Loc) : Nil
+    @rules.each { |r| r.enter_named_type(name, loc) }
+    nil
+  end
+
+  private def directives(nodes : Array(Directive), location : String) : Nil
+    nodes.each do |node|
+      unless @report.aborted
+        @types.enter_directive(node)
+        @rules.each { |r| r.enter_directive(node, location) }
+        arguments(node.arguments, node)
+        @rules.each { |r| r.leave_directive(node) }
+        @types.leave_directive
+      end
+      nil
+    end
+    nil
+  end
+
+  private def arguments(nodes : Array(Argument), directive : Directive?) : Nil
+    nodes.each do |node|
+      unless @report.aborted
+        @types.enter_argument(node)
+        @rules.each { |r| r.enter_argument(node, directive) }
+        value(node.value, false)
+        @types.leave_value
+      end
+      nil
+    end
+    nil
+  end
+
+  # A literal and what is in it. The parser bounds how deep it goes.
+  private def value(node : Value, nested : Bool) : Nil
+    return nil if @report.aborted
+    if node.is_a?(Variable)
+      @rules.each { |r| r.enter_variable(node) }
+      return nil
+    end
+    @rules.each { |r| r.enter_value(node, nested) }
+    case node
+    when ListValue
+      @types.enter_list
+      node.items.each { |item| value(item, true) }
+      @types.leave_value
+    when ObjectValue
+      @rules.each { |r| r.enter_object_value }
+      node.fields.each do |f|
+        @types.enter_object_field(f)
+        @rules.each { |r| r.enter_object_field(f) }
+        value(f.value, true)
+        @types.leave_value
+        nil
+      end
+      @rules.each { |r| r.leave_object_value }
+    end
+    nil
+  end
+
+  private def selections(root : Array(Selection)) : Nil
+    open = [] of Open
+    enter_set(root)
+    open << Open.new(root, nil)
+    while !open.empty? && !@report.aborted
+      top = open[open.size - 1]
+      if top.index < top.selections.size
+        s = top.selections[top.index]
+        top.index += 1
+        case s
+        when Field
+          enter_field(s)
+          if has_selection_set?(s)
+            enter_set(s.selections)
+            open << Open.new(s.selections, s)
+          else
+            leave_field(s)
+          end
+        when FragmentSpread
+          @rules.each { |r| r.enter_fragment_spread(s) }
+          directives(s.directives, "FRAGMENT_SPREAD")
+        when InlineFragment
+          enter_inline(s)
+          open << Open.new(s.selections, s)
+        end
+      else
+        open.pop
+        @types.leave_selection_set
+        origin = top.origin
+        case origin
+        when Field          then leave_field(origin)
+        when InlineFragment then @types.leave_type
+        end
+      end
+    end
+    nil
+  end
+
+  private def enter_set(set : Array(Selection)) : Nil
+    @types.enter_selection_set
+    @rules.each { |r| r.enter_selection_set(set) }
+    nil
+  end
+
+  private def enter_field(node : Field) : Nil
+    @types.enter_field(node)
+    @rules.each { |r| r.enter_field(node) }
+    arguments(node.arguments, nil)
+    directives(node.directives, "FIELD")
+    nil
+  end
+
+  private def leave_field(node : Field) : Nil
+    @rules.each { |r| r.leave_field(node) }
+    @types.leave_field
+    nil
+  end
+
+  private def enter_inline(node : InlineFragment) : Nil
+    @types.enter_fragment(node.type_condition)
+    @rules.each { |r| r.enter_inline_fragment(node) }
+    if condition = node.type_condition
+      node_name(condition, node.type_condition_loc)
+    end
+    directives(node.directives, "INLINE_FRAGMENT")
+    @types.enter_selection_set
+    nil
+  end
+end
+
+pub def operation_location(kind : OperationKind) : String
+  case kind
+  when OperationKind::Query    then "QUERY"
+  when OperationKind::Mutation then "MUTATION"
+  else                              "SUBSCRIPTION"
+  end
+end

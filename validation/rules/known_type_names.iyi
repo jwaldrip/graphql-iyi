@@ -1,0 +1,56 @@
+module validation/rules/known_type_names
+
+import std/set
+import ast::*
+import validation/rules/walk::{Rule}
+import validation/rules/context::{Checker, close_to}
+
+# Every type named in a variable's type or a type condition is in the schema.
+
+# The types every schema answers, whether or not the model lists them yet.
+def introspection_type?(name : String) : Bool
+  case name
+  when "__Schema", "__Type", "__TypeKind", "__Field", "__InputValue", "__EnumValue", "__Directive", "__DirectiveLocation"
+    true
+  else
+    false
+  end
+end
+
+pub class KnownTypeNamesRule
+  def initialize(@ctx : Checker)
+    @defined = Set(String).new
+  end
+end
+
+impl Rule for KnownTypeNamesRule
+  def enter_document(document : Document) : Nil
+    @defined = Set(String).new
+    document.definitions.each do |d|
+      @defined << d.name if d.is_a?(TypeDefinition) && !d.extension
+      nil
+    end
+    nil
+  end
+
+  def enter_named_type(name : String, loc : Loc) : Nil
+    return nil if @ctx.schema.type?(name) || @defined.includes?(name) || introspection_type?(name)
+    # Past the error limit nobody reads the suggestions.
+    return nil if @ctx.report.aborted
+    names = [] of String
+    seen = Set(String).new
+    @ctx.schema.types.keys.each do |n|
+      seen << n
+      names << n
+      nil
+    end
+    @ctx.document.definitions.each do |d|
+      if d.is_a?(TypeDefinition) && !d.extension && !seen.includes?(d.name)
+        seen << d.name
+        names << d.name
+      end
+      nil
+    end
+    @ctx.report.error("Unknown type \"#{name}\"." + close_to(name, names), [loc])
+  end
+end

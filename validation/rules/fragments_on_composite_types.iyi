@@ -1,0 +1,28 @@
+module validation/rules/fragments_on_composite_types
+
+import ast::*
+import validation/rules/walk::{Rule, composite_type?}
+import validation/rules/context::{Checker}
+
+# A type condition names an object, interface or union.
+pub class FragmentsOnCompositeTypesRule
+  def initialize(@ctx : Checker)
+  end
+
+  def leaf?(name : String) : Bool
+    !@ctx.schema.type?(name).nil? && !composite_type?(@ctx.schema, name)
+  end
+end
+
+impl Rule for FragmentsOnCompositeTypesRule
+  def enter_inline_fragment(node : InlineFragment) : Nil
+    condition = node.type_condition
+    return nil unless condition && leaf?(condition)
+    @ctx.report.error("Fragment cannot condition on non composite type \"#{condition}\".", [node.type_condition_loc])
+  end
+
+  def enter_fragment(node : FragmentDefinition) : Nil
+    return nil unless leaf?(node.type_condition)
+    @ctx.report.error("Fragment \"#{node.name}\" cannot condition on non composite type \"#{node.type_condition}\".", [node.type_condition_loc])
+  end
+end
