@@ -50,6 +50,12 @@ class Mutation
   def bump : Int32
     1
   end
+
+  # An object under the mutation root, where `@defer` is allowed.
+  @[Field]
+  def again : Query
+    Query.new
+  end
 end
 
 class Subscription
@@ -522,9 +528,12 @@ end
 
 test "a GET that is not a query is refused before anything streams" do
   served do |url|
-    deferred = get(url, "query=mutation+%7B+...+%40defer+%7B+bump+%7D+%7D", V2 + ", application/json")
+    deferred = get(url, "query=mutation+%7B+again+%7B+...+%40defer+%7B+hello+%7D+%7D+%7D", V2 + ", application/json")
     assert_eq 405, deferred.status
     assert_eq "POST", deferred.allow
+    bare = get(url, "query=mutation+%7B+bump+%7D", JSON_TYPE)
+    assert_eq 405, bare.status
+    assert_eq "POST", bare.allow
     events = get(url, "query=subscription+%7B+count+%7D", APOLLO)
     assert_eq 405, events.status
     plain = get(url, "query=subscription+%7B+count+%7D", JSON_TYPE)
