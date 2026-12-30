@@ -41,11 +41,14 @@ class Shape
   getter type : TypeRef
   getter params : Array(Param)
   getter note : String?
+  # Nil where an interface's field is not deprecated, as the spec asks.
+  getter deprecated : String?
 
-  def initialize(@field : FieldDef, @method : String, @type : TypeRef, @params : Array(Param), @note : String?)
+  def initialize(@field : FieldDef, @method : String, @type : TypeRef, @params : Array(Param), @note : String?, @deprecated : String?)
   end
 end
 
+# Writes the stubs of one schema. Make one for each run.
 pub class Scaffold
   getter errors : Array(GraphQLError)
 
@@ -222,7 +225,7 @@ pub class Scaffold
     r = ref.nullable
     inner = r.of
     if r.wrap.list? && inner
-      return nil unless inner.non_null?
+      return nil unless inner.non_null? && literal_type?(inner.name)
       items = [] of String
       if v.is_a?(ListValue)
         v.items.each do |x|
@@ -255,6 +258,13 @@ pub class Scaffold
     else
       nil
     end
+  end
+
+  # Whether dsl has a GraphQL literal for a value of the type, which it asks of a
+  # list's items even when the list is empty.
+  private def literal_type?(name : String) : Bool
+    return true if name == "Int" || name == "Float" || name == "String" || name == "Boolean" || @constants.has_key?(name)
+    name == "Int64" && library_scalar(name) == "Int64" && @scalars[name]?.nil?
   end
 
   # ---- field shapes ----
@@ -317,7 +327,13 @@ pub class Scaffold
       end
       params, lost = params_of(t, f, shared)
       note = note ? note + "\n" + lost : lost unless lost.nil?
-      made[f.name] = Shape.new(f, method, type, params, note)
+      deprecated = f.deprecated
+      if deprecated && supers.any? { |i| (above = i.field?(f.name)) ? above.deprecated.nil? : false }
+        said = "# gqlgen: `#{t.name}.#{f.name}` is deprecated in the schema, which an interface's field that is not forbids."
+        note = note ? note + "\n" + said : said
+        deprecated = nil
+      end
+      made[f.name] = Shape.new(f, method, type, params, note, deprecated)
       nil
     end
     made
@@ -491,7 +507,7 @@ pub class Scaffold
   private def annotation_of(s : Shape) : String
     head = [] of String
     head << "name: " + literal(s.field.name) unless camel(s.method) == s.field.name
-    head.concat(options(s.field.description, s.field.deprecated))
+    head.concat(options(s.field.description, s.deprecated))
     head.empty? ? "@[Field]" : "@[Field(#{head.join(", ")})]"
   end
 
@@ -566,7 +582,7 @@ pub class Scaffold
       comment(lines, s)
       tail = [] of String
       tail << "name: " + literal(s.field.name) unless camel(s.method) == s.field.name
-      tail.concat(options(s.field.description, s.field.deprecated))
+      tail.concat(options(s.field.description, s.deprecated))
       line = "  field #{s.method} : #{written(s.type)}"
       line += ", " + tail.join(", ") unless tail.empty?
       lines << line

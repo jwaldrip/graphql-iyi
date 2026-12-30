@@ -10,8 +10,11 @@ import typed/gen/types::{NewFilm}
 
 client = GraphqlIyi::Testing.client(engine) { NoContext.new }
 
+# The first state and the last: in between, the taglines land in any order.
+states = 0
 FilmsQuery.new(tagline: true).each(client) do |result|
-  if data = result.data
+  states += 1
+  if (data = result.data) && (states == 1 || !result.has_next)
     rows = data.films.map do |f|
       card = f.film_card
       more = f.more

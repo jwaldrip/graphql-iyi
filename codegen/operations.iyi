@@ -17,6 +17,7 @@ import execution::{Names}
 import language
 import codegen/names::{literal, camel, snake, pascal, type_name, unique, method_name, reserved_type?}
 
+# What `Codegen::Config` holds, for the generator of operations.
 pub class Options
   getter module_path : String
   getter alias_path : String
@@ -124,6 +125,7 @@ class Getter
   end
 end
 
+# Writes the modules of one document. Make one for each run.
 pub class Generator
   getter errors : Array(GraphQLError)
   # Each operation's document as its `DOCUMENT` holds it, by operation name.

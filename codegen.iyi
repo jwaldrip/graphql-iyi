@@ -40,6 +40,7 @@ pub class Config
   end
 end
 
+# One generated file: its path under `--out`, and its text.
 pub struct SourceFile
   getter path : String
   getter text : String
@@ -248,7 +249,32 @@ def load(command : Command) : Schema | Int32
   made = Sdl.parse(text)
   return report(made, files) unless made.is_a?(Schema)
   errors = Validation::Types.check(made)
+  tolerated = overdeprecated(made)
+  errors = errors.reject { |e| tolerated.has_key?(e.text) }
   errors.empty? ? made : report(errors, files)
+end
+
+# What the type rules say of a field deprecated where its interface's is not.
+# GitHub's published schema has such fields; a client does not care, and `server`
+# leaves the mark off the stub.
+def overdeprecated(schema : Schema) : Hash(String, Bool)
+  found = {} of String => Bool
+  schema.types.values.each do |t|
+    t.interfaces.each do |name|
+      i = schema.type?(name)
+      next nil if i.nil?
+      i.fields.each do |f|
+        own = t.field?(f.name)
+        if own && own.deprecated && f.deprecated.nil?
+          found["Interface field #{name}.#{f.name} is not deprecated, so implementation field #{t.name}.#{f.name} must not be deprecated."] = true
+        end
+        nil
+      end
+      nil
+    end
+    nil
+  end
+  found
 end
 
 # An introspection answer, with or without the `data` it came in.

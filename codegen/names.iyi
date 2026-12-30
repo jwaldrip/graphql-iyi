@@ -36,14 +36,17 @@ pub def reserved_type?(s : String) : Bool
   end
 end
 
+# *s* as an iyi string literal.
 pub def literal(s : String) : String
   s.inspect
 end
 
+# `A` to `Z`, as GraphQL names are written.
 pub def upper?(c : Char) : Bool
   c >= 'A' && c <= 'Z'
 end
 
+# `a` to `z`.
 pub def lower?(c : Char) : Bool
   c >= 'a' && c <= 'z'
 end
