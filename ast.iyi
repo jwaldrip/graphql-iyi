@@ -141,8 +141,10 @@ pub class Field
   getter directives : Array(Directive)
   getter selections : Array(Selection)
   getter loc : Loc
+  # Written with `{ }`, which may hold nothing.
+  getter braces : Bool
 
-  def initialize(@name : String, @alias_name : String? = nil, @arguments : Array(Argument) = [] of Argument, @directives : Array(Directive) = [] of Directive, @selections : Array(Selection) = [] of Selection, @loc : Loc = Loc.new)
+  def initialize(@name : String, @alias_name : String? = nil, @arguments : Array(Argument) = [] of Argument, @directives : Array(Directive) = [] of Directive, @selections : Array(Selection) = [] of Selection, @loc : Loc = Loc.new, @braces : Bool = false)
   end
 
   def response_key : String
@@ -164,8 +166,9 @@ pub class InlineFragment
   getter directives : Array(Directive)
   getter selections : Array(Selection)
   getter loc : Loc
+  getter type_condition_loc : Loc
 
-  def initialize(@type_condition : String?, @directives : Array(Directive) = [] of Directive, @selections : Array(Selection) = [] of Selection, @loc : Loc = Loc.new)
+  def initialize(@type_condition : String?, @directives : Array(Directive) = [] of Directive, @selections : Array(Selection) = [] of Selection, @loc : Loc = Loc.new, @type_condition_loc : Loc = Loc.new)
   end
 end
 
@@ -181,8 +184,11 @@ pub class VariableDefinition
   getter default : Value?
   getter directives : Array(Directive)
   getter loc : Loc
+  getter description : String?
+  # The description was a block string.
+  getter block_description : Bool
 
-  def initialize(@name : String, @type : TypeNode, @default : Value? = nil, @directives : Array(Directive) = [] of Directive, @loc : Loc = Loc.new)
+  def initialize(@name : String, @type : TypeNode, @default : Value? = nil, @directives : Array(Directive) = [] of Directive, @loc : Loc = Loc.new, @description : String? = nil, @block_description : Bool = false)
   end
 end
 
@@ -194,8 +200,10 @@ pub class OperationDefinition
   getter selections : Array(Selection)
   getter description : String?
   getter loc : Loc
+  getter block_description : Bool
+  getter name_loc : Loc
 
-  def initialize(@kind : OperationKind, @name : String?, @variables : Array(VariableDefinition), @directives : Array(Directive), @selections : Array(Selection), @description : String? = nil, @loc : Loc = Loc.new)
+  def initialize(@kind : OperationKind, @name : String?, @variables : Array(VariableDefinition), @directives : Array(Directive), @selections : Array(Selection), @description : String? = nil, @loc : Loc = Loc.new, @block_description : Bool = false, @name_loc : Loc = Loc.new)
   end
 end
 
@@ -206,8 +214,11 @@ pub class FragmentDefinition
   getter selections : Array(Selection)
   getter description : String?
   getter loc : Loc
+  getter block_description : Bool
+  getter name_loc : Loc
+  getter type_condition_loc : Loc
 
-  def initialize(@name : String, @type_condition : String, @directives : Array(Directive), @selections : Array(Selection), @description : String? = nil, @loc : Loc = Loc.new)
+  def initialize(@name : String, @type_condition : String, @directives : Array(Directive), @selections : Array(Selection), @description : String? = nil, @loc : Loc = Loc.new, @block_description : Bool = false, @name_loc : Loc = Loc.new, @type_condition_loc : Loc = Loc.new)
   end
 end
 
@@ -228,8 +239,9 @@ pub class InputValueDefinition
   getter description : String?
   getter directives : Array(Directive)
   getter loc : Loc
+  getter block_description : Bool
 
-  def initialize(@name : String, @type : TypeNode, @default : Value? = nil, @description : String? = nil, @directives : Array(Directive) = [] of Directive, @loc : Loc = Loc.new)
+  def initialize(@name : String, @type : TypeNode, @default : Value? = nil, @description : String? = nil, @directives : Array(Directive) = [] of Directive, @loc : Loc = Loc.new, @block_description : Bool = false)
   end
 end
 
@@ -240,8 +252,9 @@ pub class FieldDefinition
   getter description : String?
   getter directives : Array(Directive)
   getter loc : Loc
+  getter block_description : Bool
 
-  def initialize(@name : String, @arguments : Array(InputValueDefinition), @type : TypeNode, @description : String? = nil, @directives : Array(Directive) = [] of Directive, @loc : Loc = Loc.new)
+  def initialize(@name : String, @arguments : Array(InputValueDefinition), @type : TypeNode, @description : String? = nil, @directives : Array(Directive) = [] of Directive, @loc : Loc = Loc.new, @block_description : Bool = false)
   end
 end
 
@@ -250,8 +263,9 @@ pub class EnumValueDefinition
   getter description : String?
   getter directives : Array(Directive)
   getter loc : Loc
+  getter block_description : Bool
 
-  def initialize(@name : String, @description : String? = nil, @directives : Array(Directive) = [] of Directive, @loc : Loc = Loc.new)
+  def initialize(@name : String, @description : String? = nil, @directives : Array(Directive) = [] of Directive, @loc : Loc = Loc.new, @block_description : Bool = false)
   end
 end
 
@@ -267,8 +281,10 @@ pub class TypeDefinition
   getter members : Array(NamedType)
   getter values : Array(EnumValueDefinition)
   getter loc : Loc
+  getter block_description : Bool
+  getter name_loc : Loc
 
-  def initialize(@kind : TypeKind, @name : String, @extension : Bool = false, @description : String? = nil, @directives : Array(Directive) = [] of Directive, @interfaces : Array(NamedType) = [] of NamedType, @fields : Array(FieldDefinition) = [] of FieldDefinition, @input_fields : Array(InputValueDefinition) = [] of InputValueDefinition, @members : Array(NamedType) = [] of NamedType, @values : Array(EnumValueDefinition) = [] of EnumValueDefinition, @loc : Loc = Loc.new)
+  def initialize(@kind : TypeKind, @name : String, @extension : Bool = false, @description : String? = nil, @directives : Array(Directive) = [] of Directive, @interfaces : Array(NamedType) = [] of NamedType, @fields : Array(FieldDefinition) = [] of FieldDefinition, @input_fields : Array(InputValueDefinition) = [] of InputValueDefinition, @members : Array(NamedType) = [] of NamedType, @values : Array(EnumValueDefinition) = [] of EnumValueDefinition, @loc : Loc = Loc.new, @block_description : Bool = false, @name_loc : Loc = Loc.new)
   end
 end
 
@@ -280,8 +296,22 @@ pub class DirectiveDefinition
   getter description : String?
   getter directives : Array(Directive)
   getter loc : Loc
+  getter block_description : Bool
+  # `extend directive @name`, which only adds directives.
+  getter extension : Bool
+  getter name_loc : Loc
 
-  def initialize(@name : String, @arguments : Array(InputValueDefinition), @repeatable : Bool, @locations : Array(String), @description : String? = nil, @directives : Array(Directive) = [] of Directive, @loc : Loc = Loc.new)
+  def initialize(@name : String, @arguments : Array(InputValueDefinition), @repeatable : Bool, @locations : Array(String), @description : String? = nil, @directives : Array(Directive) = [] of Directive, @loc : Loc = Loc.new, @block_description : Bool = false, @extension : Bool = false, @name_loc : Loc = Loc.new)
+  end
+end
+
+# One `query: Name` of a schema definition, repeats included.
+pub class OperationTypeDefinition
+  getter kind : OperationKind
+  getter type : NamedType
+  getter loc : Loc
+
+  def initialize(@kind : OperationKind, @type : NamedType, @loc : Loc = Loc.new)
   end
 end
 
@@ -293,8 +323,10 @@ pub class SchemaDefinition
   getter mutation : String?
   getter subscription : String?
   getter loc : Loc
+  getter block_description : Bool
+  getter operation_types : Array(OperationTypeDefinition)
 
-  def initialize(@extension : Bool, @query : String?, @mutation : String?, @subscription : String?, @description : String? = nil, @directives : Array(Directive) = [] of Directive, @loc : Loc = Loc.new)
+  def initialize(@extension : Bool, @query : String?, @mutation : String?, @subscription : String?, @description : String? = nil, @directives : Array(Directive) = [] of Directive, @loc : Loc = Loc.new, @block_description : Bool = false, @operation_types : Array(OperationTypeDefinition) = [] of OperationTypeDefinition)
   end
 end
 
