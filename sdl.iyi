@@ -2,60 +2,24 @@ module sdl
 
 import std/json::{Any}
 import language
-import ast::{Document, Directive, TypeDefinition, DirectiveDefinition, SchemaDefinition, TypeKind}
-import ast::{TypeNode, NamedType, ListType, InputValueDefinition, FieldDefinition, EnumValueDefinition, StringValue}
-import wire::{GraphQLError}
+import coercion::{did_you_mean, natural, truncate}
+import ast::{Document, Directive, TypeDefinition, DirectiveDefinition, SchemaDefinition, TypeKind, Loc, OperationKind}
+import ast::{TypeNode, NamedType, ListType, InputValueDefinition, FieldDefinition, EnumValueDefinition}
+import ast::{Value, Variable, StringValue, ListValue, ObjectValue}
+import wire::{GraphQLError, Location}
 import schema::{Schema, TypeDef, TypeRef, FieldDef, InputValueDef, EnumValueDef, DirectiveDef}
+import schema::{builtin_scalar?, builtin_directive?, introspection_type?}
 
-# A Schema from type definitions and extensions, checked by `Validation.check_schema`.
-# Nothing is checked yet: a later definition of a name replaces an earlier one,
-# an extension of a type that is not there is dropped, and operations and
-# fragments are ignored. Without a `schema` definition the roots are the types
-# named `Query`, `Mutation` and `Subscription`.
+# A Schema from type definitions and extensions, after graphql-js's SDL rules:
+# one `schema` definition, unique names, known types and directives, directives
+# where and as often as they may be, and extensions of what is there. The type
+# system's own rules are `Validation::Types.check`, run on the result by whoever
+# needs a valid schema. Operations and fragments are ignored. Without a `schema`
+# definition the roots are the types named `Query`, `Mutation` and `Subscription`.
 pub def build(document : Document) : Schema | Array(GraphQLError)
-  schema = Schema.new("Query")
-  directives = [] of DirectiveDef
-  declared = false
-  document.definitions.each do |definition|
-    case definition
-    when TypeDefinition
-      schema.types[definition.name] = TypeDef.new(definition.kind, definition.name, definition.description) unless definition.extension
-    when DirectiveDefinition
-      directives << directive_def(definition) unless definition.extension
-    when SchemaDefinition
-      declared = true unless definition.extension
-    end
-    nil
-  end
-  # Definitions first, so that an extension may come before what it extends.
-  document.definitions.each do |definition|
-    if definition.is_a?(TypeDefinition) && !definition.extension
-      fill(schema, definition)
-    end
-    nil
-  end
-  if !declared
-    schema.mutation = "Mutation" if schema.types.has_key?("Mutation")
-    schema.subscription = "Subscription" if schema.types.has_key?("Subscription")
-  end
-  document.definitions.each do |definition|
-    case definition
-    when TypeDefinition
-      fill(schema, definition) if definition.extension
-    when SchemaDefinition
-      roots(schema, definition)
-    end
-    nil
-  end
-  directives.each do |d|
-    schema.add_directive(d)
-  end
-  schema.add_builtins
-  # Again: a schema may declare its own `@deprecated`.
-  directives.each do |d|
-    schema.add_directive(d)
-  end
-  schema
+  errors = Rules.new(document).run
+  return errors unless errors.empty?
+  assemble(document)
 end
 
 # Reads SDL text and builds it. A syntax error is the only error.
@@ -63,6 +27,408 @@ pub def parse(source : String) : Schema | Array(GraphQLError)
   document = Language.parse(source)
   return [document.to_error] if document.is_a?(Language::SyntaxError)
   build(document)
+end
+
+# --- the SDL rules -----------------------------------------------------------
+
+# graphql-js `specifiedSDLRules`, in one walk in document order.
+class Rules
+  def initialize(@document : Document)
+    @errors = [] of GraphQLError
+    @types = {} of String => TypeDefinition
+    @directives = {} of String => DirectiveDef
+    builtins = Schema.new("Query")
+    builtins.add_builtins
+    builtins.directives.values.each do |d|
+      @directives[d.name] = d
+      nil
+    end
+    @document.definitions.each do |definition|
+      case definition
+      when TypeDefinition
+        @types[definition.name] = definition unless definition.extension
+      when DirectiveDefinition
+        @directives[definition.name] = directive_def(definition) unless definition.extension
+      end
+      nil
+    end
+    @schema_definitions = 0
+    @operations = {} of String => Loc
+    @type_names = {} of String => Loc
+    @values = {} of String => Loc
+    @fields = {} of String => Loc
+    @directive_names = {} of String => Loc
+    @schema_uses = {} of String => Loc
+    @type_uses = {} of String => Loc
+    @directive_uses = {} of String => Loc
+  end
+
+  def run : Array(GraphQLError)
+    @document.definitions.each do |definition|
+      case definition
+      when SchemaDefinition    then schema_definition(definition)
+      when TypeDefinition      then type_definition(definition)
+      when DirectiveDefinition then directive_definition(definition)
+      end
+      nil
+    end
+    @errors
+  end
+
+  private def report(text : String, first : Loc, second : Loc? = nil) : Nil
+    at = [Location.new(first.line, first.column)]
+    at << Location.new(second.line, second.column) if second
+    @errors << GraphQLError.new(text, "GRAPHQL_VALIDATION_FAILED", at)
+    nil
+  end
+
+  private def schema_definition(definition : SchemaDefinition) : Nil
+    unless definition.extension
+      report("Must provide only one schema definition.", definition.loc) if @schema_definitions > 0
+      @schema_definitions += 1
+    end
+    definition.operation_types.each do |operation|
+      kind = operation_name(operation.kind)
+      if first = @operations[kind]?
+        report("There can be only one #{kind} type in schema.", first, operation.loc)
+      else
+        @operations[kind] = operation.loc
+      end
+      nil
+    end
+    unique_directives(definition.directives, @schema_uses, "")
+    directives(definition.directives, "SCHEMA")
+    definition.operation_types.each do |operation|
+      known_type(operation.type)
+      nil
+    end
+  end
+
+  private def type_definition(definition : TypeDefinition) : Nil
+    name = definition.name
+    unless definition.extension
+      if first = @type_names[name]?
+        report("There can be only one type named \"#{name}\".", first, definition.name_loc)
+      else
+        @type_names[name] = definition.name_loc
+      end
+    end
+    if definition.kind.enum?
+      definition.values.each do |v|
+        key = name + "." + v.name
+        if first = @values[key]?
+          report("Enum value \"#{key}\" can only be defined once.", first, v.loc)
+        else
+          @values[key] = v.loc
+        end
+        nil
+      end
+    end
+    definition.fields.each do |f|
+      unique_field(name + "." + f.name, f.loc)
+      nil
+    end
+    definition.input_fields.each do |f|
+      unique_field(name + "." + f.name, f.loc)
+      nil
+    end
+    definition.fields.each do |f|
+      unique_arguments(name + "." + f.name, f.arguments)
+      nil
+    end
+    unique_directives(definition.directives, @type_uses, name)
+    extension_of_type(definition) if definition.extension
+    definition.interfaces.each do |i|
+      known_type(i)
+      nil
+    end
+    directives(definition.directives, type_location(definition.kind))
+    definition.members.each do |m|
+      known_type(m)
+      nil
+    end
+    definition.fields.each do |f|
+      field(f)
+      nil
+    end
+    definition.input_fields.each do |f|
+      input_value(f, "INPUT_FIELD_DEFINITION")
+      nil
+    end
+    definition.values.each do |v|
+      unique_directives(v.directives, {} of String => Loc, "")
+      directives(v.directives, "ENUM_VALUE")
+      nil
+    end
+  end
+
+  private def unique_field(key : String, loc : Loc) : Nil
+    if first = @fields[key]?
+      report("Field \"#{key}\" can only be defined once.", first, loc)
+    else
+      @fields[key] = loc
+    end
+    nil
+  end
+
+  private def unique_arguments(parent : String, arguments : Array(InputValueDefinition)) : Nil
+    seen = {} of String => Loc
+    told = {} of String => Bool
+    arguments.each do |a|
+      if first = seen[a.name]?
+        unless told.has_key?(a.name)
+          report("Argument \"#{parent}(#{a.name}:)\" can only be defined once.", first, a.loc)
+          told[a.name] = true
+        end
+      else
+        seen[a.name] = a.loc
+      end
+      nil
+    end
+  end
+
+  private def field(definition : FieldDefinition) : Nil
+    unique_directives(definition.directives, {} of String => Loc, "")
+    definition.arguments.each do |a|
+      input_value(a, "ARGUMENT_DEFINITION")
+      nil
+    end
+    known_type(named(definition.type))
+    directives(definition.directives, "FIELD_DEFINITION")
+  end
+
+  private def input_value(definition : InputValueDefinition, location : String) : Nil
+    unique_directives(definition.directives, {} of String => Loc, "")
+    known_type(named(definition.type))
+    if value = definition.default
+      unique_input_fields(value)
+    end
+    directives(definition.directives, location)
+  end
+
+  private def directive_definition(definition : DirectiveDefinition) : Nil
+    name = definition.name
+    if definition.extension
+      report("Cannot extend directive \"@#{name}\" because it is not defined.", definition.name_loc) unless @directives.has_key?(name)
+      unique_directives(definition.directives, @directive_uses, name)
+      directives(definition.directives, "DIRECTIVE_DEFINITION")
+      return nil
+    end
+    unique_arguments("@" + name, definition.arguments)
+    if first = @directive_names[name]?
+      report("There can be only one directive named \"@#{name}\".", first, definition.name_loc)
+    else
+      @directive_names[name] = definition.name_loc
+    end
+    unique_directives(definition.directives, @directive_uses, name)
+    definition.arguments.each do |a|
+      input_value(a, "ARGUMENT_DEFINITION")
+      nil
+    end
+    directives(definition.directives, "DIRECTIVE_DEFINITION")
+  end
+
+  # A directive that is not repeatable, once per *scope*: a type, a directive or
+  # the schema, extensions included.
+  private def unique_directives(list : Array(Directive), seen : Hash(String, Loc), scope : String) : Nil
+    list.each do |d|
+      known = @directives[d.name]?
+      if known && !known.repeatable
+        key = scope + " " + d.name
+        if first = seen[key]?
+          report("The directive \"@#{d.name}\" can only be used once at this location.", first, d.loc)
+        else
+          seen[key] = d.loc
+        end
+      end
+      nil
+    end
+  end
+
+  private def directives(list : Array(Directive), location : String) : Nil
+    list.each do |d|
+      directive(d, location)
+      nil
+    end
+  end
+
+  private def directive(used : Directive, location : String) : Nil
+    name = used.name
+    known = @directives[name]?
+    if known.nil?
+      report("Unknown directive \"@#{name}\".", used.loc)
+    elsif !known.locations.includes?(location)
+      report("Directive \"@#{name}\" may not be used on #{location}.", used.loc)
+    end
+    if known
+      used.arguments.each do |a|
+        unless known.args.any? { |x| x.name == a.name }
+          hint = did_you_mean(a.name, known.args.map { |x| x.name }, "")
+          report("Unknown argument \"#{truncate(a.name)}\" on directive \"@#{truncate(name)}\"." + hint, a.loc)
+        end
+        nil
+      end
+    end
+    seen = {} of String => Loc
+    told = {} of String => Bool
+    used.arguments.each do |a|
+      if first = seen[a.name]?
+        unless told.has_key?(a.name)
+          report("There can be only one argument named \"#{a.name}\".", first, a.loc)
+          told[a.name] = true
+        end
+      else
+        seen[a.name] = a.loc
+      end
+      nil
+    end
+    used.arguments.each do |a|
+      unique_input_fields(a.value)
+      nil
+    end
+    if known
+      known.args.each do |x|
+        if x.type.non_null? && x.default.nil? && !used.arguments.any? { |a| a.name == x.name }
+          report("Argument \"@#{name}(#{x.name}:)\" of type \"#{x.type.to_s}\" is required, but it was not provided.", used.loc)
+        end
+        nil
+      end
+    end
+  end
+
+  # Recurses once per level of the literal, which the parser bounds.
+  private def unique_input_fields(value : Value) : Nil
+    case value
+    when ListValue
+      value.items.each do |item|
+        unique_input_fields(item)
+        nil
+      end
+    when ObjectValue
+      seen = {} of String => Loc
+      value.fields.each do |f|
+        if first = seen[f.name]?
+          report("There can be only one input field named \"#{f.name}\".", first, f.loc)
+        else
+          seen[f.name] = f.loc
+        end
+        unique_input_fields(f.value)
+        nil
+      end
+    end
+    nil
+  end
+
+  private def extension_of_type(definition : TypeDefinition) : Nil
+    name = definition.name
+    base = @types[name]?
+    if base.nil?
+      hint = did_you_mean(name, @types.keys, "")
+      report("Cannot extend type \"#{name}\" because it is not defined." + hint, definition.name_loc)
+    elsif base.kind != definition.kind
+      report("Cannot extend non-#{kind_word(definition.kind)} type \"#{name}\".", base.loc, definition.loc)
+    end
+    return nil unless definition.kind.input_object?
+    if d = definition.directives.find { |x| x.name == "oneOf" }
+      report("Directive \"@oneOf\" cannot be used on an input object type extension.", d.loc)
+    end
+    nil
+  end
+
+  private def known_type(node : NamedType) : Nil
+    name = node.name
+    return nil if @types.has_key?(name) || builtin_scalar?(name) || introspection_type?(name)
+    options = ["String", "Int", "Float", "Boolean", "ID", "__Schema", "__Directive", "__DirectiveLocation", "__Type", "__Field", "__InputValue", "__EnumValue", "__TypeKind"]
+    @types.keys.each do |k|
+      options << k
+      nil
+    end
+    report("Unknown type \"#{name}\"." + did_you_mean(name, options, ""), node.loc)
+  end
+end
+
+# The name under a type reference's lists and non-nulls.
+def named(node : TypeNode) : NamedType
+  case node
+  when NamedType then node
+  when ListType  then named(node.of)
+  else                named(node.of)
+  end
+end
+
+def operation_name(kind : OperationKind) : String
+  case kind
+  when OperationKind::Query    then "query"
+  when OperationKind::Mutation then "mutation"
+  else                              "subscription"
+  end
+end
+
+def type_location(kind : TypeKind) : String
+  case kind
+  when TypeKind::Scalar    then "SCALAR"
+  when TypeKind::Object    then "OBJECT"
+  when TypeKind::Interface then "INTERFACE"
+  when TypeKind::Union     then "UNION"
+  when TypeKind::Enum      then "ENUM"
+  else                          "INPUT_OBJECT"
+  end
+end
+
+def kind_word(kind : TypeKind) : String
+  case kind
+  when TypeKind::Scalar    then "scalar"
+  when TypeKind::Object    then "object"
+  when TypeKind::Interface then "interface"
+  when TypeKind::Union     then "union"
+  when TypeKind::Enum      then "enum"
+  else                          "input object"
+  end
+end
+
+# --- building ----------------------------------------------------------------
+
+# The Schema of a document the rules accept.
+def assemble(document : Document) : Schema
+  schema = Schema.new("Query")
+  declared = false
+  document.definitions.each do |definition|
+    case definition
+    when TypeDefinition
+      unless definition.extension || builtin_scalar?(definition.name)
+        schema.types[definition.name] = TypeDef.new(definition.kind, definition.name, definition.description)
+      end
+    when DirectiveDefinition
+      schema.add_directive(directive_def(definition)) unless definition.extension
+    when SchemaDefinition
+      declared = true unless definition.extension
+    end
+    nil
+  end
+  schema.add_builtins
+  # Definitions first, so that an extension may come before what it extends.
+  document.definitions.each do |definition|
+    fill(schema, definition) if definition.is_a?(TypeDefinition) && !definition.extension
+    nil
+  end
+  schema.query = "" if declared
+  document.definitions.each do |definition|
+    case definition
+    when TypeDefinition
+      fill(schema, definition) if definition.extension
+    when DirectiveDefinition
+      extend_directive(schema, definition) if definition.extension
+    when SchemaDefinition
+      roots(schema, definition)
+    end
+    nil
+  end
+  if !declared
+    schema.query = "Query" if schema.types.has_key?("Query")
+    schema.mutation = "Mutation" if schema.types.has_key?("Mutation")
+    schema.subscription = "Subscription" if schema.types.has_key?("Subscription")
+  end
+  schema
 end
 
 def roots(schema : Schema, definition : SchemaDefinition) : Nil
@@ -78,7 +444,10 @@ def roots(schema : Schema, definition : SchemaDefinition) : Nil
   if subscription = definition.subscription
     schema.subscription = subscription
   end
-  nil
+  definition.directives.each do |d|
+    schema.applied << d
+    nil
+  end
 end
 
 # What a definition or an extension holds, added to its type.
@@ -116,6 +485,21 @@ def fill(schema : Schema, definition : TypeDefinition) : Nil
   nil
 end
 
+def extend_directive(schema : Schema, definition : DirectiveDefinition) : Nil
+  d = schema.directives[definition.name]?
+  return nil if d.nil?
+  applied = [] of Directive
+  d.directives.each do |x|
+    applied << x
+    nil
+  end
+  others(definition.directives).each do |x|
+    applied << x
+    nil
+  end
+  schema.add_directive(DirectiveDef.new(d.name, d.args, d.locations, d.repeatable, d.description, deprecation(definition.directives) || d.deprecated, applied))
+end
+
 def field_def(field : FieldDefinition) : FieldDef
   args = field.arguments.map { |a| input_def(a) }
   FieldDef.new(field.name, type_ref(field.type), args, field.description, deprecation(field.directives), others(field.directives))
@@ -131,7 +515,7 @@ end
 
 def directive_def(definition : DirectiveDefinition) : DirectiveDef
   args = definition.arguments.map { |a| input_def(a) }
-  DirectiveDef.new(definition.name, args, definition.locations, definition.repeatable, definition.description, deprecation(definition.directives))
+  DirectiveDef.new(definition.name, args, definition.locations, definition.repeatable, definition.description, deprecation(definition.directives), others(definition.directives))
 end
 
 def type_ref(node : TypeNode) : TypeRef
@@ -161,14 +545,515 @@ def text_argument(directive : Directive, name : String) : String?
   given.is_a?(StringValue) ? given.value : nil
 end
 
-# Definition order, or by name when *sorted*. Built-in scalars and directives are left out.
+# --- printing ----------------------------------------------------------------
+
+# The schema as SDL, laid out as graphql-js `printSchema` with the applied
+# directives the schema defines kept. In definition order, or by name when
+# *sorted*. Built-in scalars, built-in directives and introspection types are
+# left out. Parsing the text and printing it again gives the same text.
 pub def print(schema : Schema, sorted : Bool = false) : String
-  ""
+  Printer.new(schema, sorted).text
 end
 
-# A Schema from an introspection result's `data`, and the query that asks for one.
+class Printer
+  def initialize(@schema : Schema, @sorted : Bool)
+  end
+
+  def text : String
+    parts = [schema_definition]
+    names = [] of String
+    @schema.directives.keys.each do |n|
+      names << n unless builtin_directive?(n)
+      nil
+    end
+    order(names).each do |n|
+      if d = @schema.directives[n]?
+        parts << directive_definition(d)
+      end
+      nil
+    end
+    names = [] of String
+    @schema.types.keys.each do |n|
+      names << n unless builtin_scalar?(n) || introspection_type?(n)
+      nil
+    end
+    order(names).each do |n|
+      if t = @schema.types[n]?
+        parts << type_definition(t)
+      end
+      nil
+    end
+    parts.reject { |p| p.empty? }.join("\n\n")
+  end
+
+  private def order(names : Array(String)) : Array(String)
+    @sorted ? names.sorted { |a, b| natural(a, b) } : names
+  end
+
+  private def fields(list : Array(FieldDef)) : Array(FieldDef)
+    @sorted ? list.sorted { |a, b| natural(a.name, b.name) } : list
+  end
+
+  private def inputs(list : Array(InputValueDef)) : Array(InputValueDef)
+    @sorted ? list.sorted { |a, b| natural(a.name, b.name) } : list
+  end
+
+  private def values(list : Array(EnumValueDef)) : Array(EnumValueDef)
+    @sorted ? list.sorted { |a, b| natural(a.name, b.name) } : list
+  end
+
+  # The name of the root if the type is there.
+  private def root(name : String?) : String?
+    return nil if name.nil?
+    @schema.types.has_key?(name) ? name : nil
+  end
+
+  private def schema_definition : String
+    query = root(@schema.query)
+    mutation = root(@schema.mutation)
+    subscription = root(@schema.subscription)
+    return "" if query.nil? && mutation.nil? && subscription.nil?
+    applied = applied_text(@schema.applied)
+    if @schema.description.nil? && applied.empty? && query == root("Query") && mutation == root("Mutation") && subscription == root("Subscription")
+      return ""
+    end
+    text = described(@schema.description, "", true) + "schema" + applied + " {\n"
+    text += "  query: #{query}\n" if query
+    text += "  mutation: #{mutation}\n" if mutation
+    text += "  subscription: #{subscription}\n" if subscription
+    text + "}"
+  end
+
+  private def type_definition(t : TypeDef) : String
+    head = described(t.description, "", true)
+    case t.kind
+    when TypeKind::Scalar
+      url = t.specified_by
+      spec = url ? " @specifiedBy(url: " + quoted(url) + ")" : ""
+      head + "scalar " + t.name + spec + applied_text(t.directives)
+    when TypeKind::Object
+      head + "type " + t.name + implemented(t) + applied_text(t.directives) + field_block(t)
+    when TypeKind::Interface
+      head + "interface " + t.name + implemented(t) + applied_text(t.directives) + field_block(t)
+    when TypeKind::Union
+      members = order(t.members)
+      list = members.empty? ? "" : " = " + members.join(" | ")
+      head + "union " + t.name + applied_text(t.directives) + list
+    when TypeKind::Enum
+      lines = [] of String
+      values(t.values).each do |v|
+        lines << described(v.description, "  ", lines.empty?) + "  " + v.name + deprecated_text(v.deprecated) + applied_text(v.directives)
+        nil
+      end
+      head + "enum " + t.name + applied_text(t.directives) + braces(lines)
+    else
+      lines = [] of String
+      inputs(t.input_fields).each do |f|
+        lines << described(f.description, "  ", lines.empty?) + "  " + input_value(f)
+        nil
+      end
+      head + "input " + t.name + (t.one_of ? " @oneOf" : "") + applied_text(t.directives) + braces(lines)
+    end
+  end
+
+  private def implemented(t : TypeDef) : String
+    t.interfaces.empty? ? "" : " implements " + order(t.interfaces).join(" & ")
+  end
+
+  private def field_block(t : TypeDef) : String
+    lines = [] of String
+    fields(t.fields).each do |f|
+      lines << described(f.description, "  ", lines.empty?) + "  " + f.name + arguments(f.args, "  ") + ": " + f.type.to_s + deprecated_text(f.deprecated) + applied_text(f.directives)
+      nil
+    end
+    braces(lines)
+  end
+
+  private def braces(lines : Array(String)) : String
+    lines.empty? ? "" : " {\n" + lines.join("\n") + "\n}"
+  end
+
+  # One line, unless one of them has a description.
+  private def arguments(list : Array(InputValueDef), indentation : String) : String
+    return "" if list.empty?
+    args = inputs(list)
+    if args.all? { |a| a.description.nil? }
+      return "(" + args.map { |a| input_value(a) }.join(", ") + ")"
+    end
+    lines = [] of String
+    args.each do |a|
+      lines << described(a.description, "  " + indentation, lines.empty?) + "  " + indentation + input_value(a)
+      nil
+    end
+    "(\n" + lines.join("\n") + "\n" + indentation + ")"
+  end
+
+  private def input_value(a : InputValueDef) : String
+    text = a.name + ": " + a.type.to_s
+    if value = a.default
+      text += " = " + Language.print_value(value)
+    end
+    text + deprecated_text(a.deprecated) + applied_text(a.directives)
+  end
+
+  private def directive_definition(d : DirectiveDef) : String
+    locations = order(d.locations).join(" | ")
+    described(d.description, "", true) + "directive @" + d.name + arguments(d.args, "") + deprecated_text(d.deprecated) + applied_text(d.directives) + (d.repeatable ? " repeatable" : "") + " on " + locations
+  end
+
+  private def deprecated_text(reason : String?) : String
+    return "" if reason.nil?
+    reason == "No longer supported" ? " @deprecated" : " @deprecated(reason: " + quoted(reason) + ")"
+  end
+
+  # Only directives the schema defines: any other would not parse back.
+  private def applied_text(list : Array(Directive)) : String
+    text = ""
+    list.each do |d|
+      if @schema.directives.has_key?(d.name)
+        text += " @" + d.name
+        unless d.arguments.empty?
+          text += "(" + d.arguments.map { |a| a.name + ": " + Language.print_value(a.value) }.join(", ") + ")"
+        end
+      end
+      nil
+    end
+    text
+  end
+
+  private def quoted(value : String) : String
+    Language.print_value(string_value(value, false))
+  end
+
+  private def described(description : String?, indentation : String, first : Bool) : String
+    return "" if description.nil?
+    text = Language.print_value(string_value(description, Language.block_printable?(description)))
+    prefix = !indentation.empty? && !first ? "\n" + indentation : indentation
+    prefix + text.gsub("\n", "\n" + indentation) + "\n"
+  end
+end
+
+def string_value(value : String, block : Bool) : Value
+  made = [StringValue.new(value, block)] of Value
+  made[0]
+end
+
+# --- introspection -----------------------------------------------------------
+
+# A Schema from an introspection result's `data`, as graphql-js
+# `buildClientSchema` reads it: only the directives it lists, no applied
+# directives, and no introspection types, so the model is the one `build` makes.
 pub def from_introspection(data : Any) : Schema | Array(GraphQLError)
-  Schema.new("Query")
+  made = Introspected.new.schema(data)
+  made.is_a?(GraphQLError) ? [made] : made
 end
 
-INTROSPECTION_QUERY = "query IntrospectionQuery { __schema { queryType { name } } }"
+def invalid(text : String) : GraphQLError
+  GraphQLError.new(text, "GRAPHQL_VALIDATION_FAILED")
+end
+
+def incomplete(what : String, holder : Hash(String, Any)) : GraphQLError
+  invalid("Introspection result missing #{what}: #{shown(Any.new(holder))}.")
+end
+
+def shown(value : Any) : String
+  truncate(value.to_json, 200)
+end
+
+def member(holder : Hash(String, Any), key : String) : Any?
+  v = holder[key]?
+  return nil if v.nil? || v.raw.nil?
+  v
+end
+
+def text_member(holder : Hash(String, Any), key : String) : String?
+  v = holder[key]?
+  v ? v.as_s? : nil
+end
+
+def list_member(holder : Hash(String, Any), key : String) : Array(Any)?
+  v = holder[key]?
+  v ? v.as_a? : nil
+end
+
+# Reads one introspection result, stopping at the first thing wrong with it.
+class Introspected
+  # A type reference deeper than this is refused: graphql-js asks for at most 100.
+  DEPTH = 100
+
+  def initialize
+    @kinds = {} of String => String
+  end
+
+  def schema(data : Any) : Schema | GraphQLError
+    top = data.as_h?
+    found = top ? member(top, "__schema") : nil
+    root = found ? found.as_h? : nil
+    types = root ? list_member(root, "types") : nil
+    if root.nil? || types.nil?
+      return invalid("Invalid or incomplete introspection result. Ensure that you are passing \"data\" property of introspection response and no \"errors\" was returned alongside: #{shown(data)}.")
+    end
+    made = Schema.new("")
+    builtins = Schema.new("")
+    builtins.add_builtins
+    named = [] of Hash(String, Any)
+    types.each do |t|
+      h = t.as_h?
+      name = h ? text_member(h, "name") : nil
+      kind = h ? text_member(h, "kind") : nil
+      return incomplete_type(t) if h.nil? || name.nil? || kind.nil?
+      type_kind = kind_of(kind)
+      return incomplete_type(t) if type_kind.nil?
+      @kinds[name] = kind
+      next nil if introspection_type?(name)
+      if builtin_scalar?(name)
+        if builtin = builtins.types[name]?
+          made.types[name] = builtin
+        end
+      else
+        made.types[name] = TypeDef.new(type_kind, name, text_member(h, "description"))
+        named << h
+      end
+      nil
+    end
+    named.each do |h|
+      if t = made.types[text_member(h, "name") || ""]?
+        problem = fill_type(t, h)
+        return problem if problem
+      end
+      nil
+    end
+    query = root_name(root, "queryType")
+    return query if query.is_a?(GraphQLError)
+    made.query = query || ""
+    mutation = root_name(root, "mutationType")
+    return mutation if mutation.is_a?(GraphQLError)
+    made.mutation = mutation
+    subscription = root_name(root, "subscriptionType")
+    return subscription if subscription.is_a?(GraphQLError)
+    made.subscription = subscription
+    if directives = list_member(root, "directives")
+      directives.each do |d|
+        read = directive(d)
+        return read if read.is_a?(GraphQLError)
+        made.add_directive(read)
+        nil
+      end
+    end
+    made.description = text_member(root, "description")
+    builtins.types.values.each do |t|
+      made.types[t.name] = t unless made.types.has_key?(t.name)
+      nil
+    end
+    made
+  end
+
+  private def incomplete_type(t : Any) : GraphQLError
+    invalid("Invalid or incomplete introspection result. Ensure that a full introspection query is used in order to build a client schema: #{shown(t)}.")
+  end
+
+  private def kind_of(kind : String) : TypeKind?
+    case kind
+    when "SCALAR"       then TypeKind::Scalar
+    when "OBJECT"       then TypeKind::Object
+    when "INTERFACE"    then TypeKind::Interface
+    when "UNION"        then TypeKind::Union
+    when "ENUM"         then TypeKind::Enum
+    when "INPUT_OBJECT" then TypeKind::InputObject
+    else                     nil
+    end
+  end
+
+  private def fill_type(t : TypeDef, h : Hash(String, Any)) : GraphQLError?
+    case t.kind
+    when TypeKind::Scalar
+      t.specified_by = text_member(h, "specifiedByURL")
+      nil
+    when TypeKind::Object    then fill_fields(t, h)
+    when TypeKind::Interface then fill_fields(t, h)
+    when TypeKind::Union
+      possible = list_member(h, "possibleTypes")
+      return incomplete("possibleTypes", h) if possible.nil?
+      possible.each do |p|
+        name = reference(p, "OBJECT", "Object")
+        return name if name.is_a?(GraphQLError)
+        t.members << name
+        nil
+      end
+      nil
+    when TypeKind::Enum
+      values = list_member(h, "enumValues")
+      return incomplete("enumValues", h) if values.nil?
+      values.each do |v|
+        x = v.as_h?
+        name = x ? text_member(x, "name") : nil
+        return incomplete("enumValues", h) if x.nil? || name.nil?
+        t.values << EnumValueDef.new(name, text_member(x, "description"), text_member(x, "deprecationReason"))
+        nil
+      end
+      nil
+    else
+      list = list_member(h, "inputFields")
+      return incomplete("inputFields", h) if list.nil?
+      list.each do |f|
+        read = input_value(f)
+        return read if read.is_a?(GraphQLError)
+        t.input_fields << read
+        nil
+      end
+      one = member(h, "isOneOf")
+      t.one_of = one ? one.as_bool? == true : false
+      nil
+    end
+  end
+
+  private def fill_fields(t : TypeDef, h : Hash(String, Any)) : GraphQLError?
+    interfaces = list_member(h, "interfaces")
+    if interfaces.nil?
+      return incomplete("interfaces", h) unless t.kind.interface?
+    else
+      interfaces.each do |i|
+        name = reference(i, "INTERFACE", "Interface")
+        return name if name.is_a?(GraphQLError)
+        t.interfaces << name
+        nil
+      end
+    end
+    fields = list_member(h, "fields")
+    return incomplete("fields", h) if fields.nil?
+    fields.each do |f|
+      read = field(f)
+      return read if read.is_a?(GraphQLError)
+      t.fields << read
+      nil
+    end
+    nil
+  end
+
+  # The name in `{ kind name }`, which has to be a type of *kind*.
+  private def reference(v : Any, kind : String, word : String) : String | GraphQLError
+    type = type_ref(v, 0)
+    return type if type.is_a?(GraphQLError)
+    return invalid("Expected #{type.to_s} to be a GraphQL #{word} type.") unless type.wrap.named? && @kinds[type.name]? == kind
+    type.name
+  end
+
+  private def root_name(root : Hash(String, Any), key : String) : String | GraphQLError | Nil
+    v = member(root, key)
+    return nil if v.nil?
+    reference(v, "OBJECT", "Object")
+  end
+
+  private def type_ref(v : Any, depth : Int32) : TypeRef | GraphQLError
+    h = v.as_h?
+    return invalid("Unknown type reference: #{shown(v)}.") if h.nil?
+    kind = text_member(h, "kind")
+    if kind == "LIST" || kind == "NON_NULL"
+      inner = member(h, "ofType")
+      return invalid("Decorated type deeper than introspection query.") if inner.nil? || depth >= DEPTH
+      of = type_ref(inner, depth + 1)
+      return of if of.is_a?(GraphQLError)
+      return of.list if kind == "LIST"
+      return invalid("Expected #{of.to_s} to be a GraphQL nullable type.") if of.non_null?
+      return of.non_null
+    end
+    name = text_member(h, "name")
+    return invalid("Unknown type reference: #{shown(v)}.") if name.nil? || name.empty?
+    unless @kinds.has_key?(name)
+      return invalid("Invalid or incomplete schema, unknown type: #{name}. Ensure that a full introspection query is used in order to build a client schema.")
+    end
+    TypeRef.named(name)
+  end
+
+  private def field(v : Any) : FieldDef | GraphQLError
+    h = v.as_h?
+    name = h ? text_member(h, "name") : nil
+    return invalid("Introspection result missing field: #{shown(v)}.") if h.nil? || name.nil?
+    of = h["type"]?
+    type = type_ref(of || Any.new(nil), 0)
+    return type if type.is_a?(GraphQLError)
+    if @kinds[type.name]? == "INPUT_OBJECT"
+      return invalid("Introspection must provide output type for fields, but received: #{type.to_s}.")
+    end
+    args = inputs(h, "field args")
+    return args if args.is_a?(GraphQLError)
+    FieldDef.new(name, type, args, text_member(h, "description"), text_member(h, "deprecationReason"))
+  end
+
+  private def inputs(h : Hash(String, Any), what : String) : Array(InputValueDef) | GraphQLError
+    list = list_member(h, "args")
+    return incomplete(what, h) if list.nil?
+    made = [] of InputValueDef
+    list.each do |a|
+      read = input_value(a)
+      return read if read.is_a?(GraphQLError)
+      made << read
+      nil
+    end
+    made
+  end
+
+  private def input_value(v : Any) : InputValueDef | GraphQLError
+    h = v.as_h?
+    name = h ? text_member(h, "name") : nil
+    return invalid("Introspection result missing input value: #{shown(v)}.") if h.nil? || name.nil?
+    of = h["type"]?
+    type = type_ref(of || Any.new(nil), 0)
+    return type if type.is_a?(GraphQLError)
+    kind = @kinds[type.name]?
+    unless kind == "SCALAR" || kind == "ENUM" || kind == "INPUT_OBJECT"
+      return invalid("Introspection must provide input type for arguments, but received: #{type.to_s}.")
+    end
+    default : Value? = nil
+    if source = text_member(h, "defaultValue")
+      value = Language.parse_value(source)
+      return value.to_error if value.is_a?(Language::SyntaxError)
+      if used = variable_in(value)
+        return invalid("Syntax Error: Unexpected variable \"$#{used}\" in constant value.")
+      end
+      default = value
+    end
+    InputValueDef.new(name, type, default, text_member(h, "description"), text_member(h, "deprecationReason"))
+  end
+
+  private def directive(v : Any) : DirectiveDef | GraphQLError
+    h = v.as_h?
+    name = h ? text_member(h, "name") : nil
+    return invalid("Introspection result missing directive: #{shown(v)}.") if h.nil? || name.nil?
+    args = inputs(h, "directive args")
+    return args if args.is_a?(GraphQLError)
+    list = list_member(h, "locations")
+    return incomplete("directive locations", h) if list.nil?
+    locations = [] of String
+    list.each do |l|
+      s = l.as_s?
+      return incomplete("directive locations", h) if s.nil?
+      locations << s
+      nil
+    end
+    repeatable = member(h, "isRepeatable")
+    DirectiveDef.new(name, args, locations, repeatable ? repeatable.as_bool? == true : false, text_member(h, "description"), text_member(h, "deprecationReason"))
+  end
+end
+
+# A variable anywhere in *value*, which a constant may not have.
+def variable_in(value : Value) : String?
+  case value
+  when Variable    then value.name
+  when ListValue   then first_variable(value.items)
+  when ObjectValue then first_variable(value.fields.map { |f| f.value })
+  else                  nil
+  end
+end
+
+def first_variable(values : Array(Value)) : String?
+  found : String? = nil
+  values.each do |v|
+    found = found || variable_in(v)
+    nil
+  end
+  found
+end
+
+# graphql-js `getIntrospectionQuery` with every option on and `typeDepth` 9.
+pub INTROSPECTION_QUERY = "query IntrospectionQuery { __schema { description queryType { name kind } mutationType { name kind } subscriptionType { name kind } types { ...FullType } directives(includeDeprecated: true) { name description isRepeatable isDeprecated deprecationReason locations args(includeDeprecated: true) { ...InputValue } } } } fragment FullType on __Type { kind name description specifiedByURL isOneOf fields(includeDeprecated: true) { name description args(includeDeprecated: true) { ...InputValue } type { ...TypeRef } isDeprecated deprecationReason } inputFields(includeDeprecated: true) { ...InputValue } interfaces { ...TypeRef } enumValues(includeDeprecated: true) { name description isDeprecated deprecationReason } possibleTypes { ...TypeRef } } fragment InputValue on __InputValue { name description type { ...TypeRef } defaultValue isDeprecated deprecationReason } fragment TypeRef on __Type { kind name ofType { name kind ofType { name kind ofType { name kind ofType { name kind ofType { name kind ofType { name kind ofType { name kind ofType { name kind ofType { name kind } } } } } } } } } }"

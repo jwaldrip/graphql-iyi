@@ -1,13 +1,49 @@
 module sdl_test
 
 import sdl
+import validation/types
 import schema::{Schema}
-import ast::{TypeKind}
+import ast::{TypeKind, Directive}
+import language
 import wire::{GraphQLError}
+import std/file
+import std/json::{JSON, Any}
 
 def built(source : String) : Schema
   schema = GraphqlIyi::Sdl.parse(source)
   schema.is_a?(Schema) ? schema : raise("not a schema: " + source)
+end
+
+# The cases in fixtures/schema are ported from graphql-js v17.2.0; see its notice.
+def cases(name : String) : Array(Any)
+  JSON.parse(File.read("fixtures/schema/" + name)).as_a
+end
+
+def text_of(holder : Any, key : String) : String
+  holder[key].as_s
+end
+
+# What building *source* and then checking the types say is wrong.
+def problems(source : String) : Array(String)
+  made = GraphqlIyi::Sdl.parse(source)
+  errors = made.is_a?(Schema) ? GraphqlIyi::Validation::Types.check(made) : made
+  errors.map { |e| e.text }
+end
+
+def expected(holder : Any) : Array(String)
+  holder["errors"].as_a.map { |e| e.as_s }
+end
+
+def parsed_directives(source : String) : Array(Directive)
+  made = GraphqlIyi::Language.parse_directives(source)
+  made.is_a?(Array(Directive)) ? made : raise("not directives: " + source)
+end
+
+# Each build error as `<message> @ line:column ...`.
+def located(source : String) : Array(String)
+  made = GraphqlIyi::Sdl.parse(source)
+  return [] of String if made.is_a?(Schema)
+  made.map { |e| e.text + " @ " + e.locations.map { |l| "#{l.line}:#{l.column}" }.join(" ") }
 end
 
 test "definitions and extensions become one schema, roots named by convention" do
@@ -48,4 +84,58 @@ test "a syntax error is the error" do
   if failed.is_a?(Array(GraphQLError))
     assert_eq "Syntax Error: Expected Name, found \"{\".", failed[0].text
   end
+end
+
+test "the type system rules of graphql-js type/validation" do
+  all = cases("types.json")
+  all.each do |c|
+    name = text_of(c, "name")
+    assert_eq name + "\n" + expected(c).join("\n"), name + "\n" + problems(text_of(c, "sdl")).join("\n")
+    nil
+  end
+  puts "schema types.json: #{all.size} cases"
+end
+
+test "the SDL rules of graphql-js, with their locations" do
+  all = cases("sdl_rules.json")
+  all.each do |c|
+    name = text_of(c, "name")
+    assert_eq name + "\n" + expected(c).join("\n"), name + "\n" + located(text_of(c, "sdl")).join("\n")
+    nil
+  end
+  puts "schema sdl_rules.json: #{all.size} cases"
+end
+
+test "printing, as graphql-js printSchema, buildASTSchema and extendSchema" do
+  blocks = File.read("fixtures/schema/print.graphql").split("### ")
+  count = 0
+  blocks.each do |block|
+    unless block.empty?
+      lines = block.split("\n")
+      name = lines[0]
+      halves = block[name.size + 1, block.size - name.size - 1].split("=== printed\n")
+      source = halves[0]
+      wanted = halves.size > 1 ? halves[1] : source
+      while wanted.ends_with?("\n")
+        wanted = wanted[0, wanted.size - 1]
+      end
+      printed = GraphqlIyi::Sdl.print(built(source))
+      assert_eq name + "\n" + wanted, name + "\n" + printed
+      assert_eq name + "\n" + printed, name + "\n" + GraphqlIyi::Sdl.print(built(printed))
+      count += 1
+    end
+    nil
+  end
+  puts "schema print.graphql: #{count} cases"
+end
+
+test "sorted printing orders every name, numbers as numbers" do
+  schema = built("directive @z(b: Int, a: Int) on QUERY | FIELD directive @a on FIELD type T10 { a: Int } type T9 implements Z & A { b(y: Int, x: Int): Int a: Int } interface Z { a: Int } interface A { a: Int } union U = T9 | T10 enum E { B A } input I { b: Int a: Int } type Query { a: Int }")
+  assert_eq "directive @a on FIELD\n\ndirective @z(a: Int, b: Int) on FIELD | QUERY\n\ninterface A {\n  a: Int\n}\n\nenum E {\n  A\n  B\n}\n\ninput I {\n  a: Int\n  b: Int\n}\n\ntype Query {\n  a: Int\n}\n\ntype T9 implements A & Z {\n  a: Int\n  b(x: Int, y: Int): Int\n}\n\ntype T10 {\n  a: Int\n}\n\nunion U = T9 | T10\n\ninterface Z {\n  a: Int\n}", GraphqlIyi::Sdl.print(schema, true)
+end
+
+test "applied directives nothing defines are left out, so the text parses" do
+  schema = built("type Query { a: Int }")
+  schema.types["Query"].directives = parsed_directives("@cacheControl(maxAge: 60)")
+  assert_eq "type Query {\n  a: Int\n}", GraphqlIyi::Sdl.print(schema)
 end

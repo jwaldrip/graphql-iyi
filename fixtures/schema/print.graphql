@@ -1,0 +1,554 @@
+### printSchema: field types
+type Query {
+  a: String
+  b: [String]
+  c: String!
+  d: [String]!
+  e: [String!]
+  f: [String!]!
+}
+### printSchema: a type without a root
+type Foo {
+  str: String
+}
+### printSchema: args and defaults
+type Query {
+  a(argOne: Int): String
+  b(argOne: Int = 2): String
+  c(argOne: String = "tes\t de\fault"): String
+  d(argOne: Int = null): String
+  e(argOne: Int!): String
+  f(argOne: Int, argTwo: String): String
+  g(argOne: Int = 1, argTwo: String, argThree: Boolean): String
+  h(argOne: Int, argTwo: String = "foo", argThree: Boolean): String
+  i(argOne: Int, argTwo: String, argThree: Boolean = false): String
+}
+### printSchema: schema with a description
+"""Schema description."""
+schema {
+  query: Query
+}
+
+type Query
+### printSchema: common root names are omitted
+type Query
+
+type Mutation
+
+type Subscription
+### printSchema: custom query root
+schema {
+  query: CustomType
+}
+
+type CustomType
+### printSchema: custom mutation root
+schema {
+  mutation: CustomType
+}
+
+type CustomType
+### printSchema: custom subscription root
+schema {
+  subscription: CustomType
+}
+
+type CustomType
+### printSchema: interfaces
+type Bar implements Foo {
+  str: String
+}
+
+interface Foo {
+  str: String
+}
+### printSchema: hierarchical interfaces
+type Bar implements Foo & Baz {
+  str: String
+  int: Int
+}
+
+interface Foo {
+  str: String
+}
+
+interface Baz implements Foo {
+  int: Int
+  str: String
+}
+
+type Query {
+  bar: Bar
+}
+### printSchema: unions
+union SingleUnion = Foo
+
+type Foo {
+  bool: Boolean
+}
+
+union MultipleUnion = Foo | Bar
+
+type Bar {
+  str: String
+}
+### printSchema: input, oneOf and scalars
+input InputType {
+  int: Int
+}
+
+input One @oneOf {
+  int: Int
+}
+
+scalar Odd
+
+scalar Foo @specifiedBy(url: "https://example.com/foo_spec")
+
+enum RGB {
+  RED
+  GREEN
+  BLUE
+}
+### printSchema: empty types
+enum SomeEnum
+
+input SomeInputObject
+
+interface SomeInterface
+
+type SomeObject
+
+union SomeUnion
+### printSchema: custom directives
+directive @simpleDirective on FIELD
+
+"""Complex Directive"""
+directive @complexDirective(stringArg: String, intArg: Int = -1) repeatable on FIELD | QUERY
+### printSchema: deprecated directive
+directive @deprecatedDirective @deprecated(reason: "Use another directive") on FIELD
+### printSchema: empty descriptions
+""""""
+schema {
+  query: Query
+}
+
+""""""
+directive @someDirective(
+  """"""
+  someArg: String
+
+  """"""
+  anotherArg: String
+) on QUERY
+
+""""""
+scalar SomeScalar
+
+""""""
+interface SomeInterface {
+  """"""
+  someField(
+    """"""
+    someArg: String
+
+    """"""
+    anotherArg: String
+  ): String
+
+  """"""
+  anotherField(
+    """"""
+    someArg: String
+
+    """"""
+    anotherArg: String
+  ): String
+}
+
+""""""
+union SomeUnion = Query
+
+""""""
+type Query {
+  """"""
+  someField(
+    """"""
+    someArg: String
+
+    """"""
+    anotherArg: String
+  ): String
+}
+
+""""""
+enum SomeEnum {
+  """"""
+  SOME_VALUE
+
+  """"""
+  ANOTHER_VALUE
+}
+### printSchema: whitespace and short descriptions
+type Query {
+  " "
+  singleField: String
+
+  """This field is awesome"""
+  other: String
+}
+### buildASTSchema: simple type
+type Query {
+  str: String
+  int: Int
+  float: Float
+  id: ID
+  bool: Boolean
+}
+### buildASTSchema: supports descriptions
+"""Do you agree that this is the most creative schema ever?"""
+schema {
+  query: Query
+}
+
+"""This is a directive"""
+directive @foo(
+  """It has an argument"""
+  arg: Int
+) on FIELD
+
+"""Who knows what inside this scalar?"""
+scalar MysteryScalar
+
+"""This is a input object type"""
+input FooInput {
+  """It has a field"""
+  field: Int
+}
+
+"""This is a interface type"""
+interface Energy {
+  """It also has a field"""
+  str: String
+}
+
+"""There is nothing inside!"""
+union BlackHole
+
+"""With an enum"""
+enum Color {
+  RED
+
+  """Not a creative color"""
+  GREEN
+  BLUE
+}
+
+"""What a great type"""
+type Query {
+  """And a field to boot"""
+  str: String
+}
+### buildASTSchema: simple interface hierarchy
+schema {
+  query: Child
+}
+
+interface Child implements Parent {
+  str: String
+}
+
+type Hello implements Parent & Child {
+  str: String
+}
+
+interface Parent {
+  str: String
+}
+### buildASTSchema: custom roots with mutation
+schema {
+  query: HelloScalars
+  mutation: Mutation
+}
+
+type HelloScalars {
+  str: String
+  int: Int
+  bool: Boolean
+}
+
+type Mutation {
+  addHelloScalars(str: String, int: Int, bool: Boolean): HelloScalars
+}
+### buildASTSchema: supports @deprecated
+enum MyEnum {
+  VALUE
+  OLD_VALUE @deprecated
+  OTHER_VALUE @deprecated(reason: "Terrible reasons")
+}
+
+input MyInput {
+  oldInput: String @deprecated
+  otherInput: String @deprecated(reason: "Use newInput")
+  newInput: String
+}
+
+type Query {
+  field1: String @deprecated
+  field2: Int @deprecated(reason: "Because I said so")
+  enum: MyEnum
+  field3(oldArg: String @deprecated, arg: String): String
+  field4(oldArg: String @deprecated(reason: "Why not?"), arg: String): String
+  field5(arg: MyInput): String
+}
+### buildASTSchema: supports @specifiedBy
+scalar Foo @specifiedBy(url: "https://example.com/foo_spec")
+
+type Query {
+  foo: Foo @deprecated
+}
+### applied directives the schema defines are kept
+schema @tag(name: "s") {
+  query: Query
+}
+
+directive @tag(name: String) repeatable on SCHEMA | SCALAR | OBJECT | INTERFACE | UNION | ENUM | ENUM_VALUE | INPUT_OBJECT | INPUT_FIELD_DEFINITION | FIELD_DEFINITION | ARGUMENT_DEFINITION | DIRECTIVE_DEFINITION
+
+directive @meta @tag(name: "d") on FIELD
+
+scalar Date @specifiedBy(url: "https://e.test/date") @tag
+
+type Query @tag(name: "a") @tag(name: "b") {
+  a(x: Int @tag): Int @tag
+}
+
+interface I @tag {
+  a: Int
+}
+
+union U @tag = Query
+
+enum E @tag {
+  A @deprecated @tag
+}
+
+input In @oneOf @tag {
+  a: Int @tag
+}
+### long defaults print as graphql-js print does
+type Query {
+  f(x: In = { aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", c: 1 }): Int
+  g(x: [Int] = [1000000000, 2000000000, 3000000000]): Int
+}
+
+input In {
+  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa: String
+  c: Int
+}
+=== printed
+type Query {
+  f(x: In = {
+  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  c: 1
+}): Int
+  g(x: [Int] = [1000000000, 2000000000, 3000000000]): Int
+}
+
+input In {
+  aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa: String
+  c: Int
+}
+### extendSchema: object fields
+type Query {
+  someObject: SomeObject
+}
+
+type SomeObject implements AnotherInterface & SomeInterface {
+  self: SomeObject
+  tree: [SomeObject]!
+  """Old field description."""
+  oldField: String
+}
+
+interface SomeInterface {
+  self: SomeInterface
+}
+
+interface AnotherInterface {
+  self: SomeObject
+}
+
+extend type SomeObject {
+  """New field description."""
+  newField(arg: Boolean): String
+}
+=== printed
+type Query {
+  someObject: SomeObject
+}
+
+type SomeObject implements AnotherInterface & SomeInterface {
+  self: SomeObject
+  tree: [SomeObject]!
+
+  """Old field description."""
+  oldField: String
+
+  """New field description."""
+  newField(arg: Boolean): String
+}
+
+interface SomeInterface {
+  self: SomeInterface
+}
+
+interface AnotherInterface {
+  self: SomeObject
+}
+### extendSchema: enum values, union members and input fields
+enum SomeEnum {
+  """Old value description."""
+  OLD_VALUE
+}
+
+union SomeUnion = Foo | Biz
+
+type Foo {
+  foo: String
+}
+
+type Biz {
+  biz: String
+}
+
+type Bar {
+  bar: String
+}
+
+input SomeInput {
+  """Old field description."""
+  oldField: String
+}
+
+extend enum SomeEnum {
+  """New value description."""
+  NEW_VALUE
+}
+
+extend union SomeUnion = Bar
+
+extend input SomeInput {
+  """New field description."""
+  newField: String
+}
+=== printed
+enum SomeEnum {
+  """Old value description."""
+  OLD_VALUE
+
+  """New value description."""
+  NEW_VALUE
+}
+
+union SomeUnion = Foo | Biz | Bar
+
+type Foo {
+  foo: String
+}
+
+type Biz {
+  biz: String
+}
+
+type Bar {
+  bar: String
+}
+
+input SomeInput {
+  """Old field description."""
+  oldField: String
+
+  """New field description."""
+  newField: String
+}
+### extendSchema: interfaces, scalars and extensions before definitions
+directive @foo on SCALAR
+
+extend union SomeUnion = SomeUnion
+
+union SomeUnion
+
+extend scalar Foo @foo
+
+extend scalar Foo @specifiedBy(url: "https://example.com/foo_spec")
+
+scalar Foo
+
+type SomeObject implements Foo0 {
+  first: String
+}
+
+extend type SomeObject implements Bar {
+  second: Int
+}
+
+extend type SomeObject implements Baz {
+  third: Float
+}
+
+interface Foo0
+
+interface Bar
+
+interface Baz
+
+extend interface Bar {
+  second: Int
+}
+
+extend directive @foo @deprecated(reason: "old")
+=== printed
+directive @foo @deprecated(reason: "old") on SCALAR
+
+union SomeUnion = SomeUnion
+
+scalar Foo @specifiedBy(url: "https://example.com/foo_spec") @foo
+
+type SomeObject implements Foo0 & Bar & Baz {
+  first: String
+  second: Int
+  third: Float
+}
+
+interface Foo0
+
+interface Bar {
+  second: Int
+}
+
+interface Baz
+### extendSchema: roots added by extension
+type Query {
+  a: Int
+}
+
+type Foo {
+  a: Int
+}
+
+extend schema {
+  mutation: Foo
+}
+=== printed
+schema {
+  query: Query
+  mutation: Foo
+}
+
+type Query {
+  a: Int
+}
+
+type Foo {
+  a: Int
+}
