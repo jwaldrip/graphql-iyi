@@ -14,6 +14,9 @@ import std/json::{JSON, Any}
 import std/file
 import std/time::{Time}
 import std/list::{List}
+import dsl::{graphql_type, authorize, Access}
+import engine
+import testing
 
 # ---- a schema from SDL -------------------------------------------------------
 
@@ -905,6 +908,88 @@ test "cancel stops the operation" do
   assert_eq drive(Rig.new("Subscription", watch), subscription).size, 1
   assert_eq watch.closed, 2
   assert !watch.ran
+end
+
+# ---- through the engine ----------------------------------------------------
+
+class GateCtx
+  getter admin : Bool
+
+  def initialize(@admin : Bool)
+  end
+end
+
+impl Context for GateCtx
+end
+
+class GatedQuery
+  graphql_type "Query"
+  authorize GateCtx do |ctx, query|
+    ctx.admin ? Access.all : Access.only("open")
+  end
+
+  @[GraphqlIyi::Dsl::Field]
+  def open : String
+    "yes"
+  end
+
+  @[GraphqlIyi::Dsl::Field]
+  def secret : String?
+    "no"
+  end
+end
+
+class Ticker
+  graphql_type "Subscription"
+
+  @[GraphqlIyi::Dsl::Field]
+  def tick(from : Int32? = nil) : String
+    "t"
+  end
+end
+
+# The error texts of one request, without running it through HTTP.
+def texts(service : GraphqlIyi::Wire::Service, request : Request) : String
+  got = [] of String
+  GraphqlIyi::Wire.stream(service, request) do |p|
+    p.errors.each { |e| got << e.text; nil }
+    true
+  end
+  got.join("; ")
+end
+
+test "an operation is chosen by name, and every way of failing to is told" do
+  e = Engine.build(query: GatedQuery.new)
+  two = "query A { open } query B { open }"
+  assert_eq "", texts(e, Request.new(two, operation_name: "B", context: GateCtx.new(true)))
+  assert_eq "Must provide operation name if query contains multiple operations.", texts(e, Request.new(two, context: GateCtx.new(true)))
+  assert_eq "Unknown operation named \"C\".", texts(e, Request.new(two, operation_name: "C", context: GateCtx.new(true)))
+  assert_eq "Unknown operation named \"\".", texts(e, Request.new(two, operation_name: "", context: GateCtx.new(true)))
+  assert_eq "Must provide an operation.", texts(e, Request.new("fragment F on Query { open }", context: GateCtx.new(true)))
+  assert_eq "Schema is not configured to execute mutation operation.", texts(e, Request.new("mutation { open }", context: GateCtx.new(true)))
+  assert_eq "Schema is not configured to execute subscription operation.", texts(e, Request.new("subscription { open }", context: GateCtx.new(true)))
+end
+
+test "a subscription with variables of the wrong type answers errors only" do
+  e = Engine.build(query: GatedQuery.new, subscription: Ticker.new)
+  got = [] of Payload
+  request = Request.new("subscription ($from: Int) { tick(from: $from) }", {"from" => Any.new("meow")}, context: GateCtx.new(true))
+  GraphqlIyi::Wire.stream(e, request) do |p|
+    got << p
+    true
+  end
+  assert_eq got.size, 1
+  assert !got[0].has_data
+  assert got[0].errors[0].text.includes?("Int cannot represent non-integer value: \"meow\"")
+end
+
+test "a root authorize does not cover introspection" do
+  e = Engine.build(query: GatedQuery.new)
+  asked = Testing.run(e, "{ __typename __schema { queryType { name } } __type(name: \"Query\") { name } open secret }", context: GateCtx.new(false))
+  assert_eq asked.errors.size, 1
+  assert_eq asked.errors[0].code, "FORBIDDEN"
+  got = asked.payloads[0].to_any.to_json
+  assert got.includes?(%("__schema":{"queryType":{"name":"Query"}},"__type":{"name":"Query"},"open":"yes","secret":null))
 end
 
 test "@defer in a mutation answers and ends" do

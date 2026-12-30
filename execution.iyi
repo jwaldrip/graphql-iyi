@@ -1446,13 +1446,16 @@ pub class Exec
 
   private def resolve(v : ObjectType, type : String, call : Call) : Nil
     name = call.name
+    # Introspection is not a field of the root: its `authorize` does not apply.
+    if (name == "__schema" || name == "__type") && (meta = @meta)
+      meta.gql_resolve(call)
+      return
+    end
     if v.is_a?(Guarded) && (no = v.gql_guard(call))
       fail(call.slot, call.picks, no)
       return
     end
-    if (name == "__schema" || name == "__type") && (meta = @meta)
-      meta.gql_resolve(call)
-    elsif !@added.empty? && (more = @added[type + "." + name]?)
+    if !@added.empty? && (more = @added[type + "." + name]?)
       more.call(v, call)
     else
       v.gql_resolve(call)
