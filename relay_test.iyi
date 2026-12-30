@@ -1,0 +1,347 @@
+module relay_test
+
+import dsl::*
+import engine
+import testing
+import std/base64::{Base64}
+import std/json::{JSON, Any}
+import execution::{ID}
+import wire::{Context, GraphQLError}
+import relay::{Node, GlobalID, PageInfo, Edge, Connection, node_field, expose, client_mutation_id}
+
+class Ctx
+  getter counted : Int32
+
+  def initialize
+    @counted = 0
+  end
+
+  def count : Int32
+    @counted += 1
+    40
+  end
+end
+
+impl Context for Ctx
+end
+
+class Film
+  graphql_type implements: [Node]
+  field title : String
+
+  def initialize(@key : String, @title : String)
+  end
+
+  def self.find(key : String, ctx : Ctx) : Film | GraphQLError | Nil
+    case key
+    when "1"    then Film.new("1", "a")
+    when "a:b"  then Film.new("a:b", "colons")
+    when "deny" then GraphQLError.new("No.", "FORBIDDEN")
+    else             nil
+    end
+  end
+end
+
+impl Node for Film
+  @[Field]
+  def id : ID
+    GlobalID.new("Film", @key).to_id
+  end
+end
+
+# Reachable from nothing but `node_field`.
+class Person
+  graphql_type implements: [Node]
+  field name : String
+
+  def initialize(@key : String, @name : String)
+  end
+
+  def self.find(key : String, ctx : Ctx) : Person?
+    Person.new(key, "p" + key)
+  end
+end
+
+impl Node for Person
+  @[Field]
+  def id : ID
+    GlobalID.new("Person", @key).to_id
+  end
+end
+
+class AddFilmInput
+  graphql_input
+  client_mutation_id
+  field title : String
+end
+
+class AddFilmPayload
+  graphql_type
+  client_mutation_id
+  field film : Film
+
+  def initialize(@client_mutation_id : String?, @film : Film)
+  end
+end
+
+def films : Array(Film)
+  ["a", "b", "c", "d", "e"].map { |t| Film.new(t, t) }
+end
+
+class Query
+  graphql_type
+  expose Film, Ctx, film, id : ID
+  node_field Ctx, Film, Person
+
+  @[Field]
+  def films(page : Page) : Connection(Film)
+    Connection(Film).of(films_list, page)
+  end
+
+  # A part of a longer list: the count is asked for apart from the page.
+  @[Field]
+  def recent(ctx : Ctx, page : Page) : Connection(Film)
+    Connection(Film).of(films_list, page) { ctx.count }
+  end
+
+  @[Field]
+  def paged(ctx : Ctx) : Connection(Film)
+    edges = [Edge(Film).new(Film.new("9", "z"), "opaque")]
+    Connection(Film).new(edges, PageInfo.new(true, false, "opaque", "opaque")) { ctx.count }
+  end
+
+  @[Field]
+  def bare : Connection(Film)
+    Connection(Film).new([] of Edge(Film), PageInfo.new(false, false, nil, nil))
+  end
+
+  @[Field]
+  def known : Connection(Film)
+    Connection(Film).new([] of Edge(Film), PageInfo.new(false, false, nil, nil), 7)
+  end
+
+  @[Field]
+  def broken : Connection(Film)?
+    Connection(Film).of(films_list, Page.new(first: -1))
+  end
+
+  private def films_list : Array(Film)
+    films
+  end
+end
+
+class Mutation
+  graphql_type
+
+  @[Field]
+  def add_film(input : AddFilmInput) : AddFilmPayload
+    AddFilmPayload.new(input.client_mutation_id, Film.new("2", input.title))
+  end
+end
+
+def build
+  Engine.build(query: Query.new, mutation: Mutation.new)
+end
+
+def ask(query : String, ctx : Ctx = Ctx.new) : String
+  Testing.run(build, query, context: ctx).json
+end
+
+def cursor(at : Int32) : String
+  Base64.encode("cursor:#{at}")
+end
+
+# "b c d prev=true next=false": the titles and what `pageInfo` says.
+def cut(page : Page) : String
+  c = Connection(Film).of(films, page)
+  titles = c.edges.map { |e| e.node.title }.join(" ")
+  "#{titles} prev=#{c.page_info.has_previous_page} next=#{c.page_info.has_next_page}"
+end
+
+def global(type : String, key : String) : String
+  GlobalID.new(type, key).to_id.value
+end
+
+# ---- ApplyCursorsToEdges --------------------------------------------------------
+
+test "ApplyCursorsToEdges 1: with no cursor every edge is left" do
+  assert_eq "a b c d e prev=false next=false", cut(Page.new)
+end
+
+test "ApplyCursorsToEdges 2: after removes the edges before and including its edge" do
+  assert_eq "c d e prev=true next=false", cut(Page.new(after: cursor(1)))
+end
+
+test "ApplyCursorsToEdges 2: an unknown after cursor removes nothing" do
+  all = "a b c d e prev=false next=false"
+  assert_eq all, cut(Page.new(after: cursor(5)))
+  assert_eq all, cut(Page.new(after: cursor(-1)))
+  assert_eq all, cut(Page.new(after: Base64.encode("cursor:01")))
+  assert_eq all, cut(Page.new(after: Base64.encode("other:1")))
+  assert_eq all, cut(Page.new(after: "not base64!"))
+  assert_eq all, cut(Page.new(after: ""))
+end
+
+test "ApplyCursorsToEdges 3: before removes its edge and the ones after" do
+  assert_eq "a b c prev=false next=true", cut(Page.new(before: cursor(3)))
+end
+
+test "ApplyCursorsToEdges 3: an unknown before cursor removes nothing" do
+  assert_eq "a b c d e prev=false next=false", cut(Page.new(before: cursor(9)))
+end
+
+test "ApplyCursorsToEdges 3: before is looked for among the edges after left" do
+  assert_eq "d e prev=true next=false", cut(Page.new(after: cursor(2), before: cursor(1)))
+  assert_eq "d e prev=true next=false", cut(Page.new(after: cursor(2), before: cursor(2)))
+  assert_eq "c d prev=true next=true", cut(Page.new(after: cursor(1), before: cursor(4)))
+end
+
+# ---- EdgesToReturn --------------------------------------------------------------
+
+test "EdgesToReturn 2.1: a negative first is an error" do
+  assert_eq %({"errors":[{"message":"`first` and `last` must not be negative.","locations":[{"line":1,"column":3}],"path":["films"],"extensions":{"code":"BAD_USER_INPUT"}}],"data":null}), ask("{ films(first: -1) { nodes { title } } }")
+end
+
+test "EdgesToReturn 2.1: a negative first in a Page built by hand fails the operation" do
+  assert_eq true, ask("{ broken { nodes { title } } }").includes?("INTERNAL_SERVER_ERROR")
+end
+
+test "EdgesToReturn 2.2: first removes edges from the end" do
+  assert_eq "a b prev=false next=true", cut(Page.new(first: 2))
+  assert_eq "c d prev=true next=true", cut(Page.new(first: 2, after: cursor(1)))
+  assert_eq " prev=false next=true", cut(Page.new(first: 0))
+  assert_eq "a b c d e prev=false next=false", cut(Page.new(first: 5))
+  assert_eq "c d e prev=true next=false", cut(Page.new(first: 2147483647, after: cursor(1)))
+end
+
+test "EdgesToReturn 3.1: a negative last is an error" do
+  assert_eq true, ask("{ films(last: -1) { nodes { title } } }").includes?(%("message":"`first` and `last` must not be negative.","locations":[{"line":1,"column":3}],"path":["films"],"extensions":{"code":"BAD_USER_INPUT"}))
+end
+
+test "EdgesToReturn 3.2: last removes edges from the start" do
+  assert_eq "d e prev=true next=false", cut(Page.new(last: 2))
+  assert_eq "b c prev=true next=true", cut(Page.new(last: 2, before: cursor(3)))
+  assert_eq " prev=true next=false", cut(Page.new(last: 0))
+  assert_eq "a b c d e prev=false next=false", cut(Page.new(last: 9))
+  assert_eq "a b prev=false next=true", cut(Page.new(last: 2147483647, before: cursor(2)))
+end
+
+test "EdgesToReturn 2 then 3: last slices what first kept" do
+  assert_eq "b c prev=true next=true", cut(Page.new(first: 3, last: 2))
+  assert_eq "a b prev=true next=true", cut(Page.new(first: 2, last: 3))
+end
+
+# ---- HasPreviousPage and HasNextPage --------------------------------------------
+
+test "HasPreviousPage 1: with last, whether the cursors left more than last" do
+  assert_eq "d e prev=false next=false", cut(Page.new(last: 2, after: cursor(2)))
+  assert_eq "e prev=true next=false", cut(Page.new(last: 1, after: cursor(2)))
+end
+
+test "HasPreviousPage 2: without last, whether after left edges behind" do
+  assert_eq "b c d e prev=true next=false", cut(Page.new(after: cursor(0)))
+end
+
+test "HasPreviousPage 3: otherwise false" do
+  assert_eq "a prev=false next=true", cut(Page.new(first: 1))
+  assert_eq "a b prev=false next=true", cut(Page.new(before: cursor(2)))
+end
+
+test "HasNextPage 1: with first, whether the cursors left more than first" do
+  assert_eq "a b prev=false next=false", cut(Page.new(first: 2, before: cursor(2)))
+  assert_eq "a prev=false next=true", cut(Page.new(first: 1, before: cursor(2)))
+end
+
+test "HasNextPage 2: without first, whether before left edges ahead" do
+  assert_eq "a b c d prev=false next=true", cut(Page.new(before: cursor(4)))
+end
+
+test "HasNextPage 3: otherwise false" do
+  assert_eq "e prev=true next=false", cut(Page.new(last: 1))
+  assert_eq "b c d e prev=true next=false", cut(Page.new(after: cursor(0)))
+end
+
+test "PageInfo: startCursor and endCursor are the first and last edges'" do
+  q = "{ films(first: 2, after: \"#{cursor(0)}\") { edges { cursor node { title } } pageInfo { hasNextPage hasPreviousPage startCursor endCursor } } }"
+  assert_eq %({"data":{"films":{"edges":[{"cursor":"#{cursor(1)}","node":{"title":"b"}},{"cursor":"#{cursor(2)}","node":{"title":"c"}}],"pageInfo":{"hasNextPage":true,"hasPreviousPage":true,"startCursor":"#{cursor(1)}","endCursor":"#{cursor(2)}"}}}}), ask(q)
+end
+
+test "PageInfo: with no edges both cursors are null" do
+  assert_eq %({"data":{"films":{"edges":[],"pageInfo":{"startCursor":null,"endCursor":null}}}}), ask("{ films(first: 0) { edges { cursor } pageInfo { startCursor endCursor } } }")
+end
+
+# ---- totalCount -----------------------------------------------------------------
+
+test "totalCount of a list in memory is its size, whatever the page" do
+  assert_eq %({"data":{"films":{"totalCount":5}}}), ask("{ films(first: 1) { totalCount } }")
+end
+
+test "the total_count block does not run unless totalCount is selected" do
+  ctx = Ctx.new
+  ask("{ recent(first: 1) { nodes { title } pageInfo { hasNextPage } } paged { nodes { title } } }", ctx)
+  ask("{ recent { totalCount @skip(if: true) } }", ctx)
+  assert_eq 0, ctx.counted
+end
+
+test "the total_count block runs once for one connection" do
+  ctx = Ctx.new
+  assert_eq %({"data":{"recent":{"totalCount":40,"again":40}}}), ask("{ recent { totalCount again: totalCount } }", ctx)
+  assert_eq 1, ctx.counted
+  assert_eq %({"data":{"paged":{"totalCount":40,"nodes":[{"title":"z"}]}}}), ask("{ paged { totalCount nodes { title } } }", ctx)
+  assert_eq 2, ctx.counted
+end
+
+test "a connection made from edges has the total it was given, or null" do
+  assert_eq %({"data":{"bare":{"totalCount":null},"known":{"totalCount":7}}}), ask("{ bare { totalCount } known { totalCount } }")
+end
+
+test "the connection and edge types are Relay's" do
+  s = build.schema
+  shape = ->(name : String) { s.types[name].fields.map { |f| "#{f.name}: #{f.type}" }.join(", ") }
+  assert_eq "edges: [FilmEdge!]!, nodes: [Film!]!, pageInfo: PageInfo!, totalCount: Int", shape.call("FilmConnection")
+  assert_eq "node: Film, cursor: String!", shape.call("FilmEdge")
+  assert_eq "hasNextPage: Boolean!, hasPreviousPage: Boolean!, startCursor: String, endCursor: String", shape.call("PageInfo")
+  assert_eq "id: ID!", shape.call("Node")
+end
+
+# ---- object identification ------------------------------------------------------
+
+test "a global ID keeps a key with colons" do
+  g = GlobalID.decode(GlobalID.new("Film", "a:b").to_id)
+  assert_eq true, g.is_a?(GlobalID) && g.type == "Film" && g.key == "a:b"
+  assert_eq %({"data":{"node":{"title":"colons"}}}), ask("{ node(id: \"#{global("Film", "a:b")}\") { ... on Film { title } } }")
+end
+
+test "node fetches any listed type by its id" do
+  q = "{ node(id: \"#{global("Film", "1")}\") { __typename id ... on Film { title } } p: node(id: \"#{global("Person", "7")}\") { ... on Person { name } } }"
+  assert_eq %({"data":{"node":{"__typename":"Film","id":"#{global("Film", "1")}","title":"a"},"p":{"name":"p7"}}}), ask(q)
+end
+
+test "node is null for an object that is gone and for a type that is not a node" do
+  assert_eq %({"data":{"a":null,"b":null}}), ask("{ a: node(id: \"#{global("Film", "404")}\") { id } b: node(id: \"#{global("Planet", "1")}\") { id } }")
+end
+
+test "a bad global ID is BAD_USER_INPUT" do
+  ["!!!", Base64.encode("nocolon"), Base64.encode(":1"), "", "QQ=D"].each do |bad|
+    assert_eq %({"errors":[{"message":"Not a global ID.","locations":[{"line":1,"column":3}],"path":["node"],"extensions":{"code":"BAD_USER_INPUT"}}],"data":{"node":null}}), ask("{ node(id: \"#{bad}\") { id } }")
+    nil
+  end
+end
+
+test "nodes answers one entry per id, in order, with null where there is none" do
+  q = "{ nodes(ids: [\"#{global("Film", "1")}\", \"#{global("Film", "404")}\", \"!!!\", \"#{global("Film", "deny")}\", \"#{global("Person", "2")}\"]) { id } }"
+  assert_eq %({"errors":[{"message":"Not a global ID.","locations":[{"line":1,"column":3}],"path":["nodes",2],"extensions":{"code":"BAD_USER_INPUT"}},{"message":"No.","locations":[{"line":1,"column":3}],"path":["nodes",3],"extensions":{"code":"FORBIDDEN"}}],"data":{"nodes":[{"id":"#{global("Film", "1")}"},null,null,null,{"id":"#{global("Person", "2")}"}]}}), ask(q)
+end
+
+test "expose finds one object by its argument" do
+  assert_eq %({"data":{"film":{"title":"a"}}}), ask("{ film(id: 1) { title } }")
+end
+
+# ---- mutations ------------------------------------------------------------------
+
+test "client_mutation_id goes in with the input and comes back with the payload" do
+  assert_eq %({"data":{"addFilm":{"clientMutationId":"m1","film":{"title":"new"}}}}), ask(%(mutation { addFilm(input: {clientMutationId: "m1", title: "new"}) { clientMutationId film { title } } }))
+  assert_eq %({"data":{"addFilm":{"clientMutationId":null}}}), ask(%(mutation { addFilm(input: {title: "new"}) { clientMutationId } }))
+  fields = build.schema.types["AddFilmInput"].input_fields.map { |f| "#{f.name}: #{f.type}" }
+  assert_eq ["clientMutationId: String", "title: String!"], fields
+end

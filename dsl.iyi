@@ -709,6 +709,9 @@ pub macro graphql_object_for(type, name, implements = nil, description = nil, ad
       {% end %}
     {% end %}
     gql_fields(reg, t)
+    \{% if @type.class.has_method?("gql_reach") %}
+      gql_reach(reg)
+    \{% end %}
     {% if adds %}
       {% for a in adds %}
         {{ a }}.gql_add(reg)
