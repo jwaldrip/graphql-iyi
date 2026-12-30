@@ -755,7 +755,7 @@ class Parser
       end
     elsif punctuator?(byte)
       @kind = Kind::Punct
-      @text = byte.to_i32.unsafe_chr.to_s
+      @text = punctuator(byte)
       step
     elsif byte == 46_u8
       lex_spread!
@@ -768,6 +768,25 @@ class Parser
 
   private def punctuator?(byte : UInt8) : Bool
     byte == 33_u8 || byte == 36_u8 || byte == 38_u8 || byte == 40_u8 || byte == 41_u8 || byte == 58_u8 || byte == 61_u8 || byte == 64_u8 || byte == 91_u8 || byte == 93_u8 || byte == 123_u8 || byte == 124_u8 || byte == 125_u8
+  end
+
+  # Literals, so that a punctuator costs no allocation.
+  private def punctuator(byte : UInt8) : String
+    case byte
+    when  33_u8 then "!"
+    when  36_u8 then "$"
+    when  38_u8 then "&"
+    when  40_u8 then "("
+    when  41_u8 then ")"
+    when  58_u8 then ":"
+    when  61_u8 then "="
+    when  64_u8 then "@"
+    when  91_u8 then "["
+    when  93_u8 then "]"
+    when 123_u8 then "{"
+    when 124_u8 then "|"
+    else             "}"
+    end
   end
 
   private def name_start?(byte : UInt8) : Bool
