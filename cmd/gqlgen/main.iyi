@@ -1,0 +1,6 @@
+# `iyi build cmd/gqlgen/main.iyi -o gqlgen`, from a clone.
+module cmd/gqlgen/main
+
+import codegen
+
+exit(GraphqlIyi::Codegen.run_cli(Program.args))

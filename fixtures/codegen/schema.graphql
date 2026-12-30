@@ -1,0 +1,49 @@
+scalar Date
+
+type Film implements Node {
+  defer: String
+  end: Int
+  group: String!
+  id: ID!
+  title: String!
+  type: Group
+}
+
+input Filter {
+  and: [Filter!]
+  end: Int
+  if: Boolean! = true
+  not: Filter
+  type: Group
+}
+
+union Found = Film | Person
+
+enum Group {
+  EXTRA
+  SELF
+  end
+  nil
+}
+
+interface Node {
+  id: ID!
+}
+
+type Person implements Node {
+  def: String!
+  id: ID!
+  name: String!
+}
+
+type Query {
+  films(filter: Filter = null, out: Int! = 2, type: Group = null): [Film!]!
+  node(id: ID!): Node
+  on(date: Date!): Date!
+  search: [Found!]!
+  words: [String!]!
+}
+
+type Subscription {
+  end: Node!
+}

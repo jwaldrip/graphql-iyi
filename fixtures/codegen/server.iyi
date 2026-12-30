@@ -1,0 +1,137 @@
+module fixtures/codegen/server
+
+# The server `schema.graphql` describes, whose names are iyi's reserved words.
+
+import dsl::*
+import engine
+import sdl
+import execution::{ObjectType, ID, Call, Later, Source, Values}
+import wire::{Service}
+import fixtures/codegen/day::{Day}
+
+@[Values(names: {"Nil_" => "nil", "Self_" => "SELF", "End" => "end"})]
+enum Group
+  Nil_
+  Self_
+  End
+  Extra
+end
+
+trait Node : ObjectType
+  graphql_interface
+  @[Field]
+  abstract def id : ID
+end
+
+class Film
+  graphql_type implements: [Node]
+  field id : ID
+  field title : String
+  field type_ : Group?
+  field end_ : Int32?
+
+  def initialize(@id : ID, @title : String, @type_ : Group?, @end_ : Int32? = nil)
+  end
+
+  @[Field]
+  def group_(info : Call) : Later(String)
+    t = @title
+    info.async { sleep(20); t + " group" }
+  end
+
+  @[Field]
+  def defer_(info : Call) : Later(String?)
+    t = @title
+    info.async { sleep(40); (t + " defer").as(String?) }
+  end
+end
+
+impl Node for Film
+end
+
+class Person
+  graphql_type implements: [Node]
+  field id : ID
+  field name : String
+  field def_ : String
+
+  def initialize(@id : ID, @name : String, @def_ : String = "person")
+  end
+end
+
+impl Node for Person
+end
+
+struct Found
+  graphql_union Film, Person
+end
+
+class Filter
+  graphql_input
+  field type_ : Group?
+  field end_ : Int32?
+  field not_ : Filter?
+  field and_ : Array(Filter)?
+  field if_ : Bool = true
+end
+
+def first_film : Film
+  Film.new(ID.new("f1"), "Up", Group::End, 9)
+end
+
+def person : Person
+  Person.new(ID.new("p1"), "Ada")
+end
+
+class Query
+  graphql_type
+  @[Field]
+  def node(id : ID) : Node?
+    return first_film if id.value == "f1"
+    id.value == "p1" ? person : nil
+  end
+
+  @[Field]
+  def search : Array(Found)
+    [Found.new(first_film), Found.new(person)]
+  end
+
+  @[Field]
+  def films(filter : Filter? = nil, type_ : Group? = nil, out_ : Int32 = 2) : Array(Film)
+    wanted = type_ || (filter ? filter.type_ : nil)
+    all = [first_film, Film.new(ID.new("f2"), "Heat", Group::Nil_)]
+    n = wanted ? all.select { |f| f.type_ == wanted } : all
+    out_ < n.size ? n[0, out_] : n
+  end
+
+  @[Field]
+  def on(date : Day) : Day
+    date
+  end
+
+  @[Field]
+  def words : Array(String)
+    ["a", "b"]
+  end
+end
+
+class Subscription
+  graphql_type
+  @[Field]
+  def end_ : Source(Node)
+    events = Channel(Node).new(2)
+    events.send(first_film)
+    events.send(person)
+    events.close
+    Source(Node).new(events) { }
+  end
+end
+
+pub def server : Service
+  GraphqlIyi::Engine.build(query: Query.new, subscription: Subscription.new)
+end
+
+# The server's schema, as `schema.graphql` holds it.
+pub def printed : String
+  GraphqlIyi::Sdl.print(GraphqlIyi::Engine.build(query: Query.new, subscription: Subscription.new).schema, sorted: true) + "\n"
+end

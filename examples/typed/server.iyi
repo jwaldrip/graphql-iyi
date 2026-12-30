@@ -1,0 +1,113 @@
+module typed/server
+
+# The server `typed/schema.graphql` describes.
+
+import graphql/dsl::*
+import graphql/engine
+import graphql/execution::{ObjectType, ID, Call, Later, Source}
+import graphql/wire::{Service}
+
+enum Genre
+  Drama
+  SciFi
+end
+
+trait Titled : ObjectType
+  graphql_interface
+  @[Field]
+  abstract def title : String
+end
+
+class Person
+  graphql_type
+  field name : String
+
+  def initialize(@name : String)
+  end
+end
+
+class Film
+  graphql_type implements: [Titled]
+  field id : ID
+  field title : String
+  field genre : Genre
+  field director : Person
+
+  def initialize(@id : ID, @title : String, @genre : Genre, @director : Person)
+  end
+
+  @[Field]
+  def tagline(info : Call) : Later(String)
+    t = @title
+    info.async { sleep(20); t + ", again" }
+  end
+end
+
+impl Titled for Film
+end
+
+class Series
+  graphql_type implements: [Titled]
+  field title : String
+  field seasons : Int32
+
+  def initialize(@title : String, @seasons : Int32)
+  end
+end
+
+impl Titled for Series
+end
+
+struct Found
+  graphql_union Film, Series
+end
+
+class NewFilm
+  graphql_input
+  field title : String
+  field genre : Genre = Genre::Drama
+  field director : String?
+end
+
+def film(n : Int32, title : String, genre : Genre = Genre::SciFi) : Film
+  Film.new(ID.new(n.to_s), title, genre, Person.new("Ada"))
+end
+
+class Query
+  graphql_type
+  @[Field]
+  def films(first : Int32? = nil) : Array(Film)
+    all = [film(1, "Contact"), film(2, "Arrival"), film(3, "Stalker", Genre::Drama)]
+    n = first
+    n ? all[0, n] : all
+  end
+
+  @[Field]
+  def search(text : String) : Array(Found)
+    [Found.new(film(1, "Contact")), Found.new(Series.new("Severance", 2))]
+  end
+end
+
+class Mutation
+  graphql_type
+  @[Field]
+  def add_film(film : NewFilm) : Film
+    Film.new(ID.new("4"), film.title, film.genre, Person.new(film.director || "nobody"))
+  end
+end
+
+class Subscription
+  graphql_type
+  @[Field]
+  def premiere : Source(Film)
+    events = Channel(Film).new(2)
+    events.send(film(5, "Solaris"))
+    events.send(film(6, "Moon"))
+    events.close
+    Source(Film).new(events) { }
+  end
+end
+
+pub def engine : Service
+  GraphqlIyi::Engine.build(query: Query.new, mutation: Mutation.new, subscription: Subscription.new)
+end

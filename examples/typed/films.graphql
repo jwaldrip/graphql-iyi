@@ -1,0 +1,38 @@
+query Films($first: Int, $tagline: Boolean!) {
+  films(first: $first) {
+    ...FilmCard
+    ... @defer(label: "more") {
+      tagline @include(if: $tagline)
+    }
+  }
+  search(text: "s") {
+    ... on Film {
+      title
+    }
+    ... on Series {
+      title
+      seasons
+    }
+  }
+}
+
+mutation AddFilm($film: NewFilm!) {
+  addFilm(film: $film) {
+    ...FilmCard
+  }
+}
+
+subscription Premiere {
+  premiere {
+    title
+  }
+}
+
+fragment FilmCard on Film {
+  id
+  title
+  genre
+  director {
+    name
+  }
+}
