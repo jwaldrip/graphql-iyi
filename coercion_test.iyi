@@ -1,0 +1,303 @@
+module coercion_test
+
+import std/file
+import std/json::{JSON, Any}
+import ast::*
+import coercion
+import language
+import schema::{Schema, TypeDef, TypeRef, InputValueDef, EnumValueDef}
+import wire::{GraphQLError}
+
+# The cases in fixtures/coercion are ported from graphql-js v17.2.0
+# (fixtures/coercion/LICENSE-graphql-js): execution/variables, execution/oneof,
+# utilities/coerceInputValue, utilities/valueFromAST and type/scalars.
+#
+# Not ported, because iyi has no such thing: values that are not JSON (undefined,
+# NaN, Infinity, BigInt, inherited or getter properties, iterators), custom enum
+# internal values, scalars that throw something other than an error, output
+# coercion (slice E), fragment variables, suggestion hiding, and the message
+# graphql-js throws for an invalid input field default (here it is reported like
+# any invalid value; schema validation refuses such a schema).
+
+def wanted(source : String) : TypeRef
+  node = GraphqlIyi::Language.parse_type(source)
+  raise "bad type #{source}" if node.is_a?(GraphqlIyi::Language::SyntaxError)
+  type_of(node)
+end
+
+def type_of(node : TypeNode) : TypeRef
+  case node
+  when NamedType then TypeRef.named(node.name)
+  when ListType  then type_of(node.of).list
+  else                type_of(node.of).non_null
+  end
+end
+
+def literal_of(source : String) : Value
+  value = GraphqlIyi::Language.parse_value(source)
+  raise "bad literal #{source}" if value.is_a?(GraphqlIyi::Language::SyntaxError)
+  value
+end
+
+def arg(name : String, type : String, default : String? = nil) : InputValueDef
+  InputValueDef.new(name, wanted(type), default ? literal_of(default) : nil)
+end
+
+def input_type(s : Schema, name : String, fields : Array(InputValueDef), one_of : Bool = false) : Nil
+  t = TypeDef.new(TypeKind::InputObject, name)
+  fields.each do |f|
+    t.input_fields << f
+    nil
+  end
+  t.one_of = one_of
+  s.types[name] = t
+  nil
+end
+
+def enum_type(s : Schema, name : String, values : Array(String)) : Nil
+  t = TypeDef.new(TypeKind::Enum, name)
+  values.each do |v|
+    t.values << EnumValueDef.new(v)
+    nil
+  end
+  s.types[name] = t
+  nil
+end
+
+def test_schema : Schema
+  s = Schema.new("TestType")
+  s.add_builtins
+  s.types["TestType"] = TypeDef.new(TypeKind::Object, "TestType")
+  s.types["JSONScalar"] = TypeDef.new(TypeKind::Scalar, "JSONScalar")
+  s.types["Big"] = TypeDef.new(TypeKind::Scalar, "Big")
+  complex = TypeDef.new(TypeKind::Scalar, "ComplexScalar")
+  complex.check = ->(v : Any) : Any | GraphQLError { v.as_s? == "ExternalValue" ? Any.new("InternalValue") : GraphQLError.new("Expected ExternalValue.") }
+  s.types["ComplexScalar"] = complex
+  faulty = TypeDef.new(TypeKind::Scalar, "FaultyScalar")
+  faulty.check = ->(v : Any) : Any | GraphQLError { GraphQLError.new("FaultyScalarErrorMessage", "FaultyScalarErrorExtensionCode") }
+  s.types["FaultyScalar"] = faulty
+  enum_type(s, "TestEnum", ["FOO", "BAR", "DEFAULT_VALUE"])
+  enum_type(s, "TestColor", ["RED", "GREEN", "BLUE", "NULL"])
+  input_type(s, "TestInputObject", [arg("a", "String"), arg("b", "[String]"), arg("c", "String!"), arg("d", "ComplexScalar"), arg("e", "FaultyScalar")])
+  input_type(s, "TestOneOfInputObject", [arg("a", "String"), arg("b", "String")], true)
+  input_type(s, "TestNestedInputObject", [arg("na", "TestInputObject!"), arg("nb", "String!")])
+  input_type(s, "TestInput", [arg("foo", "Int!"), arg("bar", "Int"), arg("nestedObject", "TestInput")])
+  input_type(s, "OneOfInput", [arg("foo", "Int"), arg("bar", "Int")], true)
+  input_type(s, "DefaultInput", [arg("foo", "JSONScalar", "7"), arg("int", "Int", "42"), arg("float", "Float", "3.14")])
+  input_type(s, "TestObject", [arg("length", "Int")])
+  input_type(s, "TestLiteralInput", [arg("int", "Int", "42"), arg("bool", "Boolean"), arg("requiredBool", "Boolean!")])
+  input_type(s, "TestLiteralOneOf", [arg("a", "String"), arg("b", "String")], true)
+  input_type(s, "Nest", [arg("n", "Nest"), arg("l", "[Nest!]")])
+  s
+end
+
+def field_args(field : String) : Array(InputValueDef)
+  case field
+  when "fieldWithEnumInput"                                     then [arg("input", "TestEnum")]
+  when "fieldWithObjectInput"                                   then [arg("input", "TestInputObject")]
+  when "fieldWithOneOfObjectInput"                              then [arg("input", "TestOneOfInputObject")]
+  when "fieldWithNullableStringInput"                           then [arg("input", "String")]
+  when "fieldWithNonNullableStringInput"                        then [arg("input", "String!")]
+  when "fieldWithDefaultArgumentValue"                          then [arg("input", "String", "\"Hello World\"")]
+  when "fieldWithNonNullableStringInputAndDefaultArgumentValue" then [arg("input", "String!", "\"Hello World\"")]
+  when "fieldWithJSONScalarInput"                               then [arg("input", "JSONScalar")]
+  when "fieldWithInvalidDefaultArgumentValue"                   then [arg("input", "String", "123")]
+  else                                                               raise "no such field #{field}"
+  end
+end
+
+def cases(name : String) : Array(Any)
+  text = File.read?("fixtures/coercion/" + name)
+  raise "cannot read #{name}" unless text.is_a?(String)
+  list = JSON.parse?(text)
+  raise "bad JSON in #{name}" unless list
+  list.as_a
+end
+
+def operation_of(source : String) : OperationDefinition
+  document = GraphqlIyi::Language.parse(source)
+  raise "cannot parse #{source}: #{document.text}" if document.is_a?(GraphqlIyi::Language::SyntaxError)
+  op = document.definitions[0]
+  raise "no operation in #{source}" unless op.is_a?(OperationDefinition)
+  op
+end
+
+def given_variables(c : Any) : Hash(String, Any)
+  (v = c["variables"]?) ? v.as_h : {} of String => Any
+end
+
+# The keys of *c* that describe what is expected.
+def expected(c : Any) : Any
+  h = {} of String => Any
+  ["result", "error", "path", "missing", "errors", "args", "code"].each do |key|
+    if v = c[key]?
+      h[key] = v
+    end
+    nil
+  end
+  Any.new(h)
+end
+
+def refusal(e : GraphQLError) : Hash(String, Any)
+  h = {"error" => Any.new(e.text)}
+  h["code"] = Any.new(e.code || "") unless e.code == "BAD_USER_INPUT"
+  h
+end
+
+def check(wrong : Array(String), name : String, c : Any, actual : Hash(String, Any)) : Nil
+  want = expected(c)
+  got = Any.new(actual)
+  wrong << name + "\n  want " + want.to_json + "\n  got  " + got.to_json unless want == got
+  nil
+end
+
+test "JSON values against input types" do
+  s = test_schema
+  wrong = [] of String
+  cases("values.json").each do |c|
+    name = c["type"].as_s + " " + c["value"].to_json
+    r = GraphqlIyi::Coercion.input(s, wanted(c["type"].as_s), c["value"])
+    actual = {} of String => Any
+    if r.is_a?(GraphQLError)
+      actual = refusal(r)
+      actual["path"] = Any.new(r.path || [] of Any)
+    else
+      actual["result"] = r
+    end
+    check(wrong, name, c, actual)
+    nil
+  end
+  assert_eq "", wrong.join("\n")
+end
+
+test "literals against input types" do
+  s = test_schema
+  wrong = [] of String
+  cases("literals.json").each do |c|
+    name = c["type"].as_s + " " + c["literal"].as_s
+    r = GraphqlIyi::Coercion.literal(s, wanted(c["type"].as_s), literal_of(c["literal"].as_s), given_variables(c))
+    actual = {} of String => Any
+    if r.is_a?(GraphQLError)
+      actual = refusal(r)
+      actual["path"] = Any.new(r.path || [] of Any)
+    elsif r
+      actual["result"] = r
+    else
+      actual["missing"] = Any.new(true)
+    end
+    check(wrong, name, c, actual)
+    nil
+  end
+  assert_eq "", wrong.join("\n")
+end
+
+test "variable values of an operation" do
+  s = test_schema
+  wrong = [] of String
+  cases("variables.json").each do |c|
+    r = GraphqlIyi::Coercion.variables(s, operation_of(c["query"].as_s), given_variables(c))
+    actual = {} of String => Any
+    if r.is_a?(Array(GraphQLError))
+      actual["errors"] = Any.new(r.map { |e|
+        h = {"message" => Any.new(e.text)}
+        unless e.locations.empty?
+          at = e.locations[0]
+          h["at"] = Any.new([Any.new(at.line), Any.new(at.column)])
+        end
+        Any.new(h)
+      })
+      code = r[0].code
+      actual["code"] = Any.new(code || "") unless code == "BAD_USER_INPUT"
+    else
+      actual["result"] = Any.new(r)
+    end
+    check(wrong, c["name"].as_s, c, actual)
+    nil
+  end
+  assert_eq "", wrong.join("\n")
+end
+
+test "argument values of a field" do
+  s = test_schema
+  wrong = [] of String
+  cases("arguments.json").each do |c|
+    op = operation_of(c["query"].as_s)
+    field = op.selections[0]
+    raise "no field in #{c["query"].as_s}" unless field.is_a?(Field)
+    vars = GraphqlIyi::Coercion.variables(s, op, given_variables(c))
+    raise "bad variables in #{c["name"].as_s}" if vars.is_a?(Array(GraphQLError))
+    r = GraphqlIyi::Coercion.arguments(s, field_args(field.name), field.arguments, vars, "TestType." + field.name)
+    actual = {} of String => Any
+    if r.is_a?(GraphQLError)
+      actual = refusal(r)
+    else
+      actual["args"] = Any.new(r)
+    end
+    check(wrong, c["name"].as_s, c, actual)
+    nil
+  end
+  assert_eq "", wrong.join("\n")
+end
+
+test "an argument of a directive or of an unnamed place" do
+  s = test_schema
+  none = [] of Argument
+  defs = [arg("if", "Boolean!")]
+  bare = GraphqlIyi::Coercion.arguments(s, defs, none, {} of String => Any)
+  assert bare.is_a?(GraphQLError)
+  if bare.is_a?(GraphQLError)
+    assert_eq "Argument \"if\" of required type \"Boolean!\" was not provided.", bare.text
+  end
+  named = GraphqlIyi::Coercion.arguments(s, defs, none, {} of String => Any, "@skip")
+  assert named.is_a?(GraphQLError)
+  if named.is_a?(GraphQLError)
+    assert_eq "Argument \"@skip(if:)\" of required type \"Boolean!\" was not provided.", named.text
+  end
+end
+
+test "every static error of a literal, each at its place" do
+  s = test_schema
+  value = literal_of("{ na: { b: [1, \"x\", 2], c: $v },\n  zz: 1 }")
+  errors = GraphqlIyi::Coercion.check_literal(s, wanted("TestNestedInputObject"), value)
+  lines = errors.map { |e| "#{e.locations[0].line}:#{e.locations[0].column} #{e.code} #{e.text}" }
+  assert_eq "1:13 GRAPHQL_VALIDATION_FAILED String cannot represent a non string value: 1\n1:21 GRAPHQL_VALIDATION_FAILED String cannot represent a non string value: 2\n1:1 GRAPHQL_VALIDATION_FAILED Expected value of type \"TestNestedInputObject\" to include required field \"nb\", found: { na: { b: [1, \"x\", 2], c: $v }, zz: 1 }.\n2:3 GRAPHQL_VALIDATION_FAILED Expected value of type \"TestNestedInputObject\" not to include unknown field \"zz\", found: { na: { b: [1, \"x\", 2], c: $v }, zz: 1 }.", lines.join("\n")
+  # Nothing is known of a variable, so none of these is wrong.
+  assert_eq 0, GraphqlIyi::Coercion.check_literal(s, wanted("TestLiteralOneOf"), literal_of("{ a: $x }")).size
+  assert_eq 0, GraphqlIyi::Coercion.check_literal(s, wanted("[Int!]!"), literal_of("[$x, 1]")).size
+end
+
+test "a number past Int64 keeps its digits without a type" do
+  made = GraphqlIyi::Coercion.literal(literal_of("{ n: 99999999999999999999, m: 7 }"), {} of String => Any)
+  assert_eq %({"n":"99999999999999999999","m":7}), made ? made.to_json : "nil"
+end
+
+# A request runs on a task, whose stack is small. A recursive input type lets a
+# client nest a value as deep as its JSON goes.
+def nested(levels : Int32) : Any
+  value = Any.new({} of String => Any)
+  i = 0
+  while i < levels
+    value = Any.new({"l" => Any.new([value])})
+    i += 1
+  end
+  value
+end
+
+def coerce_on_task(s : Schema, levels : Int32) : String
+  op = operation_of("query ($v: Nest) { f }")
+  raw = {"v" => nested(levels)}
+  answer = group do |g|
+    g.spawn do
+      r = GraphqlIyi::Coercion.variables(s, op, raw)
+      r.is_a?(Array(GraphQLError)) ? r[0].text : "ok"
+    end.value
+  end
+  answer.is_a?(String) ? answer : "task failed"
+end
+
+test "a deeply nested value is refused on a task, not overflowed" do
+  s = test_schema
+  assert_eq "ok", coerce_on_task(s, 30)
+  refused = coerce_on_task(s, 120)
+  assert refused.ends_with?("Input value is nested more than 64 levels deep."), refused
+end
