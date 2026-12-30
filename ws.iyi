@@ -2,11 +2,15 @@ module ws
 
 import std/http
 import std/http::{Response}
-import std/json::{Any}
-import wire::{Service, Sink, Request, Payload, Context, GraphQLError, Incremental}
+import std/websocket::{WebSocket, Message}
+import std/json::{JSON, Any}
+import std/text
+import wire::{Service, Sink, Request, Payload, Context, GraphQLError, Incremental, BlockSink}
+import encoding::{Encoder, Decoder}
 
 pub struct WSOptions
   getter init_timeout_ms : Int32
+  # How often the server sends `ping` (`ka` to the older protocol) once it has acknowledged. 0: never.
   getter ping_ms : Int32
   getter legacy : Bool
   # A socket has no Accept header, so the server says which incremental shape `next` carries.
@@ -16,23 +20,639 @@ pub struct WSOptions
   end
 end
 
+# How long a client waits for `connection_ack`.
+ACK_TIMEOUT_MS = 10000
+
 # Upgrades and speaks graphql-transport-ws (and subscriptions-transport-ws when `legacy`). The
-# block makes the context from `connection_init`'s payload; an error closes 4403.
+# block makes a context from `connection_init`'s payload: once to admit the socket, where an error
+# closes 4403, and once more for every operation, so that loaders and hooks are each operation's
+# own. A browser sends cookies with a WebSocket from any page: a server that reads them checks
+# the request's `Origin` before it calls this.
 pub def upgrade(service : Service, request : ::Std::Http::Request, options : WSOptions = WSOptions.new, &context : ::Std::Http::Request, Any? -> Context | GraphQLError) : Response
-  Response.new(501, "slice S", {"Content-Type" => "text/plain"})
+  protocols = options.legacy ? ["graphql-transport-ws", "graphql-ws"] : ["graphql-transport-ws"]
+  raw = Raw.new
+  # Not compressed: results mix secrets with text a caller chooses, and sizes would tell.
+  answer = WebSocket.upgrade(request, protocols, deflate: false) do |socket|
+    Session.new(service, request, options, context, socket, raw).run
+  end
+  takeover = answer.takeover
+  return answer if takeover.nil?
+  # The same 101, with the connection kept at hand for the one frame std/websocket cannot send.
+  Response.upgrade(answer.headers) do |connection, leftover|
+    raw.writer = ->(frame : String) {
+      connection.write_timeout_ms = 1000
+      connection.write(frame)
+      nil
+    }
+    takeover.call(connection, leftover)
+  end
 end
 
-# One socket, many operations. Its reader lives in *group*, so the connection ends with it.
-pub class WSTransport
-  def self.connect(group : IyiGroup, url : String, init : Any? = nil, headers : Hash(String, String) = {} of String => String) : WSTransport | GraphQLError
-    WSTransport.new
+# The request a message's object describes: `query`, `operationName`, `variables`, `extensions`
+# and a persisted document's id. Absent and null are the same. The WebSocket and SSE servers
+# both read with it.
+pub def request_of(h : Hash(String, Any)) : Request | GraphQLError
+  r = Request.new
+  r.query = string_member(h, "query")!
+  r.operation_name = string_member(h, "operationName")!
+  document = string_member(h, "documentId")!
+  document = string_member(h, "doc_id")! if document.nil?
+  document = string_member(h, "id")! if document.nil?
+  r.document_id = document
+  r.variables = object_member(h, "variables")!
+  r.extensions = object_member(h, "extensions")!
+  r
+end
+
+# What a client writes for *request*: the inverse of `request_of`.
+pub def payload_of(request : Request) : Hash(String, Any)
+  h = {} of String => Any
+  if q = request.query
+    h["query"] = Any.new(q)
+  end
+  if id = request.document_id
+    h["documentId"] = Any.new(id)
+  end
+  if name = request.operation_name
+    h["operationName"] = Any.new(name)
+  end
+  h["variables"] = Any.new(request.variables) unless request.variables.empty?
+  h["extensions"] = Any.new(request.extensions) unless request.extensions.empty?
+  h
+end
+
+def string_member(h : Hash(String, Any), name : String) : String? | GraphQLError
+  v = h[name]?
+  return nil if v.nil? || v.raw.nil?
+  v.as_s? || GraphQLError.new("\"#{name}\" must be a string.", "BAD_REQUEST")
+end
+
+def object_member(h : Hash(String, Any), name : String) : Hash(String, Any) | GraphQLError
+  v = h[name]?
+  return {} of String => Any if v.nil? || v.raw.nil?
+  v.as_h? || GraphQLError.new("\"#{name}\" must be an object.", "BAD_REQUEST")
+end
+
+# Runs one operation; false when it panicked. The panic's text does not reach the caller.
+pub def contained(service : Service, request : Request, sink : Sink) : Bool
+  ran = group do |inner|
+    inner.spawn(unit: :same) do
+      service.call(request, sink)
+      true
+    end.value
+  end
+  !ran.is_a?(Panicked)
+end
+
+# Reads one response's payloads as a client is sent them, in whichever incremental format the
+# server writes: Legacy shows itself by an entry with a `path`. One per operation.
+pub class Incoming
+  def initialize
+    @decoder = Decoder.new(Incremental::V2)
+    @legacy = false
   end
 
+  def read(value : Any) : Payload
+    if !@legacy && by_path?(value)
+      @legacy = true
+      @decoder = Decoder.new(Incremental::Legacy)
+    end
+    got = @decoder.decode(value)
+    got.is_a?(GraphQLError) ? Payload.new(errors: [got]) : got
+  end
+
+  private def by_path?(value : Any) : Bool
+    h = value.as_h?
+    return false unless h
+    entries = (x = h["incremental"]?) ? x.as_a? : nil
+    return false unless entries
+    entries.any? { |e| (m = e.as_h?) ? m.has_key?("path") : false }
+  end
+end
+
+# --- the server ----------------------------------------------------------------------------------
+
+# Writes to the socket's connection, past std/websocket.
+class Raw
+  property writer : Proc(String, Nil)?
+end
+
+# A server's close frame: it is unmasked, and these reasons are short.
+def close_frame(code : Int32, reason : String) : String
+  b = String::Builder.new
+  b.write_byte(136_u8)
+  b.write_byte((2 + reason.bytesize).to_u8)
+  b.write_byte((code >> 8).to_u8)
+  b.write_byte((code & 255).to_u8)
+  b << reason
+  b.to_s
+end
+
+def send_raw(writer : Proc(String, Nil), frame : String) : Nil
+  # Panics if the reader is parked in a write of its own; the panic stays in this group.
+  group do |own|
+    own.spawn(unit: :same) do
+      writer.call(frame)
+      nil
+    end.value
+  end
+  nil
+end
+
+# One operation a socket is running. Stopped or finished, it writes nothing more, so its id can
+# be used again.
+class Operation
+  getter id : String
+  getter request : Request
+  property live : Bool
+  # A payload has been sent, so an error can no longer be a request error.
+  property answered : Bool
+
+  def initialize(@id : String, @request : Request)
+    @live = true
+    @answered = false
+  end
+
+  def stop : Nil
+    @live = false
+    @request.cancel.cancel
+  end
+end
+
+# One accepted socket. One task reads it; each operation runs in a task of its own.
+class Session
+  def initialize(@service : Service, @upgrade : ::Std::Http::Request, @options : WSOptions, @context : Proc(::Std::Http::Request, Any?, Context | GraphQLError), @socket : WebSocket, @raw : Raw)
+    # The operations that may still write, by id.
+    @ops = {} of String => Operation
+    @init = nil.as(Any?)
+    @initialized = false
+    @acknowledged = false
+    @writing = false
+    @legacy = @socket.protocol == "graphql-ws"
+  end
+
+  def run : Nil
+    if @socket.protocol.nil?
+      @socket.close(4406, "Subprotocol not acceptable")
+      return
+    end
+    group do |g|
+      group do |inbound|
+        g.spawn(unit: :same) { expire(inbound) }
+        inbound.spawn(unit: :same) { read(g) }
+        nil
+      end
+      @initialized = true
+      stop_all
+      g.cancel_children
+    end
+    nil
+  end
+
+  # A socket that never says `connection_init` is closed. The reader is parked in `receive`, and
+  # std/websocket's `close` would read beside it, so the frame is written and the reader stopped.
+  private def expire(inbound : IyiGroup) : Nil
+    return unless sleep(@options.init_timeout_ms).nil?
+    return if @initialized
+    if writer = @raw.writer
+      send_raw(writer, close_frame(4408, "Connection initialisation timeout"))
+    end
+    inbound.cancel_children
+    nil
+  end
+
+  private def read(g : IyiGroup) : Nil
+    while true
+      got = @socket.receive
+      break unless got.is_a?(Message)
+      break unless handle(g, got)
+    end
+    nil
+  end
+
+  # False once the socket has been closed.
+  private def handle(g : IyiGroup, message : Message) : Bool
+    return invalid unless message.text?
+    parsed = JSON.parse?(message.data)
+    h = parsed ? parsed.as_h? : nil
+    return invalid unless h
+    kind = (k = h["type"]?) ? k.as_s? : nil
+    case kind
+    when "connection_init"      then admit(g, h)
+    when "ping"                 then @legacy ? invalid : pong(h)
+    when "pong"                 then @legacy ? invalid : true
+    when "subscribe"            then @legacy ? invalid : start(g, h)
+    when "start"                then @legacy ? start(g, h) : invalid
+    when "complete"             then @legacy ? invalid : stop(h)
+    when "stop"                 then @legacy ? stop(h) : invalid
+    when "connection_terminate" then @legacy ? shut(1000, "") : invalid
+    else                             invalid
+    end
+  end
+
+  private def admit(g : IyiGroup, h : Hash(String, Any)) : Bool
+    return shut(4429, "Too many initialisation requests") if @initialized
+    given = h["payload"]?
+    given = nil if given && given.raw.nil?
+    return invalid if given && given.as_h?.nil?
+    @initialized = true
+    @init = given
+    made = @context.call(@upgrade, given)
+    if made.is_a?(GraphQLError)
+      control("connection_error", Any.new({"message" => Any.new(made.text)})) if @legacy
+      return shut(4403, "Forbidden")
+    end
+    @acknowledged = true
+    control("connection_ack", nil)
+    if @options.ping_ms > 0
+      control("ka", nil) if @legacy
+      g.spawn(unit: :same) { keep_alive }
+    end
+    true
+  end
+
+  private def keep_alive : Nil
+    while sleep(@options.ping_ms).nil?
+      break unless control(@legacy ? "ka" : "ping", nil)
+    end
+    nil
+  end
+
+  private def pong(h : Hash(String, Any)) : Bool
+    control("pong", h["payload"]?)
+    true
+  end
+
+  private def start(g : IyiGroup, h : Hash(String, Any)) : Bool
+    return shut(4401, "Unauthorized") unless @acknowledged
+    id = (i = h["id"]?) ? i.as_s? : nil
+    return invalid if id.nil? || id.empty?
+    given = (p = h["payload"]?) ? p.as_h? : nil
+    return invalid unless given
+    request = request_of(given)
+    return shut(4400, request.text) if request.is_a?(GraphQLError)
+    if running = @ops[id]?
+      unless @legacy
+        reason = "Subscriber for #{id} already exists"
+        # A close reason holds 123 bytes.
+        return shut(4409, reason.bytesize <= 123 ? reason : "Subscriber already exists")
+      end
+      # The older protocol starts an id over.
+      @ops.delete(id)
+      running.stop
+    end
+    begin_op(g, id, request)
+    true
+  end
+
+  private def stop(h : Hash(String, Any)) : Bool
+    id = (i = h["id"]?) ? i.as_s? : nil
+    return invalid if id.nil?
+    # An id nobody holds is late or unknown, and ignored.
+    if running = @ops[id]?
+      @ops.delete(id)
+      running.stop
+    end
+    true
+  end
+
+  # A def of its own: a local captured inside a loop body is one variable for every turn of it.
+  private def begin_op(g : IyiGroup, id : String, request : Request) : Nil
+    op = Operation.new(id, request)
+    @ops[id] = op
+    g.spawn(unit: :same) { perform(op) }
+    nil
+  end
+
+  private def perform(op : Operation) : Nil
+    made = @context.call(@upgrade, @init)
+    return unless op.live
+    if made.is_a?(GraphQLError)
+      emit(op, "error", errors_of([made]), true)
+      return
+    end
+    request = op.request
+    request.context = made
+    # The older protocol's clients cannot read pieces, so @defer and @stream run inline.
+    request.incremental = @legacy ? Incremental::Off : @options.incremental
+    encoder = Encoder.new(request.incremental)
+    sink = BlockSink.new(->(payload : Payload) { deliver(op, encoder, payload) })
+    unless contained(@service, request, sink)
+      emit(op, "error", errors_of([GraphQLError.new("Internal server error.", "INTERNAL_SERVER_ERROR")]), true)
+      return
+    end
+    emit(op, "complete", nil, true)
+    nil
+  end
+
+  private def deliver(op : Operation, encoder : Encoder, payload : Payload) : Bool
+    return false unless op.live
+    # A request error: one `error`, and no `complete` after it.
+    if !op.answered && !payload.has_data && payload.has_next.nil? && !payload.errors.empty?
+      emit(op, "error", errors_of(payload.errors), true)
+      return false
+    end
+    op.answered = true
+    values = encoder.encode(payload)
+    i = 0
+    while i < values.size
+      return false unless emit(op, @legacy ? "data" : "next", values[i], false)
+      i += 1
+    end
+    true
+  end
+
+  private def errors_of(errors : Array(GraphQLError)) : Any
+    Any.new(errors.map { |e| e.to_any })
+  end
+
+  # Waits for this session's turn to write. Whether an operation may still write is asked after
+  # the wait, so nothing of a stopped one follows a newer one under its id.
+  private def claim : Bool
+    while @writing
+      return false unless sleep(1).nil?
+    end
+    true
+  end
+
+  # Sends one message for *op* unless it has been stopped. *last* frees its id in the same step.
+  private def emit(op : Operation, kind : String, payload : Any?, last : Bool) : Bool
+    return false unless claim
+    return false unless op.live
+    if last
+      op.live = false
+      @ops.delete(op.id)
+    end
+    write(op.id, kind, payload)
+  end
+
+  # A message of the connection's own.
+  private def control(kind : String, payload : Any?) : Bool
+    return false unless claim
+    write(nil, kind, payload)
+  end
+
+  private def write(id : String?, kind : String, payload : Any?) : Bool
+    h = {} of String => Any
+    h["id"] = Any.new(id) if id
+    h["type"] = Any.new(kind)
+    h["payload"] = payload if payload
+    text = Any.new(h).to_json
+    @writing = true
+    sent = @socket.send(text)
+    @writing = false
+    sent.nil?
+  end
+
+  private def stop_all : Nil
+    running = @ops.values
+    @ops = {} of String => Operation
+    running.each do |op|
+      op.stop
+      nil
+    end
+    nil
+  end
+
+  private def invalid : Bool
+    shut(4400, "Invalid message")
+  end
+
+  private def shut(code : Int32, reason : String) : Bool
+    stop_all
+    @socket.close(code, reason)
+    false
+  end
+end
+
+# --- the client ----------------------------------------------------------------------------------
+
+# What has arrived for one of a `WSTransport`'s operations and not been read.
+class Inbox
+  getter answers : Incoming
+  getter items : Array(Payload)
+  # Holds one token while there is something new to look at.
+  getter signal : Channel(Nil)
+  getter finished : Bool
+  getter dropped : Bool
+
+  def initialize
+    @answers = Incoming.new
+    @items = [] of Payload
+    @signal = Channel(Nil).new(1)
+    @finished = false
+    @dropped = false
+  end
+
+  def add(payload : Payload) : Nil
+    @items << payload
+    wake
+  end
+
+  def finish : Nil
+    @finished = true
+    wake
+  end
+
+  # The caller no longer wants it: what has arrived is not handed on.
+  def drop : Nil
+    @dropped = true
+    finish
+  end
+
+  private def wake : Nil
+    @signal.send(nil) if @signal.send_ready?
+    nil
+  end
+end
+
+# One socket, many operations. Its reader lives in *group*, so the connection ends with it: call
+# `close` before that group's block ends, or cancel the group.
+pub class WSTransport
+  def self.connect(group : IyiGroup, url : String, init : Any? = nil, headers : Hash(String, String) = {} of String => String) : WSTransport | GraphQLError
+    got = WebSocket.connect(url, headers, ["graphql-transport-ws"], deflate: false)
+    return GraphQLError.new(got.message, "NETWORK_ERROR") unless got.is_a?(WebSocket)
+    unless got.protocol == "graphql-transport-ws"
+      got.close
+      return GraphQLError.new("The server does not speak graphql-transport-ws.", "BAD_RESPONSE")
+    end
+    new(got).open(group, init)
+  end
+
+  private def initialize(@socket : WebSocket)
+    @inboxes = {} of String => Inbox
+    @last_id = 0
+    @closing = false
+    @closed = false
+    @why = ""
+    @reader = nil.as(IyiGroup?)
+    @ready = Channel(Bool).new(1)
+    # Closed when the reader has stopped.
+    @gone = Channel(Nil).new(1)
+  end
+
+  protected def open(owner : IyiGroup, init : Any?) : WSTransport | GraphQLError
+    owner.spawn(unit: :same) { attend }
+    hello = {"type" => Any.new("connection_init")}
+    hello["payload"] = init if init
+    write(hello)
+    acked = false
+    late = false
+    select
+    when answer = @ready.receive
+      acked = answer == true
+    when timeout(ACK_TIMEOUT_MS)
+      late = true
+    end
+    return self if acked
+    if late
+      drop_socket
+      return GraphQLError.new("No connection_ack within #{ACK_TIMEOUT_MS} ms.", "NETWORK_ERROR")
+    end
+    GraphQLError.new("The socket closed: #{@why}", "NETWORK_ERROR")
+  end
+
+  # Ends every operation and the connection.
   def close : Nil
+    return if @closed || @closing
+    @closing = true
+    # Only the reader may run std/websocket's `close`, and it is parked in `receive`: a `ping`
+    # makes the server say something, and the reader closes then.
+    unless write({"type" => Any.new("ping")})
+      drop_socket
+      return
+    end
+    select
+    when @gone.receive
+    when timeout(1000)
+      drop_socket
+    end
+    nil
+  end
+
+  private def drop_socket : Nil
+    if reader = @reader
+      reader.cancel_children
+    end
+    nil
+  end
+
+  private def attend : Nil
+    group do |inner|
+      @reader = inner
+      inner.spawn(unit: :same) { read }
+      nil
+    end
+    finish
+  end
+
+  private def read : Nil
+    while true
+      got = @socket.receive
+      break unless got.is_a?(Message)
+      if @closing
+        @socket.close
+        break
+      end
+      handle(got.data)
+    end
+    nil
+  end
+
+  private def finish : Nil
+    @closed = true
+    code = @socket.close_code
+    @why = code ? "#{code} #{@socket.close_reason}".strip : "the connection ended"
+    open_boxes = @inboxes.values
+    @inboxes = {} of String => Inbox
+    open_boxes.each do |box|
+      box.add(Payload.new(errors: [GraphQLError.new("The socket closed: #{@why}", "NETWORK_ERROR")]))
+      box.finish
+      nil
+    end
+    @ready.close
+    @gone.close
+    nil
+  end
+
+  private def handle(data : String) : Nil
+    parsed = JSON.parse?(data)
+    h = parsed ? parsed.as_h? : nil
+    return unless h
+    kind = (k = h["type"]?) ? k.as_s? : nil
+    id = (i = h["id"]?) ? i.as_s? : nil
+    case kind
+    when "connection_ack"
+      @ready.send(true) if @ready.send_ready?
+    when "ping"
+      write({"type" => Any.new("pong")})
+    when "next"
+      if id && (box = @inboxes[id]?)
+        box.add(box.answers.read(h["payload"]? || Any.new(nil)))
+      end
+    when "error"
+      if id && (box = @inboxes[id]?)
+        @inboxes.delete(id)
+        list = (p = h["payload"]?) ? p.as_a? : nil
+        errors = (list || [] of Any).map { |e| GraphQLError.from_any(e) }
+        box.add(Payload.new(errors: errors))
+        box.finish
+      end
+    when "complete"
+      if id && (box = @inboxes[id]?)
+        @inboxes.delete(id)
+        box.finish
+      end
+    end
+    nil
+  end
+
+  private def write(message : Hash(String, Any)) : Bool
+    @socket.send(Any.new(message).to_json).nil?
+  end
+
+  # Tells the server to stop an operation that is still running.
+  private def abandon(id : String) : Nil
+    if box = @inboxes[id]?
+      @inboxes.delete(id)
+      box.drop
+      write({"id" => Any.new(id), "type" => Any.new("complete")})
+    end
+    nil
+  end
+
+  private def follow(id : String, box : Inbox, sink : Sink) : Nil
+    while true
+      while !box.items.empty? && !box.dropped
+        payload = box.items.shift
+        unless sink.push(payload)
+          abandon(id)
+          return
+        end
+      end
+      break if box.finished
+      if box.signal.receive.is_a?(Cancelled)
+        abandon(id)
+        break
+      end
+    end
+    nil
   end
 end
 
 impl Service for WSTransport
   def call(request : Request, sink : Sink) : Nil
+    return if request.cancel.cancelled
+    if @closed || @closing
+      sink.push(Payload.new(errors: [GraphQLError.new("The socket is closed.", "NETWORK_ERROR")]))
+      return
+    end
+    @last_id += 1
+    id = @last_id.to_s
+    box = Inbox.new
+    @inboxes[id] = box
+    request.cancel.on_cancel { abandon(id) }
+    write({"id" => Any.new(id), "type" => Any.new("subscribe"), "payload" => Any.new(payload_of(request))})
+    follow(id, box, sink)
   end
 end

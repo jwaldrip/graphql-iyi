@@ -5,12 +5,13 @@ import std/list::{List}
 import execution::{Source}
 
 # In-process fan-out by topic. One value serves every worker, so T must be `Share`.
-# A subscriber *capacity* events behind is dropped: its Source ends.
+# A subscriber *capacity* events behind is dropped: its Source ends. `publish` never waits.
 pub class PubSub(T)
   def initialize(@capacity : Int32 = 64)
     @topics = Mutex(Hash(String, List(Channel(T)))).new { {} of String => List(Channel(T)) }
   end
 
+  # Every value published to *topic* from now, until the Source is closed.
   def subscribe(topic : String) : Source(T)
     c = Channel(T).new(@capacity)
     @topics.lock do |t|
@@ -27,8 +28,10 @@ pub class PubSub(T)
     return 0 unless to.is_a?(List(Channel(T)))
     sent = 0
     to.each do |c|
-      if c.send_ready?
-        sent += 1 if c.send(value).nil?
+      # One step, so another publisher cannot fill the last place between a look and a send.
+      select
+      when refused = c.send(value)
+        sent += 1 if refused.nil?
       else
         c.close
         drop(topic, c)
@@ -38,19 +41,26 @@ pub class PubSub(T)
     sent
   end
 
+  # How many subscriptions *topic* has now.
   def subscribers(topic : String) : Int32
     n = @topics.get { |t| (l = t[topic]?) ? l.size : 0 }
     n.is_a?(Int32) ? n : 0
   end
 
+  # Takes *c* off *topic*. A Source's close calls this.
   def drop(topic : String, c : Channel(T)) : Nil
-    @topics.lock do |t|
-      if held = t[topic]?
-        left = [] of Channel(T)
-        held.each { |x| left << x unless x.object_id == c.object_id; nil }
-        left.empty? ? t.delete(topic) : (t[topic] = List(Channel(T)).new(left))
+    # A cancelled task that finds the lock held is refused it, and would leave its subscription
+    # behind. The lock is held for a few instructions, so it asks again.
+    while true
+      done = @topics.lock do |t|
+        if held = t[topic]?
+          left = [] of Channel(T)
+          held.each { |x| left << x unless x.object_id == c.object_id; nil }
+          left.empty? ? t.delete(topic) : (t[topic] = List(Channel(T)).new(left))
+        end
+        nil
       end
-      nil
+      break if done.nil?
     end
     nil
   end
