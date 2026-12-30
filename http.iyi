@@ -1,57 +1,154 @@
 module http
 
 import std/http
-import std/http::{Response, HTTP}
+import std/http::{Response, HTTP, HTTPClient, Multipart, BodyWriter}
 import std/json::{JSON, Any}
 import std/text
+import std/mime::{MIME}
+import std/uri::{URI, Params}
+import std/digest::{SHA256}
+import ast::{OperationDefinition}
+import language
+import cache
+import sse
+import encoding::{Encoder, Decoder}
 import http/options::{HTTPOptions}
-import wire::{Service, Sink, Request, Payload, Context, GraphQLError, stream}
+import wire::{Service, Shape, Sink, BlockSink, Request, Payload, Context, GraphQLError, Incremental, stream}
 
-# Answers one HTTP request. So far that is `POST application/json` with one
-# JSON answer; a subscription, which has no single answer, is refused.
+# Both sides of GraphQL over HTTP: `answer` serves a Service, and
+# `HTTPTransport` is a Service whose answers come from a server.
+
+PART_HEAD = "\r\nContent-Type: application/json; charset=utf-8\r\n\r\n"
+
+# What `Accept` can ask for.
+enum Reply
+  V2
+  Legacy
+  Mixed
+  Apollo
+  Sse
+  GraphQL
+  Json
+end
+
+struct Offer
+  getter media : String
+  getter params : Hash(String, String)
+  getter q : Float64
+
+  def initialize(@media : String, @params : Hash(String, String), @q : Float64)
+  end
+end
+
+# Answers one HTTP request: a GraphQL request by `GET` or `POST`, answered the
+# way `Accept` asks. `@defer`, `@stream` and subscription responses are written
+# as they are produced. The block makes the request's context, or answers a
+# Response (a 401, a redirect) that is sent as it is.
 pub def answer(service : Service, request : ::Std::Http::Request, options : HTTPOptions = HTTPOptions.new, &context : ::Std::Http::Request -> Context | Response) : Response
-  return refusal(405, "Only POST is served.", "METHOD_NOT_ALLOWED", {"Allow" => "POST"}) unless request.method == "POST"
-  return refusal(415, "The content type must be application/json.", "BAD_REQUEST") unless json?(request.header("Content-Type"))
-  text = request.body
-  return refusal(413, "The body is over #{options.max_body} bytes.", "BAD_REQUEST") if text.bytesize > options.max_body
-  r = decode(text)
-  return refusal(400, r.text, "BAD_REQUEST") if r.is_a?(GraphQLError)
+  offers = accepted(request.header("Accept"))
+  plain = negotiate(offers, [Reply::GraphQL, Reply::Json]) || Reply::Json
+  r = read_request(request, options, plain)
+  return r if r.is_a?(Response)
   c = context.call(request)
   return c if c.is_a?(Response)
   r.context = c
-  return refusal(406, "A subscription needs a streaming transport.", "BAD_REQUEST") if service.shape(r).events?
-  got = [] of Payload
-  stream(service, r) do |p|
-    got << p
-    true
+
+  # The content type is chosen before anything runs.
+  shape = service.shape(r)
+  rows = case shape
+         when Shape::Incremental then [Reply::V2, Reply::Legacy, Reply::Mixed, Reply::Sse, Reply::GraphQL, Reply::Json]
+         when Shape::Events      then [Reply::Apollo, Reply::Sse]
+         else                         [Reply::Sse, Reply::GraphQL, Reply::Json]
+         end
+  reply = negotiate(offers, rows)
+  # A response that streams has sent its status before the service can refuse a GET.
+  if r.read_only && reply != Reply::Sse && (shape.events? || (shape.incremental? && !query?(r)))
+    return refusal(plain, 405, "Only queries may run over GET.", "METHOD_NOT_ALLOWED", {"Allow" => "POST"})
   end
-  return refusal(500, "Internal server error.", "INTERNAL_SERVER_ERROR") if got.empty?
-  json(200, got[0].to_any)
+  return refusal(plain, 406, "None of the accepted content types can carry this response.", "BAD_REQUEST") unless reply
+
+  case reply
+  when Reply::V2, Reply::Mixed
+    r.incremental = Incremental::V2
+    incremental(service, r, reply == Reply::V2 ? "; incrementalSpec=v0.2" : "")
+  when Reply::Legacy
+    r.incremental = Incremental::Legacy
+    incremental(service, r, "; deferSpec=20220824")
+  when Reply::Apollo
+    events(service, r, options.heartbeat_ms)
+  when Reply::Sse
+    held = r.context
+    got = ::GraphqlIyi::Sse.answer(service, request) { |x| held }
+    got.headers["Vary"] = "Accept"
+    got
+  else
+    single(service, r, reply)
+  end
+end
+
+# ---- reading the request --------------------------------------------------
+
+def read_request(request : ::Std::Http::Request, options : HTTPOptions, plain : Reply) : Request | Response
+  r = case request.method
+      when "GET" then from_url(request.query)
+      when "POST"
+        return refusal(plain, 415, "The content type must be application/json.", "BAD_REQUEST") unless json?(request.header("Content-Type"))
+        text = request.body
+        return refusal(plain, 413, "The body is over #{options.max_body} bytes.", "BAD_REQUEST") if text.bytesize > options.max_body
+        from_body(text)
+      else
+        return refusal(plain, 405, "Only GET and POST are served.", "METHOD_NOT_ALLOWED", {"Allow" => "GET, POST"})
+      end
+  return refusal(plain, 400, r.text, "BAD_REQUEST") if r.is_a?(GraphQLError)
+  unless r.query || r.document_id || r.extensions.has_key?("persistedQuery")
+    return refusal(plain, 400, "Must provide query string.", "BAD_REQUEST")
+  end
+  r.read_only = request.method == "GET"
+  r
 end
 
 def json?(content_type : String?) : Bool
-  content_type ? content_type.split(';')[0].strip.downcase == "application/json" : false
+  parsed = content_type ? MIME.parse?(content_type) : nil
+  return false unless parsed && parsed[0] == "application/json"
+  charset = parsed[1]["charset"]?
+  charset.nil? || charset.downcase == "utf-8"
 end
 
-def json(status : Int32, body : Any, headers : Hash(String, String) = {} of String => String) : Response
-  headers["Content-Type"] = "application/json; charset=utf-8"
-  headers["Vary"] = "Accept"
-  Response.new(status, body.to_json, headers)
-end
-
-def refusal(status : Int32, message : String, code : String, headers : Hash(String, String) = {} of String => String) : Response
-  json(status, Payload.new(errors: [GraphQLError.new(message, code)]).to_any, headers)
-end
-
-# The request a JSON body describes, or why it is not one.
-def decode(text : String) : Request | GraphQLError
+def from_body(text : String) : Request | GraphQLError
   parsed = JSON.parse?(text)
   h = parsed ? parsed.as_h? : nil
   return GraphQLError.new("The body must be a JSON object.") unless h
+  describe(h)
+end
+
+# A GET's parameters as the object a POST would have sent.
+def from_url(query : String?) : Request | GraphQLError
+  fields = Params.parse(query || "")
+  h = {} of String => Any
+  ["query", "operationName", "documentId", "doc_id", "id"].each do |name|
+    if value = fields[name]?
+      h[name] = Any.new(value)
+    end
+    nil
+  end
+  ["variables", "extensions"].each do |name|
+    value = fields[name]?
+    if value && !value.empty?
+      parsed = JSON.parse?(value)
+      return GraphQLError.new("\"#{name}\" must be JSON.") if parsed.nil?
+      h[name] = parsed
+    end
+    nil
+  end
+  describe(h)
+end
+
+# The request a JSON object describes, or why it describes none.
+def describe(h : Hash(String, Any)) : Request | GraphQLError
   r = Request.new
   r.query = member(h, "query")!
   r.operation_name = member(h, "operationName")!
-  r.document_id = member(h, "documentId")!
+  r.document_id = member(h, "documentId")! || member(h, "doc_id")! || member(h, "id")!
   r.variables = object(h, "variables")!
   r.extensions = object(h, "extensions")!
   r
@@ -70,19 +167,293 @@ def object(h : Hash(String, Any), name : String) : Hash(String, Any) | GraphQLEr
   v.as_h? || GraphQLError.new("\"#{name}\" must be an object.")
 end
 
-# A server somewhere else, as a Service. It posts JSON and reads one answer;
-# `persisted` and `use_get` are not honored yet.
+# Whether the operation a streaming answer would run is a query.
+def query?(r : Request) : Bool
+  source = r.query
+  return true unless source
+  document = Language.parse(source)
+  return true if document.is_a?(Language::SyntaxError)
+  name = r.operation_name
+  op = document.definitions.find { |d| d.is_a?(OperationDefinition) && (name.nil? || d.name == name) }
+  op.is_a?(OperationDefinition) ? op.kind.query? : true
+end
+
+# ---- Accept ---------------------------------------------------------------
+
+def accepted(header : String?) : Array(Offer)
+  text = header && !header.strip.empty? ? header : "*/*"
+  offers = [] of Offer
+  text.split(',').each do |item|
+    if parsed = MIME.parse?(item)
+      weight = (w = parsed[1]["q"]?) ? w.to_f? : nil
+      offers << Offer.new(parsed[0], parsed[1], weight || 1.0)
+    end
+    nil
+  end
+  offers
+end
+
+# The row with the highest quality; among equals the first. Nil when none is accepted.
+def negotiate(offers : Array(Offer), rows : Array(Reply)) : Reply?
+  best : Reply? = nil
+  weight = 0.0
+  rows.each do |row|
+    w = quality(offers, row)
+    if w > weight
+      best = row
+      weight = w
+    end
+    nil
+  end
+  best
+end
+
+def quality(offers : Array(Offer), row : Reply) : Float64
+  case row
+  when Reply::Json    then named(offers, "application/json") || named(offers, "application/*") || named(offers, "*/*") || 0.0
+  when Reply::GraphQL then named(offers, "application/graphql-response+json") || 0.0
+  when Reply::Sse     then named(offers, "text/event-stream") || 0.0
+  else
+    best = 0.0
+    offers.each do |o|
+      best = o.q if o.media == "multipart/mixed" && multipart_kind(o.params) == row && o.q > best
+      nil
+    end
+    best
+  end
+end
+
+# The quality of *media* as written, nil when `Accept` does not name it.
+def named(offers : Array(Offer), media : String) : Float64?
+  best : Float64? = nil
+  offers.each do |o|
+    best = o.q if o.media == media && (best.nil? || o.q > best)
+    nil
+  end
+  best
+end
+
+# The multipart protocol a media range's parameters name, nil for one not spoken.
+def multipart_kind(params : Hash(String, String)) : Reply?
+  if spec = params["subscriptionspec"]?
+    return spec == "1.0" ? Reply::Apollo : nil
+  end
+  if spec = params["incrementalspec"]?
+    return spec == "v0.2" ? Reply::V2 : nil
+  end
+  if spec = params["deferspec"]?
+    return spec == "20220824" ? Reply::Legacy : nil
+  end
+  Reply::Mixed
+end
+
+# ---- writing the response -------------------------------------------------
+
+def json(status : Int32, body : Any, reply : Reply, headers : Hash(String, String) = {} of String => String) : Response
+  headers["Content-Type"] = reply == Reply::GraphQL ? "application/graphql-response+json; charset=utf-8" : "application/json; charset=utf-8"
+  headers["Vary"] = "Accept"
+  Response.new(status, body.to_json, headers)
+end
+
+def refusal(reply : Reply, status : Int32, message : String, code : String, headers : Hash(String, String) = {} of String => String) : Response
+  json(status, Payload.new(errors: [GraphQLError.new(message, code)]).to_any, reply, headers)
+end
+
+def single(service : Service, r : Request, reply : Reply) : Response
+  got = [] of Payload
+  stream(service, r) do |p|
+    got << p
+    true
+  end
+  return refusal(reply, 500, "Internal server error.", "INTERNAL_SERVER_ERROR") if got.empty?
+  payload = got[0]
+  headers = {} of String => String
+  # Taken before the body is written: the policy travels in a private extension.
+  if hint = ::GraphqlIyi::Cache.take(payload)
+    headers["Cache-Control"] = hint
+  end
+  status = status_of(payload, reply)
+  headers["Allow"] = "POST" if status == 405
+  json(status, payload.to_any, reply, headers)
+end
+
+# With data it is 200. A request refused before execution is 400 for
+# `application/graphql-response+json` and 200 for `application/json`.
+def status_of(payload : Payload, reply : Reply) : Int32
+  return 200 if payload.has_data
+  code = payload.errors.empty? ? nil : payload.errors[0].code
+  case code
+  when "METHOD_NOT_ALLOWED"        then 405
+  when "PERSISTED_QUERY_NOT_FOUND" then 200
+  when "BAD_REQUEST"               then 400
+  else                                  reply == Reply::GraphQL ? 400 : 200
+  end
+end
+
+# One part and the delimiter after it, so the reader can parse it at once.
+def part(message : Any, delimiter : String) : String
+  PART_HEAD + message.to_json + delimiter
+end
+
+# False when the reader is gone.
+def write(w : BodyWriter, text : String) : Bool
+  !w.write(text).is_a?(Error)
+end
+
+def incremental(service : Service, r : Request, spec : String) : Response
+  Response.stream(200, {"Content-Type" => "multipart/mixed; boundary=\"-\"" + spec, "Vary" => "Accept"}) do |w|
+    if write(w, "\r\n---")
+      encoder = Encoder.new(r.incremental)
+      stream(service, r) do |p|
+        # An answer in one payload is one part that says nothing follows.
+        p.has_next = false if p.has_next.nil?
+        ::GraphqlIyi::Cache.take(p)
+        open = true
+        encoder.encode(p).each do |message|
+          open = write(w, part(message, "\r\n---")) if open
+          nil
+        end
+        open
+      end
+      write(w, "--\r\n")
+    end
+    nil
+  end
+end
+
+# Apollo's multipart subscription protocol.
+def events(service : Service, r : Request, heartbeat_ms : Int32) : Response
+  headers = {"Content-Type" => "multipart/mixed; boundary=\"graphql\"; subscriptionSpec=1.0", "Vary" => "Accept"}
+  Response.stream(200, headers) do |w|
+    relay(w, service, r, heartbeat_ms) if write(w, "\r\n--graphql")
+    nil
+  end
+end
+
+# The operation and the heartbeat each send parts to the one task that writes.
+def relay(w : BodyWriter, service : Service, r : Request, heartbeat_ms : Int32) : Nil
+  parts = Channel(String).new
+  group do |g|
+    g.spawn(unit: :same) { produce(service, r, parts) }
+    g.spawn(unit: :same) { beat(parts, heartbeat_ms) } if heartbeat_ms > 0
+    while true
+      message = parts.receive
+      unless message.is_a?(String)
+        write(w, "--\r\n")
+        break
+      end
+      unless write(w, message)
+        r.cancel.cancel
+        break
+      end
+    end
+    g.cancel_children
+    nil
+  end
+  nil
+end
+
+def produce(service : Service, r : Request, parts : Channel(String)) : Nil
+  stream(service, r) do |p|
+    ::GraphqlIyi::Cache.take(p)
+    # An error with no `data` ends the subscription, outside any `payload`.
+    message = p.has_data ? {"payload" => p.to_any} : {"payload" => Any.new(nil), "errors" => Any.new(p.errors.map { |e| e.to_any })}
+    sent = parts.send(part(Any.new(message), "\r\n--graphql")).nil?
+    sent && p.has_data
+  end
+  parts.close
+  nil
+end
+
+def beat(parts : Channel(String), every_ms : Int32) : Nil
+  while sleep(every_ms).nil?
+    break unless parts.send(part(Any.new({} of String => Any), "\r\n--graphql")).nil?
+  end
+  nil
+end
+
+# ---- the client -----------------------------------------------------------
+
+# A server somewhere else, as a Service.
+#
+# `request.incremental` says which incremental format to ask for; a
+# subscription is read as Apollo multipart. With *persisted* a query is sent as
+# its SHA-256 and in full only when the server does not know it. With *use_get*
+# queries go by `GET`. *timeout_ms* is the longest silence allowed, 0 for no
+# limit; a server's heartbeat must be shorter than it.
+#
+# One connection is kept for queries. Mutations, subscriptions and incremental
+# responses take a connection of their own: a mutation is never sent twice, and
+# leaving a stream early closes it. Like the `HTTPClient` under it, a transport
+# is for one thread.
 pub class HTTPTransport
   getter url : String
 
   def initialize(@url : String, @headers : Hash(String, String) = {} of String => String, @persisted : Bool = false, @use_get : Bool = false, @timeout_ms : Int32 = 0)
+    @client = HTTPClient.new(timeout_ms: @timeout_ms)
   end
 
-  # Sends *request* and answers what came back, failures included.
-  def post(request : Request) : Payload
+  private def deliver(request : Request, sink : Sink) : Nil
+    query = request.query
+    return exchange(request, query, request.extensions, sink) unless @persisted && query
+    extensions = {} of String => Any
+    request.extensions.each do |k, v|
+      extensions[k] = v
+      nil
+    end
+    extensions["persistedQuery"] = Any.new({"version" => Any.new(1_i64), "sha256Hash" => Any.new(SHA256.hexdigest(query))})
+    missed : String? = nil
+    exchange(request, nil, extensions, BlockSink.new(->(p : Payload) {
+      missed = persisted_miss(p)
+      missed ? false : sink.push(p)
+    }))
+    case missed
+    when "PERSISTED_QUERY_NOT_FOUND"     then exchange(request, query, extensions, sink)
+    when "PERSISTED_QUERY_NOT_SUPPORTED" then exchange(request, query, request.extensions, sink)
+    end
+  end
+
+  private def persisted_miss(p : Payload) : String?
+    return nil if p.has_data || !p.has_next.nil? || p.errors.empty?
+    e = p.errors[0]
+    return "PERSISTED_QUERY_NOT_FOUND" if e.code == "PERSISTED_QUERY_NOT_FOUND" || e.text == "PersistedQueryNotFound"
+    # A server without the protocol answers one of these to a request with no query.
+    unsupported = e.code == "PERSISTED_QUERY_NOT_SUPPORTED" || e.text == "PersistedQueryNotSupported" || e.text == "Must provide query string."
+    unsupported ? "PERSISTED_QUERY_NOT_SUPPORTED" : nil
+  end
+
+  # Read from the text, erring towards the safe answer: a document sent by id may be one.
+  private def subscription?(request : Request) : Bool
+    text = request.query
+    text.nil? || text.includes?("subscription")
+  end
+
+  # One HTTP request carrying *query*, which is nil while only its hash is sent.
+  private def exchange(request : Request, query : String?, extensions : Hash(String, Any), sink : Sink) : Nil
+    # The text again, for a connection of its own and POST when in doubt.
+    text = request.query
+    subscription = subscription?(request)
+    mutation = text ? text.includes?("mutation") : false
+    pieces = !request.incremental.off? && (text.nil? || text.includes?("@defer") || text.includes?("@stream"))
+    get = @use_get && !subscription && !mutation
+
+    accept = [] of String
+    accept << "multipart/mixed;incrementalSpec=v0.2" if request.incremental.v2?
+    accept << "multipart/mixed;deferSpec=20220824" if request.incremental.legacy?
+    accept << "multipart/mixed;subscriptionSpec=1.0" if subscription
+    accept << "application/graphql-response+json"
+    accept << "application/json;q=0.9"
+    headers = {"Accept" => accept.join(", ")}
+    # Says to a server's CSRF guard that a browser could not have sent this GET.
+    headers[get ? "GraphQL-Require-Preflight" : "Content-Type"] = get ? "1" : "application/json"
+    @headers.each do |k, v|
+      headers[k] = v
+      nil
+    end
+
     body = {} of String => Any
-    if q = request.query
-      body["query"] = Any.new(q)
+    if query
+      body["query"] = Any.new(query)
     end
     if id = request.document_id
       body["documentId"] = Any.new(id)
@@ -91,17 +462,106 @@ pub class HTTPTransport
       body["operationName"] = Any.new(name)
     end
     body["variables"] = Any.new(request.variables) unless request.variables.empty?
-    body["extensions"] = Any.new(request.extensions) unless request.extensions.empty?
-    headers = {"Content-Type" => "application/json", "Accept" => "application/json"}
-    @headers.each do |k, v|
-      headers[k] = v
+    body["extensions"] = Any.new(extensions) unless extensions.empty?
+    method = get ? "GET" : "POST"
+    target = get ? with_params(body) : @url
+    content = get ? "" : Any.new(body).to_json
+
+    error = nil.as(Error?)
+    if subscription || mutation || pieces
+      got = HTTP.open(method, target, headers, content, timeout_ms: @timeout_ms) { |response| receive(response, request, sink) }
+      error = got if got.is_a?(Error)
+    else
+      reused = @client.connections_reused
+      got = @client.open(method, target, headers, content) { |response| receive(response, request, sink) }
+      # A server may close a kept connection when it likes, and a query is safe to send again.
+      if got.is_a?(Error) && @client.connections_reused > reused && !request.cancel.cancelled
+        got = @client.open(method, target, headers, content) { |response| receive(response, request, sink) }
+      end
+      error = got if got.is_a?(Error)
+    end
+    broken(request, sink, error.message) if error
+    nil
+  end
+
+  private def with_params(body : Hash(String, Any)) : String
+    pairs = [] of String
+    body.each do |k, v|
+      pairs << k + "=" + URI.encode_www_form(v.as_s? || v.to_json)
       nil
     end
-    got = HTTP.request("POST", @url, headers, Any.new(body).to_json, timeout_ms: @timeout_ms)
-    return failed(got.message, "NETWORK_ERROR") unless got.is_a?(Response)
-    parsed = JSON.parse?(got.body)
-    payload = parsed ? Payload.from_any(parsed) : nil
-    payload || failed("HTTP #{got.status}: not a GraphQL response.", "BAD_RESPONSE")
+    @url + (@url.includes?("?") ? "&" : "?") + pairs.join("&")
+  end
+
+  private def receive(response : Response, request : Request, sink : Sink) : Nil
+    type = response.header("Content-Type") || ""
+    parsed = MIME.parse?(type)
+    boundary = Multipart.boundary(type)
+    if parsed && parsed[0] == "multipart/mixed" && boundary
+      read_parts(Multipart.new(response.body_io, boundary), parsed[1], request, sink)
+      return
+    end
+    text = response.body_io.read_all
+    return broken(request, sink, text.message) unless text.is_a?(String)
+    value = JSON.parse?(text)
+    payload = value ? Payload.from_any(value) : nil
+    sink.push(payload || failed("HTTP #{response.status}: not a GraphQL response.", "BAD_RESPONSE"))
+    nil
+  end
+
+  private def read_parts(parts : Multipart, params : Hash(String, String), request : Request, sink : Sink) : Nil
+    format = if params.has_key?("deferspec")
+               Incremental::Legacy
+             elsif params.has_key?("incrementalspec")
+               Incremental::V2
+             else
+               request.incremental
+             end
+    decoder = Decoder.new(format)
+    apollo = params.has_key?("subscriptionspec")
+    unfinished = false
+    while true
+      found = parts.next_part
+      break if found.nil?
+      return broken(request, sink, found.message) unless found.is_a?(::Std::Http::Part)
+      text = found.read_all
+      return broken(request, sink, text.message) unless text.is_a?(String)
+      value = JSON.parse?(text)
+      h = value ? value.as_h? : nil
+      if value.nil? || h.nil?
+        sink.push(failed("A part of the response is not a JSON object.", "BAD_RESPONSE"))
+        return
+      end
+      # A heartbeat.
+      next if h.empty?
+      if apollo
+        event = h["payload"]?
+        if event && !event.raw.nil?
+          value = event
+        else
+          # `{"payload":null,"errors":[...]}`: the subscription is over.
+          if (fatal = Payload.from_any(value)) && !fatal.errors.empty?
+            sink.push(fatal)
+            return
+          end
+          next
+        end
+      end
+      payload = decoder.decode(value)
+      if payload.is_a?(GraphQLError)
+        sink.push(Payload.new(errors: [payload]))
+        return
+      end
+      unfinished = payload.has_next == true
+      return unless sink.push(payload)
+    end
+    broken(request, sink, "The response ended before its last part.") if unfinished
+  end
+
+  # A response that could not be read to its end, unless the caller cancelled it.
+  private def broken(request : Request, sink : Sink, message : String) : Nil
+    sink.push(failed(message, "NETWORK_ERROR")) unless request.cancel.cancelled
+    nil
   end
 
   private def failed(message : String, code : String) : Payload
@@ -110,8 +570,19 @@ pub class HTTPTransport
 end
 
 impl Service for HTTPTransport
+  # A subscription also ends when `request.cancel` is called from another task.
   def call(request : Request, sink : Sink) : Nil
-    sink.push(post(request))
+    return if request.cancel.cancelled
+    unless subscription?(request)
+      deliver(request, sink)
+      return
+    end
+    # In a task of its own, so that a read that is waiting can be cancelled.
+    group do |g|
+      request.cancel.on_cancel { g.cancel_children }
+      g.spawn(unit: :same) { deliver(request, sink) }
+      nil
+    end
     nil
   end
 end

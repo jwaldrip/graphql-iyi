@@ -4,30 +4,111 @@ import std/http
 import std/http::{Server, HTTP, Response}
 import std/socket::{IyiSocket}
 import std/json::{JSON, Any}
+import std/text
+import std/time::{Time}
 import dsl::*
 import engine
 import http
 import http::{HTTPTransport}
+import http/options::{HTTPOptions}
 import testing
-import wire::{NoContext, Payload, GraphQLError, PendingEntry, IncrementalEntry, CompletedEntry}
+import client::{Assembler}
+import documents::{PersistedQueries}
+import cache::{CacheHints}
+import execution::{Later, Call, Source}
+import wire::{Service, Shape, Sink, Request, Payload, GraphQLError, NoContext, Incremental, PendingEntry, IncrementalEntry, CompletedEntry, BlockSink, stream}
 
 class Query
   graphql_type
   @[Field]
-  def hello(name : String) : String
+  def hello(name : String = "world") : String
     "hello, " + name
+  end
+
+  @[Field]
+  def numbers : Array(Int32)
+    [1, 2, 3]
+  end
+
+  @[Field(directives: "@cacheControl(maxAge: 60, scope: PRIVATE)")]
+  def price : Int32
+    7
+  end
+
+  @[Field]
+  def slow(info : Call, ms : Int32 = 300) : Later(String)
+    info.async do
+      sleep(ms)
+      "done"
+    end
   end
 end
 
-# Serves *block*'s engine on a free port for the length of *use*.
-def served(&use : String -> Nil) : Nil
-  engine = GraphqlIyi::Engine.build(query: Query.new)
+class Mutation
+  graphql_type
+  @[Field]
+  def bump : Int32
+    1
+  end
+end
+
+class Subscription
+  graphql_type
+
+  # Receives 1 when `first` is closed and 2 when `ticks` is.
+  def initialize(@closed : Channel(Int32))
+  end
+
+  @[Field]
+  def count(to : Int32 = 3) : Source(Int32)
+    c = Channel(Int32).new(to)
+    to.times do |i|
+      c.send(i)
+      nil
+    end
+    c.close
+    Source(Int32).new(c) { nil }
+  end
+
+  # One event, then silence.
+  @[Field]
+  def first : Source(Int32)
+    c = Channel(Int32).new(1)
+    c.send(7)
+    closed = @closed
+    Source(Int32).new(c) { closed.send(1) }
+  end
+
+  @[Field]
+  def ticks : Source(Int32)
+    c = Channel(Int32).new(1)
+    closed = @closed
+    Source(Int32).new(c) { closed.send(2) }
+  end
+
+  @[Field]
+  def denied : Source(Int32) | GraphQLError
+    GraphQLError.new("Not for you.", "FORBIDDEN")
+  end
+end
+
+def build(closed : Channel(Int32))
+  GraphqlIyi::Engine.build(query: Query.new, mutation: Mutation.new, subscription: Subscription.new(closed))
+end
+
+# Serves *service* on a free port, with the default workers, for the length of *use*.
+# Each request is noted on *seen* as "METHOD body-or-query Authorization".
+def serving(service : S, seen : Channel(String), options : HTTPOptions = HTTPOptions.new, max_connections : Int32 = 100, idle_ms : Int32 = 60000, &use : String -> Nil) : Nil forall S
   socket = IyiSocket.listen("127.0.0.1", 0)
   url = "http://127.0.0.1:#{socket.local_port}/graphql"
   group do |g|
     g.spawn do
-      Server.serve(socket) do |request|
-        GraphqlIyi::Http.answer(engine, request) { |r| NoContext.new }
+      Server.serve(socket, max_connections: max_connections, timeout_ms: idle_ms) do |request|
+        sent = request.method == "GET" ? (request.query || "") : request.body
+        seen.send("#{request.method} #{sent} #{request.header("Authorization")}") if seen.send_ready?
+        GraphqlIyi::Http.answer(service, request, options) do |r|
+          r.header("Authorization") == "bad" ? Response.new(401, "who?") : NoContext.new
+        end
       end
     end
     use.call(url)
@@ -36,46 +117,709 @@ def served(&use : String -> Nil) : Nil
   nil
 end
 
-def post(url : String, body : String, type : String = "application/json") : String
-  got = HTTP.request("POST", url, {"Content-Type" => type}, body)
-  got.is_a?(Response) ? "#{got.status} #{got.body}" : got.message
+def served(&use : String -> Nil) : Nil
+  serving(build(Channel(Int32).new(16)), Channel(String).new(64)) { |url| use.call(url) }
 end
 
-test "a POST is answered with one JSON response" do
-  served do |url|
-    assert_eq %(200 {"data":{"hello":"hello, ada"}}), post(url, %({"query":"{ hello(name: \\"ada\\") }"}))
-    assert_eq %(200 {"data":{"hello":"hello, bo"}}), post(url, %({"query":"query Q($n: String!) { hello(name: $n) }","operationName":"Q","variables":{"n":"bo"}}), "application/json; charset=utf-8")
+def noted(seen : Channel(String)) : Array(String)
+  got = [] of String
+  while seen.receive_ready?
+    v = seen.receive
+    got << v if v.is_a?(String)
+  end
+  got
+end
+
+def reported(closed : Channel(Int32)) : Int32
+  got = 0
+  select
+  when v = closed.receive
+    got = v if v.is_a?(Int32)
+  when timeout(3000)
+    nil
+  end
+  got
+end
+
+struct Answer
+  getter status : Int32
+  getter type : String
+  getter body : String
+  getter allow : String?
+  getter vary : String?
+  getter cache : String?
+
+  def initialize(got : Response)
+    @status = got.status
+    @type = got.header("Content-Type") || ""
+    @body = got.body
+    @allow = got.header("Allow")
+    @vary = got.header("Vary")
+    @cache = got.header("Cache-Control")
+  end
+
+  def has?(key : String) : Bool
+    h = JSON.parse?(@body)
+    h && (o = h.as_h?) ? o.has_key?(key) : false
   end
 end
 
-test "requests that are not JSON posts are refused" do
+def send(method : String, url : String, headers : Hash(String, String), body : String = "") : Answer
+  got = HTTP.request(method, url, headers, body)
+  return Answer.new(got) if got.is_a?(Response)
+  Answer.new(Response.new(599, got.message))
+end
+
+def post(url : String, body : String, accept : String? = nil, type : String? = "application/json") : Answer
+  headers = {} of String => String
+  if t = type
+    headers["Content-Type"] = t
+  end
+  if a = accept
+    headers["Accept"] = a
+  end
+  send("POST", url, headers, body)
+end
+
+def get(url : String, params : String, accept : String? = nil) : Answer
+  headers = {} of String => String
+  if a = accept
+    headers["Accept"] = a
+  end
+  send("GET", url + "?" + params, headers)
+end
+
+def query(text : String) : String
+  Any.new({"query" => Any.new(text)}).to_json
+end
+
+RESPONSE_JSON = "application/graphql-response+json"
+JSON_TYPE     = "application/json"
+TYPENAME      = "{\"query\":\"{ __typename }\"}"
+DEFERRED      = "{ hello ... @defer(label: \"l\") { slow(ms: 300) } }"
+QUICK         = "{ hello ... @defer(label: \"l\") { slow(ms: 1) } }"
+V2            = "multipart/mixed;incrementalSpec=v0.2"
+LEGACY        = "multipart/mixed;deferSpec=20220824"
+APOLLO        = "multipart/mixed;boundary=graphql;subscriptionSpec=1.0"
+
+# One audit request: POST *body* with *accept* against a fresh server.
+def audited(body : String, accept : String? = nil, type : String? = "application/json") : Answer
+  got = Channel(Answer).new(1)
+  served { |url| got.send(post(url, body, accept, type)) }
+  a = got.receive
+  a.is_a?(Answer) ? a : Answer.new(Response.new(599, "no answer"))
+end
+
+def audited_get(params : String, accept : String? = nil) : Answer
+  got = Channel(Answer).new(1)
+  served { |url| got.send(get(url, params, accept)) }
+  a = got.receive
+  a.is_a?(Answer) ? a : Answer.new(Response.new(599, "no answer"))
+end
+
+# ---- graphql-http 1.23.3, server audits: every MUST and SHOULD ------------
+
+test "graphql-http 22EB SHOULD accept application/graphql-response+json and match the content-type" do
+  a = audited(TYPENAME, RESPONSE_JSON)
+  assert_eq 200, a.status
+  assert_eq "application/graphql-response+json; charset=utf-8", a.type
+end
+
+test "graphql-http 4655 MUST accept application/json and match the content-type" do
+  a = audited(TYPENAME, JSON_TYPE)
+  assert_eq 200, a.status
+  assert_eq "application/json; charset=utf-8", a.type
+end
+
+test "graphql-http 47DE SHOULD accept */* and use application/json for the content-type" do
+  a = audited(TYPENAME, "*/*")
+  assert_eq 200, a.status
+  assert_eq "application/json; charset=utf-8", a.type
+end
+
+test "graphql-http 80D8 SHOULD assume application/json content-type when accept is missing" do
+  a = audited(TYPENAME)
+  assert_eq 200, a.status
+  assert_eq "application/json; charset=utf-8", a.type
+end
+
+test "graphql-http 82A3 MUST use utf-8 encoding when responding" do
+  a = audited(query("{ hello(name: \"é漢🏃\") }"))
+  assert_eq 200, a.status
+  assert_eq %({"data":{"hello":"hello, é漢🏃"}}), a.body
+  assert a.type.ends_with?("charset=utf-8")
+end
+
+test "graphql-http BF61 MUST accept utf-8 encoded request" do
+  a = audited(query("{ __type(name: \"Run🏃Swim🏊\") { name } }"), nil, "application/json; charset=utf-8")
+  assert_eq 200, a.status
+end
+
+test "graphql-http 78D5 MUST assume utf-8 in request if encoding is unspecified" do
+  assert_eq 200, audited(TYPENAME).status
+end
+
+test "graphql-http 2C94 MUST accept POST requests" do
+  assert_eq 200, audited(TYPENAME).status
+end
+
+test "graphql-http 9ABE SHOULD respond with 4xx status code if content-type is not supplied on POST requests" do
+  assert_eq 415, audited(TYPENAME, nil, nil).status
+  # What a fetch sends for a string body with no header of its own.
+  assert_eq 415, audited(TYPENAME, nil, "text/plain;charset=UTF-8").status
+end
+
+test "graphql-http 03D4 MUST accept application/json POST requests" do
+  assert_eq 200, audited(TYPENAME).status
+end
+
+test "graphql-http 34A2 SHOULD allow string {query} parameter when accepting application/graphql-response+json" do
+  assert_eq 200, audited(TYPENAME, RESPONSE_JSON).status
+end
+
+test "graphql-http 13EE MUST allow string {query} parameter when accepting application/json" do
+  a = audited(TYPENAME, JSON_TYPE)
+  assert_eq 200, a.status
+  assert !a.has?("errors")
+end
+
+test "graphql-http 8161 SHOULD allow string {operationName} parameter when accepting application/graphql-response+json" do
+  assert_eq 200, audited(%({"operationName":"Query","query":"query Query { __typename }"}), RESPONSE_JSON).status
+end
+
+test "graphql-http B8B3 MUST allow string {operationName} parameter when accepting application/json" do
+  a = audited(%({"operationName":"Query","query":"query Query { __typename }"}), JSON_TYPE)
+  assert_eq 200, a.status
+  assert !a.has?("errors")
+end
+
+def null_allowed(parameter : String, accept : String) : Nil
+  a = audited(%({"query":"{ __typename }","#{parameter}":null}), accept)
+  assert_eq 200, a.status
+  assert !a.has?("errors")
+end
+
+test "graphql-http 94B0 SHOULD allow null {variables} parameter when accepting application/graphql-response+json" do
+  null_allowed("variables", RESPONSE_JSON)
+end
+
+test "graphql-http 0220 MUST allow null {variables} parameter when accepting application/json" do
+  null_allowed("variables", JSON_TYPE)
+end
+
+test "graphql-http 94B1 SHOULD allow null {operationName} parameter when accepting application/graphql-response+json" do
+  null_allowed("operationName", RESPONSE_JSON)
+end
+
+test "graphql-http 0221 MUST allow null {operationName} parameter when accepting application/json" do
+  null_allowed("operationName", JSON_TYPE)
+end
+
+test "graphql-http 94B2 SHOULD allow null {extensions} parameter when accepting application/graphql-response+json" do
+  null_allowed("extensions", RESPONSE_JSON)
+end
+
+test "graphql-http 0222 MUST allow null {extensions} parameter when accepting application/json" do
+  null_allowed("extensions", JSON_TYPE)
+end
+
+MAP_VARIABLES = "{\"query\":\"query Type($name: String!) { __type(name: $name) { name } }\",\"variables\":{\"name\":\"sometype\"}}"
+
+test "graphql-http 2EA1 SHOULD allow map {variables} parameter when accepting application/graphql-response+json" do
+  assert_eq 200, audited(MAP_VARIABLES, RESPONSE_JSON).status
+end
+
+test "graphql-http 28B9 MUST allow map {variables} parameter when accepting application/json" do
+  a = audited(MAP_VARIABLES, JSON_TYPE)
+  assert_eq 200, a.status
+  assert_eq %({"data":{"__type":null}}), a.body
+end
+
+MAP_EXTENSIONS = "{\"query\":\"{ __typename }\",\"extensions\":{\"some\":\"value\"}}"
+
+test "graphql-http 428F SHOULD allow map {extensions} parameter when accepting application/graphql-response+json" do
+  assert_eq 200, audited(MAP_EXTENSIONS, RESPONSE_JSON).status
+end
+
+test "graphql-http 1B7A MUST allow map {extensions} parameter when accepting application/json" do
+  a = audited(MAP_EXTENSIONS, JSON_TYPE)
+  assert_eq 200, a.status
+  assert !a.has?("errors")
+end
+
+NOT_JSON = "{ \"not a JSON"
+
+test "graphql-http BCF8 SHOULD use 400 status code on JSON parsing failure when accepting application/json" do
+  assert_eq 400, audited(NOT_JSON, JSON_TYPE).status
+end
+
+test "graphql-http B7N8 SHOULD use 400 status code on JSON parsing failure when accepting application/graphql-response+json" do
+  assert_eq 400, audited(NOT_JSON, RESPONSE_JSON).status
+end
+
+UNPARSEABLE = "{\"query\":\"{\"}"
+INVALID     = "{\"query\":\"{ 8f31403dfe404bccbb0e835f2629c6a7 }\"}"
+UNCOERCIBLE = "{\"query\":\"query CoerceFailure($id: ID!){ __typename }\",\"variables\":{\"id\":null}}"
+
+test "graphql-http 572B SHOULD use 200 status code on document parsing failure when accepting application/json" do
+  assert_eq 200, audited(UNPARSEABLE, JSON_TYPE).status
+end
+
+test "graphql-http FDE2 SHOULD use 200 status code on document validation failure when accepting application/json" do
+  assert_eq 200, audited(INVALID, JSON_TYPE).status
+end
+
+test "graphql-http 7B9B SHOULD use a status code of 200 on variable coercion failure when accepting application/json" do
+  a = audited(UNCOERCIBLE, JSON_TYPE)
+  assert_eq 200, a.status
+  assert a.has?("errors")
+end
+
+test "graphql-http 865D SHOULD use 4xx or 5xx status codes on document parsing failure when accepting application/graphql-response+json" do
+  assert_eq 400, audited(UNPARSEABLE, RESPONSE_JSON).status
+end
+
+test "graphql-http 556A SHOULD use 400 status code on document parsing failure when accepting application/graphql-response+json" do
+  assert_eq 400, audited(UNPARSEABLE, RESPONSE_JSON).status
+end
+
+test "graphql-http D586 SHOULD not contain the data entry on document parsing failure when accepting application/graphql-response+json" do
+  a = audited(UNPARSEABLE, RESPONSE_JSON)
+  assert a.has?("errors")
+  assert !a.has?("data")
+end
+
+test "graphql-http 51FE SHOULD use 4xx or 5xx status codes on document validation failure when accepting application/graphql-response+json" do
+  assert_eq 400, audited(INVALID, RESPONSE_JSON).status
+end
+
+test "graphql-http 74FF SHOULD use 400 status code on document validation failure when accepting application/graphql-response+json" do
+  assert_eq 400, audited(INVALID, RESPONSE_JSON).status
+end
+
+test "graphql-http 5E5B SHOULD not contain the data entry on document validation failure when accepting application/graphql-response+json" do
+  a = audited(INVALID, RESPONSE_JSON)
+  assert a.has?("errors")
+  assert !a.has?("data")
+end
+
+test "graphql-http 86EE SHOULD use a status code of 400 on variable coercion failure when accepting application/graphql-response+json" do
+  assert_eq 400, audited(UNCOERCIBLE, RESPONSE_JSON).status
+end
+
+# The optional ones this server also passes.
+test "graphql-http MAY audits" do
   served do |url|
-    assert_eq "415", post(url, "{ hello }", "text/plain")[0, 3]
-    assert_eq %(400 {"errors":[{"message":"The body must be a JSON object.","extensions":{"code":"BAD_REQUEST"}}]}), post(url, "[1]")
-    assert_eq %(400 {"errors":[{"message":"\\"variables\\" must be an object.","extensions":{"code":"BAD_REQUEST"}}]}), post(url, %({"query":"{ hello }","variables":1}))
-    got = HTTP.get(url)
-    assert got.is_a?(Response)
-    if got.is_a?(Response)
-      assert_eq 405, got.status
+    assert_eq 200, get(url, "query=%7B+__typename+%7D").status
+    mutation = get(url, "query=mutation+%7B+__typename+%7D", RESPONSE_JSON)
+    assert_eq 405, mutation.status
+    assert_eq "POST", mutation.allow
+    assert_eq 400, post(url, "").status
+    assert_eq 400, post(url, %({"notquery":"{ __typename }"}), RESPONSE_JSON).status
+    assert_eq 400, post(url, %({"qeury":"{ __typename }"})).status
+    ["{\"obj\":\"ect\"}", "0", "false", "[\"array\"]"].each do |wrong|
+      assert_eq 400, post(url, %({"query":#{wrong}})).status
+      assert_eq 400, post(url, %({"query":"{ __typename }","operationName":#{wrong}})).status
+      nil
     end
+    ["\"string\"", "0", "false", "[\"array\"]"].each do |wrong|
+      assert_eq 400, post(url, %({"query":"{ __typename }","variables":#{wrong}})).status
+      assert_eq 400, post(url, %({"query":"{ __typename }","extensions":#{wrong}})).status
+      nil
+    end
+    typed = "query=query+Type(%24name%3A+String!)+%7B+__type(name%3A+%24name)+%7B+name+%7D+%7D&variables=%7B%22name%22%3A%22sometype%22%7D"
+    [RESPONSE_JSON, JSON_TYPE].each do |accept|
+      a = get(url, typed, accept)
+      assert_eq 200, a.status
+      assert !a.has?("errors")
+      nil
+    end
+  end
+end
+
+# ---- reading requests ------------------------------------------------------
+
+test "a request is read from POST and GET, and refused when it is neither" do
+  served do |url|
+    a = post(url, %({"query":"query Q($n: String!) { hello(name: $n) }","operationName":"Q","variables":{"n":"bo"}}), nil, "application/json; charset=utf-8")
+    assert_eq %(200 {"data":{"hello":"hello, bo"}}), "#{a.status} #{a.body}"
+    assert_eq "Accept", a.vary
+    b = get(url, "query=query+Q+%7B+hello+%7D&operationName=Q&variables=%7B%7D&extensions=")
+    assert_eq %(200 {"data":{"hello":"hello, world"}}), "#{b.status} #{b.body}"
+    assert_eq 400, get(url, "query=%7B+hello+%7D&variables=nope").status
+    assert_eq 400, get(url, "").status
+    assert_eq %(400 {"errors":[{"message":"The body must be a JSON object.","extensions":{"code":"BAD_REQUEST"}}]}), "400 " + post(url, "[1]").body
+    assert_eq 400, post(url, "[1]").status
+    assert_eq 415, post(url, TYPENAME, nil, "application/graphql-response+json").status
+    assert_eq 415, post(url, TYPENAME, nil, "application/json; charset=latin1").status
+    put = send("PUT", url, {"Content-Type" => "application/json"}, TYPENAME)
+    assert_eq 405, put.status
+    assert_eq "GET, POST", put.allow
+    for_id = post(url, %({"doc_id":"abc"}), RESPONSE_JSON)
+    assert_eq %(400 {"errors":[{"message":"Must provide query string.","extensions":{"code":"BAD_REQUEST"}}]}), "#{for_id.status} #{for_id.body}"
+    denied = send("POST", url, {"Content-Type" => "application/json", "Authorization" => "bad"}, TYPENAME)
+    assert_eq "401 who?", "#{denied.status} #{denied.body}"
+  end
+  serving(build(Channel(Int32).new(1)), Channel(String).new(8), HTTPOptions.new(max_body: 20)) do |url|
+    assert_eq 413, post(url, query("{ hello hello hello }")).status
   end
 end
 
 test "a deeply nested query from the network does not take the server down" do
   served do |url|
     deep = "{ hello(name: " + "{a:" * 199 + "1" + "}" * 199 + ") }"
-    assert_eq "200", post(url, %({"query":"#{deep}"}))[0, 3]
-    assert_eq "200", post(url, %({"query":"#{"{a" * 5000}"}))[0, 3]
-    assert_eq %(200 {"data":{"hello":"hello, x"}}), post(url, %({"query":"{ hello(name: \\"x\\") }"}))
+    assert_eq 200, post(url, query(deep)).status
+    assert_eq 200, post(url, query("{a" * 5000)).status
+    # JSON nested past std/json's limit is not a request, in a body or a URL.
+    nest = "[" * 100000 + "]" * 100000
+    assert_eq 400, post(url, "{\"query\":\"{ hello }\",\"variables\":{\"a\":#{nest}}}").status
+    assert_eq 400, get(url, "query=%7Bhello%7D&variables=#{"%5B" * 3000}#{"%5D" * 3000}").status
+    assert_eq %({"data":{"hello":"hello, x"}}), post(url, query("{ hello(name: \"x\") }")).body
+  end
+end
+
+# ---- choosing the answer ---------------------------------------------------
+
+def chosen(url : String, text : String, accept : String) : String
+  a = post(url, query(text), accept)
+  "#{a.status} #{a.type}"
+end
+
+test "Accept chooses the content type by quality, then by the order of section 7.2" do
+  served do |url|
+    v2 = "200 multipart/mixed; boundary=\"-\"; incrementalSpec=v0.2"
+    legacy = "200 multipart/mixed; boundary=\"-\"; deferSpec=20220824"
+    mixed = "200 multipart/mixed; boundary=\"-\""
+    single = "200 application/json; charset=utf-8"
+    typed = "200 application/graphql-response+json; charset=utf-8"
+    assert_eq v2, chosen(url, QUICK, V2 + ", application/json")
+    assert_eq v2, chosen(url, QUICK, "application/json, multipart/mixed; incrementalSpec=\"v0.2\"")
+    assert_eq legacy, chosen(url, QUICK, LEGACY + ",application/graphql-response+json,application/json")
+    assert_eq legacy, chosen(url, QUICK, V2 + ";q=0.5, " + LEGACY)
+    assert_eq mixed, chosen(url, QUICK, "multipart/mixed, application/graphql-response+json, application/json, text/event-stream")
+    assert_eq single, chosen(url, QUICK, "application/json")
+    assert_eq single, chosen(url, QUICK, "multipart/mixed;incrementalSpec=v9, application/json")
+    # A query with no @defer is one answer whatever else is offered.
+    assert_eq single, chosen(url, "{ hello }", V2 + ", application/json")
+    assert_eq typed, chosen(url, "{ hello }", "application/json, application/graphql-response+json")
+    assert_eq single, chosen(url, "{ hello }", "application/graphql-response+json;q=0.5, application/json")
+    assert_eq single, chosen(url, "{ hello }", "application/*")
+    assert_eq typed, chosen(url, "{ hello }", "application/json;q=0, */*, application/graphql-response+json")
+    refused = post(url, query("{ hello }"), "text/html")
+    assert_eq 406, refused.status
+    assert_eq "Accept", refused.vary
+    assert_eq 406, post(url, query("{ hello }"), "application/json;q=0, */*").status
+    assert_eq 406, post(url, query("{ hello }"), V2).status
+    assert_eq 406, post(url, query("subscription { count }"), "application/json, */*").status
+    assert_eq 406, post(url, query("subscription { count }"), V2).status
+    # text/event-stream is std/sse's side of the library: not answered as JSON, and not refused.
+    events = post(url, query("subscription { count }"), "text/event-stream")
+    assert events.status != 406
+    assert !events.type.starts_with?("application/")
+    assert_eq "Accept", events.vary
+  end
+end
+
+test "a GET that is not a query is refused before anything streams" do
+  served do |url|
+    deferred = get(url, "query=mutation+%7B+...+%40defer+%7B+bump+%7D+%7D", V2 + ", application/json")
+    assert_eq 405, deferred.status
+    assert_eq "POST", deferred.allow
+    events = get(url, "query=subscription+%7B+count+%7D", APOLLO)
+    assert_eq 405, events.status
+    plain = get(url, "query=subscription+%7B+count+%7D", JSON_TYPE)
+    assert_eq 405, plain.status
+    ok = get(url, "query=%7B+...+%40defer+%7B+hello+%7D+%7D", V2)
+    assert_eq 200, ok.status
+  end
+end
+
+test "a cache policy becomes Cache-Control and never reaches the body" do
+  e = build(Channel(Int32).new(1))
+  serving(CacheHints(typeof(e)).new(e), Channel(String).new(8)) do |url|
+    a = post(url, query("{ price }"))
+    assert_eq "max-age=60, private", a.cache
+    assert_eq %({"data":{"price":7}}), a.body
+    b = post(url, query("{ hello }"))
+    assert b.cache.nil?
+  end
+end
+
+# ---- incremental delivery --------------------------------------------------
+
+def framed(payloads : Array(String)) : String
+  text = "\r\n---"
+  payloads.each do |p|
+    text += "\r\nContent-Type: application/json; charset=utf-8\r\n\r\n" + p + "\r\n---"
+    nil
+  end
+  text + "--\r\n"
+end
+
+test "multipart framing carries V2 and Legacy payloads" do
+  served do |url|
+    v2 = post(url, query(QUICK), V2)
+    assert_eq framed([
+      %({"data":{"hello":"hello, world"},"pending":[{"id":"0","path":[],"label":"l"}],"hasNext":true}),
+      %({"incremental":[{"id":"0","data":{"slow":"done"}}],"completed":[{"id":"0"}],"hasNext":false}),
+    ]), v2.body
+    legacy = post(url, query(QUICK), LEGACY)
+    assert_eq framed([
+      %({"data":{"hello":"hello, world"},"hasNext":true}),
+      %({"incremental":[{"path":[],"label":"l","data":{"slow":"done"}}],"hasNext":false}),
+    ]), legacy.body
+    # Nothing left to defer: one part that says so.
+    one = post(url, query("{ ... @defer(if: false) { hello } }"), V2)
+    assert_eq framed([%({"data":{"hello":"hello, world"},"hasNext":false})]), one.body
+    failed = post(url, query("query($n: String!) { ... @defer { hello(name: $n) } }"), V2)
+    assert failed.body.includes?("\"errors\"")
+    assert failed.body.includes?("\"hasNext\":false")
+    assert !failed.body.includes?("\"data\"")
+  end
+end
+
+def parts_in(text : String) : Int32
+  count = 0
+  at = text.byte_index("\r\n---")
+  while at
+    count += 1
+    at = text.byte_index("\r\n---", at + 5)
+  end
+  count - 1
+end
+
+test "the first part arrives before the deferred field is computed" do
+  served do |url|
+    asked = Time.monotonic_nanoseconds
+    first = 0_u64
+    second = 0_u64
+    got = HTTP.open("POST", url, {"Content-Type" => "application/json", "Accept" => V2}, query(DEFERRED)) do |response|
+      text = ""
+      while true
+        piece = response.body_io.read
+        break unless piece.is_a?(String) && piece.bytesize > 0
+        text += piece
+        first = Time.monotonic_nanoseconds if first == 0_u64 && parts_in(text) >= 1
+        second = Time.monotonic_nanoseconds if second == 0_u64 && parts_in(text) >= 2
+      end
+      text
+    end
+    assert got.is_a?(String)
+    waited = (first - asked) // 1000000_u64
+    gap = (second - first) // 1000000_u64
+    puts "  first part after #{waited} ms, deferred part #{gap} ms later"
+    assert first > 0_u64 && second > 0_u64
+    assert waited < 200_u64
+    assert gap >= 250_u64
+  end
+end
+
+# ---- the transport ---------------------------------------------------------
+
+def payloads(service : Service, request : Request) : Array(String)
+  got = [] of String
+  stream(service, request) do |p|
+    got << p.to_any.to_json
+    true
+  end
+  got
+end
+
+def folded(service : Service, request : Request) : String
+  all = Assembler.new
+  count = 0
+  stream(service, request) do |p|
+    all.add(p)
+    count += 1
+    true
+  end
+  data = all.data
+  "#{count} #{data ? data.to_json : "nil"} #{all.errors.map { |e| e.text }}"
+end
+
+test "the transport reads V2 and Legacy into the document an inline run gives" do
+  served do |url|
+    over = HTTPTransport.new(url)
+    text = "{ hello(name: \"é漢\") numbers @stream(initialCount: 1) ... @defer(label: \"l\") { slow(ms: 1) } }"
+    inline = %({"hello":"hello, é漢","numbers":[1,2,3],"slow":"done"})
+    assert_eq "1 #{inline} []", folded(over, Request.new(text))
+    v2 = payloads(over, Request.new(text, incremental: Incremental::V2))
+    assert v2.size > 1
+    assert v2[0].includes?("\"label\":\"l\"")
+    all = Assembler.new
+    stream(over, Request.new(text, incremental: Incremental::V2)) do |p|
+      all.add(p)
+      true
+    end
+    merged = all.data
+    assert_eq %({"hello":"hello, é漢","numbers":[1,2,3],"slow":"done"}), merged ? merged.to_json : "nil"
+    old = Assembler.new
+    count = 0
+    stream(over, Request.new(text, incremental: Incremental::Legacy)) do |p|
+      old.add(p)
+      count += 1
+      true
+    end
+    assert count > 1
+    legacy = old.data
+    assert_eq %({"hello":"hello, é漢","numbers":[1,2,3],"slow":"done"}), legacy ? legacy.to_json : "nil"
+    # A reader that has had enough leaves without waiting for the rest.
+    began = Time.monotonic_nanoseconds
+    stream(over, Request.new(DEFERRED, incremental: Incremental::V2)) { |p| false }
+    assert (Time.monotonic_nanoseconds - began) // 1000000_u64 < 200_u64
+  end
+end
+
+test "a response cut short is reported" do
+  socket = IyiSocket.listen("127.0.0.1", 0)
+  port = socket.local_port
+  group do |g|
+    g.spawn do
+      Server.serve(socket) do |request|
+        cut = "\r\n---\r\nContent-Type: application/json\r\n\r\n{\"data\":{\"a\":1},\"hasNext\":true}\r\n---"
+        Response.stream(200, {"Content-Type" => "multipart/mixed; boundary=\"-\""}) do |w|
+          w.write(cut)
+          w.write("--\r\n")
+          nil
+        end
+      end
+    end
+    got = payloads(HTTPTransport.new("http://127.0.0.1:#{port}/graphql"), Request.new("{ a }", incremental: Incremental::V2))
+    assert_eq 2, got.size
+    assert got[1].includes?("NETWORK_ERROR")
+    g.cancel_children
+  end
+end
+
+test "a subscription is read as Apollo multipart" do
+  served do |url|
+    over = HTTPTransport.new(url)
+    ended = Request.new("subscription { count }")
+    got = payloads(over, ended)
+    assert_eq [%({"data":{"count":0}}), %({"data":{"count":1}}), %({"data":{"count":2}})], got
+    # Too late to matter.
+    ended.cancel.cancel
+    denied = payloads(over, Request.new("subscription { denied }"))
+    assert_eq 1, denied.size
+    assert denied[0].includes?("Not for you.")
+    assert !denied[0].includes?("\"data\"")
+    invalid = payloads(over, Request.new("subscription { nope }"))
+    assert invalid[0].includes?("nope") && !invalid[0].includes?("\"data\"")
+    raw = post(url, query("subscription { count(to: 1) }"), APOLLO)
+    assert_eq "200 multipart/mixed; boundary=\"graphql\"; subscriptionSpec=1.0", "#{raw.status} #{raw.type}"
+    head = "\r\n--graphql\r\nContent-Type: application/json; charset=utf-8\r\n\r\n"
+    assert_eq head + "{\"payload\":{\"data\":{\"count\":0}}}\r\n--graphql--\r\n", raw.body
+    fatal = post(url, query("subscription { denied }"), APOLLO)
+    assert fatal.body.includes?("{\"payload\":null,\"errors\":[{\"message\":\"Not for you.\"")
+  end
+end
+
+test "a silent subscription sends heartbeats and is closed when the reader leaves" do
+  closed = Channel(Int32).new(16)
+  serving(build(closed), Channel(String).new(8), HTTPOptions.new(heartbeat_ms: 30)) do |url|
+    got = HTTP.open("POST", url, {"Content-Type" => "application/json", "Accept" => APOLLO}, query("subscription { ticks }"), timeout_ms: 2000) do |response|
+      text = ""
+      while true
+        piece = response.body_io.read
+        break unless piece.is_a?(String) && piece.bytesize > 0
+        text += piece
+        break if text.split("\r\n\r\n{}\r\n--graphql").size > 2
+      end
+      text
+    end
+    assert got.is_a?(String)
+    assert got.to_s.includes?("\r\n\r\n{}\r\n--graphql")
+    assert_eq 2, reported(closed)
+
+    # The transport passes heartbeats over, and a sink that says false ends it.
+    over = HTTPTransport.new(url, timeout_ms: 2000)
+    heard = [] of String
+    stream(over, Request.new("subscription { first }")) do |p|
+      heard << p.to_any.to_json
+      false
+    end
+    assert_eq [%({"data":{"first":7}})], heard
+    assert_eq 1, reported(closed)
+
+    # Cancelled from another task while it waits.
+    request = Request.new("subscription { ticks }")
+    silent = 0
+    group do |g|
+      g.spawn do
+        sleep(150)
+        request.cancel.cancel
+      end
+      stream_count(over, request)
+    end
+    assert_eq 2, reported(closed)
+  end
+end
+
+def stream_count(service : Service, request : Request) : Nil
+  got = payloads(service, request)
+  assert_eq 0, got.size
+end
+
+test "the transport sends a hash first when persisted, and the query when asked for it" do
+  e = build(Channel(Int32).new(1))
+  seen = Channel(String).new(32)
+  serving(PersistedQueries(typeof(e)).new(e), seen) do |url|
+    over = HTTPTransport.new(url, persisted: true)
+    assert_eq %({"data":{"hello":"hello, al"}}), GraphqlIyi::Testing.run(over, %({ hello(name: "al") })).json
+    first = noted(seen)
+    assert_eq 2, first.size
+    assert first[0].includes?("sha256Hash")
+    assert !first[0].includes?("\"query\"")
+    assert first[1].includes?("\"query\"")
+    assert_eq %({"data":{"hello":"hello, al"}}), GraphqlIyi::Testing.run(over, %({ hello(name: "al") })).json
+    again = noted(seen)
+    assert_eq 1, again.size
+    assert !again[0].includes?("\"query\"")
+  end
+  serving(build(Channel(Int32).new(1)), seen) do |url|
+    over = HTTPTransport.new(url, persisted: true)
+    assert_eq %({"data":{"hello":"hello, al"}}), GraphqlIyi::Testing.run(over, %({ hello(name: "al") })).json
+    assert_eq 2, noted(seen).size
+  end
+end
+
+test "the transport sends queries by GET when asked, and its own headers" do
+  seen = Channel(String).new(32)
+  serving(build(Channel(Int32).new(1)), seen) do |url|
+    over = HTTPTransport.new(url, {"Authorization" => "Bearer t"}, use_get: true)
+    assert_eq %({"data":{"hello":"hello, a b&c"}}), GraphqlIyi::Testing.run(over, %(query Q { hello(name: "a b&c") })).json
+    assert_eq %({"data":{"bump":1}}), GraphqlIyi::Testing.run(over, "mutation { bump }").json
+    got = noted(seen)
+    assert got[0].starts_with?("GET query=")
+    assert got[0].ends_with?(" Bearer t")
+    assert got[1].starts_with?("POST ")
+  end
+end
+
+test "the transport keeps one connection for queries and opens another when the server closed it" do
+  # The server has room for one connection: the transport's own, once it has asked.
+  serving(build(Channel(Int32).new(1)), Channel(String).new(8), max_connections: 1) do |url|
+    over = HTTPTransport.new(url, timeout_ms: 2000)
+    assert_eq %({"data":{"hello":"hello, world"}}), GraphqlIyi::Testing.run(over, "{ hello }").json
+    other = GraphqlIyi::Testing.run(HTTPTransport.new(url, timeout_ms: 300), "{ hello }")
+    assert_eq "NETWORK_ERROR", other.errors[0].code
+    assert_eq %({"data":{"hello":"hello, world"}}), GraphqlIyi::Testing.run(over, "{ hello }").json
+  end
+  serving(build(Channel(Int32).new(1)), Channel(String).new(8), idle_ms: 50) do |url|
+    over = HTTPTransport.new(url, timeout_ms: 2000)
+    assert_eq %({"data":{"hello":"hello, world"}}), GraphqlIyi::Testing.run(over, "{ hello }").json
+    sleep(200)
+    assert_eq %({"data":{"hello":"hello, world"}}), GraphqlIyi::Testing.run(over, "{ hello }").json
   end
 end
 
 test "the transport reads the server's answer and reports its own failures" do
   served do |url|
     over = HTTPTransport.new(url)
-    assert_eq %({"data":{"hello":"hello, al"}}), GraphqlIyi::Testing.run(over, %({ hello(name: "al") })).json
     missed = GraphqlIyi::Testing.run(over, "{ nope }")
     assert_eq %(Cannot query field "nope" on type "Query".), missed.errors[0].text
+    slow = GraphqlIyi::Testing.run(HTTPTransport.new(url, timeout_ms: 100), "{ slow(ms: 500) }")
+    assert_eq "NETWORK_ERROR", slow.errors[0].code
   end
   gone = GraphqlIyi::Testing.run(HTTPTransport.new("http://127.0.0.1:1/graphql"), "{ a }")
   assert_eq "NETWORK_ERROR", gone.errors[0].code
