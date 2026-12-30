@@ -13,3 +13,4 @@
 - APQ evicts the least recently used query; trusted documents accept an APQ hash as an id and load from a manifest file (`Documents.manifest`); `CacheHints` turns `@cacheControl` hints into a `Cache-Control` value.
 - Relay: connections follow the specification's algorithm; every connection has `totalCount`, computed only when selected; `client_mutation_id`; types listed in `node_field` are in the schema.
 - Schema and SDL: type system rules with graphql-js 17 messages, SDL rules and extensions, `Sdl.print`, `Sdl.from_introspection` and `Sdl::INTROSPECTION_QUERY`; `@cacheControl` is defined when a schema uses it.
+- Client: V2 and Legacy folding, `Client#subscribe`, deferred fragments that never read early, decode errors that name the path, `Testing.client`, and a docs page on Relay and Apollo network layers.
