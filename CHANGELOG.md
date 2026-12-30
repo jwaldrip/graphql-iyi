@@ -17,3 +17,4 @@
 - HTTP: `Http.answer` serves GET and POST with `Accept` negotiation, V2 and Legacy multipart, Apollo multipart subscriptions and `Cache-Control`; `HTTPTransport` reads all three, with APQ, GET, headers, a timeout and a kept connection.
 - Validate documents before execution with graphql-js 17.2.0 rules, including overlapping field merging, fragment cycles and introspection depth.
 - Sockets and streams: GraphQL over WebSocket (`graphql-transport-ws` and `subscriptions-transport-ws`) and graphql-sse (distinct and single connection), with `WSTransport` and `SSETransport`; `PubSub` publish never blocks on a full subscriber.
+- Execution: a `Source` can fail mid-way; failed streams are `items: null` in Legacy; failed fragments complete without waiting; introspection has its own depth floor and skips the root `authorize`; the remaining graphql-js 17.2.0 execution cases ported.
