@@ -1,0 +1,41 @@
+module rel
+import graphql/dsl::*
+import graphql/engine
+import graphql/execution::{ID, Call, Later}
+import graphql/relay::{Node, GlobalID, expose, node_field}
+import graphql/wire::{Context, NoContext, GraphQLError}
+class Ctx
+end
+
+impl Context for Ctx
+end
+
+class Film
+  graphql_type implements: [Node]
+  field title : String
+
+  def initialize(@n : String, @title : String)
+  end
+
+  def self.find(key : String, ctx : Ctx) : Film?
+    key == "1" ? Film.new("1", "a") : nil
+  end
+end
+
+impl Node for Film
+  @[Field]
+  def id : ID
+    GlobalID.new("Film", @n).to_id
+  end
+end
+
+class Query
+  graphql_type
+  expose Film, Ctx, film, id : ID
+  node_field Ctx, Film
+end
+
+e = GraphqlIyi::Engine.build(query: Query.new)
+e.schema.types["Query"].fields.each { |f| puts "#{f.name}(#{f.args.map { |a| "#{a.name}: #{a.type}" }.join(", ")}): #{f.type}"; nil }
+x = Query.new.node(Ctx.new, GlobalID.new("Film", "1").to_id)
+puts x.is_a?(Film) ? x.title : x.inspect

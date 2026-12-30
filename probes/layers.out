@@ -1,0 +1,12 @@
+Single
+{"errors":[{"message":"PersistedQueryNotFound","extensions":{"code":"PERSISTED_QUERY_NOT_FOUND"}}]}
+Single
+{"errors":[{"message":"provided sha does not match query","extensions":{"code":"BAD_REQUEST"}}]}
+Single
+{"errors":[{"message":"Syntax Error: not built: slice L","locations":[{"line":1,"column":1}],"extensions":{"code":"GRAPHQL_PARSE_FAILED"}}]}
+Single
+{"errors":[{"message":"Syntax Error: not built: slice L","locations":[{"line":1,"column":1}],"extensions":{"code":"GRAPHQL_PARSE_FAILED"}}]}
+Single
+{"errors":[{"message":"This document is not in the trusted set.","extensions":{"code":"PERSISTED_QUERY_NOT_FOUND"}}]}
+Single
+{"errors":[{"message":"Syntax Error: not built: slice L","locations":[{"line":1,"column":1}],"extensions":{"code":"GRAPHQL_PARSE_FAILED"}}]}

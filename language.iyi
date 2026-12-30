@@ -1,0 +1,60 @@
+module language
+
+import ast::{Document, Definition, Directive, Value, TypeNode, Selection}
+import wire::{GraphQLError, Location}
+
+pub struct SyntaxError
+  getter text : String
+  getter location : Location
+
+  def initialize(@text : String, @location : Location)
+  end
+
+  def to_error : GraphQLError
+    GraphQLError.new("Syntax Error: " + @text, "GRAPHQL_PARSE_FAILED", [@location])
+  end
+end
+
+impl Error for SyntaxError
+  def message : String
+    @text
+  end
+end
+
+# Executable and type system documents alike. 0 is no limit.
+pub def parse(source : String, max_tokens : Int32 = 0, max_depth : Int32 = 200) : Document | SyntaxError
+  SyntaxError.new("not built: slice L", Location.new(1, 1))
+end
+
+pub def parse_value(source : String) : Value | SyntaxError
+  SyntaxError.new("not built: slice L", Location.new(1, 1))
+end
+
+pub def parse_type(source : String) : TypeNode | SyntaxError
+  SyntaxError.new("not built: slice L", Location.new(1, 1))
+end
+
+# `@cacheControl(maxAge: 60) @tag(name: "x")`
+pub def parse_directives(source : String) : Array(Directive) | SyntaxError
+  [] of Directive
+end
+
+pub def print(document : Document) : String
+  ""
+end
+
+pub def print_definition(definition : Definition) : String
+  ""
+end
+
+pub def print_value(value : Value) : String
+  ""
+end
+
+pub def print_type(type : TypeNode) : String
+  ""
+end
+
+pub def print_selections(selections : Array(Selection), indent : Int32 = 0) : String
+  ""
+end

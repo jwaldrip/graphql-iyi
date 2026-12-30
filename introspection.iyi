@@ -1,0 +1,13 @@
+module introspection
+
+import schema::{Schema}
+import execution::{ObjectType}
+
+# Adds `__Schema`, `__Type`, `__Field`, `__InputValue`, `__EnumValue`, `__Directive` and the two enums.
+pub def add_types(schema : Schema) : Nil
+end
+
+# Resolves the query root's `__schema` and `__type`: Exec hands it those two fields.
+pub def root(schema : Schema) : ObjectType?
+  nil
+end

@@ -1,0 +1,46 @@
+## loader
+{"data":{"person":{"id":1,"name":"p1","friends":[{"name":"p2"},{"name":"p3"},{"name":"p4"}]}}}
+batches [4]
+## null bubbling and a panic
+{"errors":[{"message":"boom","locations":[{"line":0,"column":0}],"path":["person","self","bad"]},{"message":"panic: index 7 out of range for 1 elements","locations":[{"line":0,"column":0}],"path":["person","boom"],"extensions":{"code":"INTERNAL_SERVER_ERROR"}}],"data":{"person":{"id":1,"boom":null,"self":null,"friends":[{"id":2},{"id":3},{"id":4}]}}}
+batches []
+## bubble through a list
+{"errors":[{"message":"boom","locations":[{"line":0,"column":0}],"path":["person","friends",0,"bad"]}],"data":{"person":null}}
+batches []
+## legacy, before encoding
+{"data":{"person":{"id":1}},"pending":[{"id":"0","path":["person"],"label":"a"},{"id":"1","path":["person"],"label":"b"}],"hasNext":true}
+{"incremental":[{"id":"1","data":{"name":"p1"}}],"completed":[{"id":"1"}],"hasNext":true}
+{"incremental":[{"id":"0","data":{"id":1,"slow":"slow1"}}],"completed":[{"id":"0"}],"hasNext":false}
+batches [1]
+## defer failing
+{"data":{"person":{"id":1}},"pending":[{"id":"0","path":["person"],"label":"a"}],"hasNext":true}
+{"completed":[{"id":"0","errors":[{"message":"boom","locations":[{"line":0,"column":0}],"path":["person","bad"]}]}],"hasNext":false}
+batches []
+## shared nested
+{"data":{"person":{"id":1}},"pending":[{"id":"0","path":["person"],"label":"a"},{"id":"1","path":["person"],"label":"b"}],"hasNext":true}
+{"incremental":[{"id":"1","data":{"self":{"name":"p1"}}}],"completed":[{"id":"1"}],"hasNext":true}
+{"incremental":[{"id":"0","data":{"slow":"slow1"}},{"id":"0","subPath":["self"],"data":{"id":1}}],"completed":[{"id":"0"}],"hasNext":false}
+batches [1]
+## shared nested rev
+{"data":{"person":{"id":1}},"pending":[{"id":"0","path":["person"],"label":"b"},{"id":"1","path":["person"],"label":"a"}],"hasNext":true}
+{"incremental":[{"id":"0","data":{"self":{"name":"p1"}}}],"completed":[{"id":"0"}],"hasNext":true}
+{"incremental":[{"id":"1","data":{"slow":"slow1"}},{"id":"1","subPath":["self"],"data":{"id":1}}],"completed":[{"id":"1"}],"hasNext":false}
+batches [1]
+## stream in defer
+{"data":{"person":{}},"pending":[{"id":"0","path":["person"],"label":"a"}],"hasNext":true}
+{"pending":[{"id":"1","path":["person","friends"]}],"incremental":[{"id":"0","data":{"slow":"slow1","friends":[{"id":2}]}}],"completed":[{"id":"0"}],"hasNext":true}
+{"incremental":[{"id":"1","items":[{"id":3},{"id":4}]}],"completed":[{"id":"1"}],"hasNext":false}
+batches []
+## defer in stream
+{"data":{"person":{"friends":[{"id":2}]}},"pending":[{"id":"0","path":["person","friends",0],"label":"d"},{"id":"1","path":["person","friends"]}],"hasNext":true}
+{"pending":[{"id":"2","path":["person","friends",1],"label":"d"},{"id":"3","path":["person","friends",2],"label":"d"}],"incremental":[{"id":"1","items":[{"id":3},{"id":4}]}],"completed":[{"id":"1"}],"hasNext":true}
+{"incremental":[{"id":"0","data":{"slow":"slow2"}}],"completed":[{"id":"0"}],"hasNext":true}
+{"incremental":[{"id":"2","data":{"slow":"slow3"}}],"completed":[{"id":"2"}],"hasNext":true}
+{"incremental":[{"id":"3","data":{"slow":"slow4"}}],"completed":[{"id":"3"}],"hasNext":false}
+batches []
+## defer nulled parent
+{"errors":[{"message":"boom","locations":[{"line":0,"column":0}],"path":["person","bad"]}],"data":{"person":null}}
+batches []
+## defer already sent
+{"data":{"person":{"id":1}}}
+batches []

@@ -1,0 +1,9 @@
+Int []
+Float []
+String []
+Boolean []
+ID []
+Query ["me: User!"]
+User ["name: String!", "posts: [Post!]!"]
+Post ["title: String!", "author: User!"]
+{"data":{"me":{"posts":[{"title":"a","author":{"name":"author of a"}}]}}}

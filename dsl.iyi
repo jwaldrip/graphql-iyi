@@ -1,0 +1,620 @@
+module dsl
+
+pub import std/json
+pub import execution
+pub import wire
+pub import schema
+pub import ast
+import std/json::{Any}
+import std/text
+import std/enum
+import std/tuple
+import language
+import ast::{TypeKind, Directive, Value, IntValue, FloatValue, StringValue, BooleanValue, NullValue, EnumValue, ListValue}
+import wire::{GraphQLError, Context}
+import schema::{Schema, TypeDef, TypeRef, FieldDef, InputValueDef, EnumValueDef}
+import execution::{Call, ObjectType, UnionType, ScalarType, Guarded, AddedField, Later, Source, ID, Names, Values}
+
+pub annotation Field
+end
+
+# An input position that tells omitted from null.
+pub struct Maybe(T)
+  getter given : Bool
+  @value : T?
+
+  def initialize(@given : Bool, @value : T?)
+  end
+
+  def value : T?
+    @value
+  end
+end
+
+# A resolver parameter `page : Page` is Relay's four arguments: first, after, last, before.
+pub struct Page
+  getter first : Int32?
+  getter after : String?
+  getter last : Int32?
+  getter before : String?
+
+  def initialize(@first : Int32? = nil, @after : String? = nil, @last : Int32? = nil, @before : String? = nil)
+  end
+
+  def self.from(args : Hash(String, Any)) : Page | GraphQLError
+    first = Coerce.to(Int32?, args["first"]?)
+    return first if first.is_a?(GraphQLError)
+    last = Coerce.to(Int32?, args["last"]?)
+    return last if last.is_a?(GraphQLError)
+    after = Coerce.to(String?, args["after"]?)
+    return after if after.is_a?(GraphQLError)
+    before = Coerce.to(String?, args["before"]?)
+    return before if before.is_a?(GraphQLError)
+    if (first && first < 0) || (last && last < 0)
+      return GraphQLError.new("`first` and `last` must not be negative.", "BAD_USER_INPUT")
+    end
+    Page.new(first, after, last, before)
+  end
+end
+
+# Which fields a viewer may read.
+pub struct Access
+  @names : Array(String)?
+
+  def initialize(@names : Array(String)?)
+  end
+
+  def self.all : Access
+    Access.new(nil)
+  end
+
+  def self.none : Access
+    Access.new([] of String)
+  end
+
+  def self.only(*names : String) : Access
+    list = [] of String
+    names.each { |n| list << n }
+    Access.new(list)
+  end
+
+  def allows?(name : String) : Bool
+    n = @names
+    n.nil? || name == "__typename" || n.includes?(name)
+  end
+end
+
+# ---- GraphQL input to iyi values -----------------------------------------------
+pub struct Coerce
+  def self.to(t : Int32.class, v : Any?) : Int32 | GraphQLError
+    i = v ? v.as_i? : nil
+    i && i >= -2147483648_i64 && i <= 2147483647_i64 ? i.to_i32 : GraphQLError.new("Expected Int.", "BAD_USER_INPUT")
+  end
+
+  def self.to(t : Float64.class, v : Any?) : Float64 | GraphQLError
+    return GraphQLError.new("Expected Float.", "BAD_USER_INPUT") if v.nil?
+    r = v.raw
+    case r
+    when Float64 then r
+    when Int64   then r.to_f64
+    else              GraphQLError.new("Expected Float.", "BAD_USER_INPUT")
+    end
+  end
+
+  def self.to(t : Bool.class, v : Any?) : Bool | GraphQLError
+    b = v ? v.as_bool? : nil
+    b.nil? ? GraphQLError.new("Expected Boolean.", "BAD_USER_INPUT") : b
+  end
+
+  def self.to(t : String.class, v : Any?) : String | GraphQLError
+    s = v ? v.as_s? : nil
+    s ? s : GraphQLError.new("Expected String.", "BAD_USER_INPUT")
+  end
+
+  def self.to(t : ID.class, v : Any?) : ID | GraphQLError
+    return GraphQLError.new("Expected ID.", "BAD_USER_INPUT") if v.nil?
+    r = v.raw
+    case r
+    when String then ID.new(r)
+    when Int64  then ID.new(r.to_s)
+    else             GraphQLError.new("Expected ID.", "BAD_USER_INPUT")
+    end
+  end
+
+  def self.to(t : Array(T).class, v : Any?) : Array(T) | GraphQLError forall T
+    r = [] of T
+    items = v ? v.as_a? : nil
+    if items.nil?
+      x = Coerce.to(T, v)
+      return x if x.is_a?(GraphQLError)
+      r << x
+      return r
+    end
+    items.each do |i|
+      x = Coerce.to(T, i)
+      return x if x.is_a?(GraphQLError)
+      r << x
+    end
+    r
+  end
+
+  def self.to(t : Maybe(T).class, v : Any?) : Maybe(T) | GraphQLError forall T
+    return Maybe(T).new(false, nil) if v.nil?
+    x = Coerce.to(T, v)
+    x.is_a?(GraphQLError) ? x : Maybe(T).new(true, x)
+  end
+
+  def self.to(t : T.class, v : Any?) : T | GraphQLError forall T
+    {% if T.nilable? %}
+      if v.nil? || v.raw.nil?
+        nil
+      else
+        Coerce.to(typeof(Coerce.non_nil(nil.as(T))), v)
+      end
+    {% elsif T < Enum %}
+      s = v ? v.as_s? : nil
+      {% for c in T.constants %}
+        if s == Names.enum_value(T, {{ c.stringify }}) && (m = T.parse?({{ c.stringify }}))
+          return m
+        end
+      {% end %}
+      GraphQLError.new("Value does not exist in enum " + {{ T.name.stringify.split("::").last }} + ".", "BAD_USER_INPUT")
+    {% else %}
+      T.gql_input(v)
+    {% end %}
+  end
+
+  def self.non_nil(v : U?) : U forall U
+    v.as(U)
+  end
+end
+
+# ---- iyi types to schema types ----------------------------------------------------
+pub class Registry
+  getter schema : Schema
+  # Fields one type adds to another from its own module: "Post.author".
+  getter added : Hash(String, AddedField)
+
+  def initialize(@schema : Schema)
+    @added = {} of String => AddedField
+  end
+
+  # Directives written as SDL: `directives: "@cacheControl(maxAge: 60)"`.
+  def applied(source : String?) : Array(Directive)
+    return [] of Directive if source.nil?
+    r = Language.parse_directives(source)
+    r.is_a?(Array(Directive)) ? r : raise("bad directives: " + source)
+  end
+
+  # nil when *name* is already described.
+  def open(kind : TypeKind, name : String, description : String?) : TypeDef?
+    return nil if @schema.types.has_key?(name)
+    t = TypeDef.new(kind, name, description)
+    @schema.types[name] = t
+    t
+  end
+
+  def ref(t : Int32.class) : TypeRef
+    TypeRef.named("Int").non_null
+  end
+
+  def ref(t : Float64.class) : TypeRef
+    TypeRef.named("Float").non_null
+  end
+
+  def ref(t : Bool.class) : TypeRef
+    TypeRef.named("Boolean").non_null
+  end
+
+  def ref(t : String.class) : TypeRef
+    TypeRef.named("String").non_null
+  end
+
+  def ref(t : ID.class) : TypeRef
+    TypeRef.named("ID").non_null
+  end
+
+  def ref(t : Array(T).class) : TypeRef forall T
+    ref(T).list.non_null
+  end
+
+  def ref(t : Later(T).class) : TypeRef forall T
+    ref(T)
+  end
+
+  def ref(t : Source(T).class) : TypeRef forall T
+    ref(T)
+  end
+
+  def ref(t : Maybe(T).class) : TypeRef forall T
+    ref(T).nullable
+  end
+
+  def ref(t : T.class) : TypeRef forall T
+    {% if T.union? && T.union_types.any? { |u| u < Error } %}
+      ref(typeof(Registry.no_error(Registry.one(T))))
+    {% elsif T.nilable? %}
+      ref(typeof(Coerce.non_nil(nil.as(T)))).nullable
+    {% elsif T.union? %}
+      {% raise "GraphQL needs one named type here, not the union #{T}: declare a struct with `graphql_union`" %}
+    {% elsif T < Enum %}
+      n = {{ T.name.stringify.split("::").last }}
+      if d = open(TypeKind::Enum, n, nil)
+        {% for c in T.constants %}
+          d.values << EnumValueDef.new(Names.enum_value(T, {{ c.stringify }}))
+        {% end %}
+      end
+      TypeRef.named(n).non_null
+    {% else %}
+      T.gql_describe(self)
+      TypeRef.named(T.gql_name).non_null
+    {% end %}
+  end
+
+  def self.one(t : T.class) : T forall T
+    x = uninitialized T
+    x
+  end
+
+  def self.no_error(v : U) forall U
+    v.is_a?(Error) ? raise("never") : v
+  end
+
+  def value(v : Nil) : Value
+    x = [NullValue.new] of Value
+    x[0]
+  end
+
+  def value(v : Int32) : Value
+    x = [IntValue.new(v.to_s)] of Value
+    x[0]
+  end
+
+  def value(v : Bool) : Value
+    x = [BooleanValue.new(v)] of Value
+    x[0]
+  end
+
+  def value(v : String) : Value
+    x = [StringValue.new(v)] of Value
+    x[0]
+  end
+
+  def value(v : T) : Value forall T
+    {% if T < Enum %}
+      x = [EnumValue.new(Names.enum_value(T, v.to_s))] of Value
+      x[0]
+    {% else %}
+      {% raise "no GraphQL literal for a default of type #{T}" %}
+    {% end %}
+  end
+end
+
+# ---- the DSL ---------------------------------------------------------------------------
+
+# A stored field: `field email : String?, description: "..."`.
+pub macro field(decl, description = nil, deprecated = nil, name = nil, complexity = nil, directives = nil)
+  @{{ decl.var }} : {{ decl.type }}{% unless decl.value.is_a?(Nop) %} = {{ decl.value }}{% end %}
+
+  @[::GraphqlIyi::Dsl::Field(description: {{ description }}, deprecated: {{ deprecated }}, name: {{ name }}, complexity: {{ complexity }}, directives: {{ directives }}, stored: true{% unless decl.value.is_a?(Nop) %}, default: {{ decl.value }}{% end %})]
+  def {{ decl.var }} : {{ decl.type }}
+    @{{ decl.var }}
+  end
+end
+
+pub macro graphql_type(name = nil, implements = nil, description = nil, adds = nil)
+  ::GraphqlIyi::Dsl.graphql_object_for({{ @type.name.split("::").last.id }}, {{ name || @type.name.stringify.split("::").last }}, {{ implements }}, {{ description }}, {{ adds }})
+end
+
+# :nodoc: a macro called through its module sees that module as `@type`, so the names are arguments.
+pub macro graphql_object_for(type, name, implements = nil, description = nil, adds = nil)
+  def self.gql_name : String
+    {{ name }}
+  end
+  impl ::GraphqlIyi::Execution::ObjectType for {{ type }}
+    def gql_type : String
+      {{ name }}
+    end
+    def gql_resolve(call : ::GraphqlIyi::Execution::Call) : Nil
+      \{% begin %}
+      case call.name
+      \{% for m in @type.methods %}
+        \{% if ann = m.annotation(::GraphqlIyi::Dsl::Field) %}
+      when \{{ ann[:name] || m.name.stringify.camelcase(lower: true) }}
+          \{% for a in m.args %}
+            \{% if a.name == "ctx" %}
+        ctx_ = call.context(\{{ a.restriction }})
+            \{% elsif a.name == "info" %}
+        info_ = call
+            \{% elsif a.name == "page" %}
+        page_ = ::GraphqlIyi::Dsl::Page.from(call.args)
+            \{% elsif a.default_value.is_a?(Nop) %}
+        \{{ a.name }}_ = ::GraphqlIyi::Dsl::Coerce.to(\{{ a.restriction }}, call.args[\{{ a.name.stringify.camelcase(lower: true) }}]?)
+            \{% else %}
+        \{{ a.name }}_ = call.args.has_key?(\{{ a.name.stringify.camelcase(lower: true) }}) ? ::GraphqlIyi::Dsl::Coerce.to(\{{ a.restriction }}, call.args[\{{ a.name.stringify.camelcase(lower: true) }}]?) : \{{ a.default_value }}
+            \{% end %}
+            \{% if a.name != "info" %}
+        if \{{ a.name }}_.is_a?(::Error)
+          return call.complete(\{{ a.name }}_)
+        end
+            \{% end %}
+          \{% end %}
+        call.complete(\{{ m.name }}(\{% for a in m.args %}\{{ a.name }}_,\{% end %}))
+        \{% end %}
+      \{% end %}
+      else
+        call.complete(::GraphqlIyi::Wire::GraphQLError.new("no field " + call.name))
+      end
+      \{% end %}
+    end
+  end
+  def self.gql_describe(reg : ::GraphqlIyi::Dsl::Registry) : Nil
+    t = reg.open(::GraphqlIyi::Ast::TypeKind::Object, gql_name, {{ description }})
+    return if t.nil?
+    {% if implements %}
+      {% for i in implements %}
+        {{ i }}.gql_describe(reg)
+        t.interfaces << {{ i }}.gql_name
+      {% end %}
+    {% end %}
+    gql_fields(reg, t)
+    {% if adds %}
+      {% for a in adds %}
+        {{ a }}.gql_add(reg)
+      {% end %}
+    {% end %}
+  end
+  ::GraphqlIyi::Dsl.graphql_fields
+end
+
+# Fields this module gives a type it imports, which `import`'s DAG keeps from naming us:
+# `class PostAuthor; graphql_extend Post; @[Field] def author : User; ...` and `adds: [PostAuthor]`
+# on any described type. `on` is the Post.
+pub macro graphql_extend(target)
+  getter on : {{ target }}
+  def initialize(@on : {{ target }})
+  end
+  ::GraphqlIyi::Dsl.graphql_object_for({{ @type.name.split("::").last.id }}, {{ @type.name.stringify.split("::").last }})
+  def self.gql_add(reg : ::GraphqlIyi::Dsl::Registry) : Nil
+    {{ target }}.gql_describe(reg)
+    t = reg.schema.type?({{ target }}.gql_name)
+    return if t.nil? || reg.added.has_key?({{ target }}.gql_name + ":" + gql_name)
+    first = t.fields.size
+    gql_fields(reg, t)
+    make = ->(v : ::GraphqlIyi::Execution::ObjectType, call : ::GraphqlIyi::Execution::Call) {
+      if v.is_a?({{ target }})
+        new(v).gql_resolve(call)
+      end
+      nil
+    }
+    reg.added[{{ target }}.gql_name + ":" + gql_name] = make
+    t.fields[first, t.fields.size - first].each { |f| reg.added[{{ target }}.gql_name + "." + f.name] = make }
+  end
+end
+
+# :nodoc: shared by types and interfaces
+pub macro graphql_fields
+  def self.gql_fields(reg : ::GraphqlIyi::Dsl::Registry, t : ::GraphqlIyi::Schema::TypeDef) : Nil
+    \{% for m in @type.methods %}
+      \{% if ann = m.annotation(::GraphqlIyi::Dsl::Field) %}
+        args = [] of ::GraphqlIyi::Schema::InputValueDef
+        \{% for a in m.args %}\{% if a.name == "page" %}
+          args << ::GraphqlIyi::Schema::InputValueDef.new("first", reg.ref(::Int32).nullable)
+          args << ::GraphqlIyi::Schema::InputValueDef.new("after", reg.ref(::String).nullable)
+          args << ::GraphqlIyi::Schema::InputValueDef.new("last", reg.ref(::Int32).nullable)
+          args << ::GraphqlIyi::Schema::InputValueDef.new("before", reg.ref(::String).nullable)
+        \{% elsif a.name != "ctx" && a.name != "info" %}
+          args << ::GraphqlIyi::Schema::InputValueDef.new(\{{ a.name.stringify.camelcase(lower: true) }}, reg.ref(\{{ a.restriction }})\{% unless a.default_value.is_a?(Nop) %}, reg.value(\{{ a.default_value }})\{% end %})
+        \{% end %}\{% end %}
+        t.fields << ::GraphqlIyi::Schema::FieldDef.new(\{{ ann[:name] || m.name.stringify.camelcase(lower: true) }}, reg.ref(\{{ m.return_type }}), args, \{{ ann[:description] }}, \{{ ann[:deprecated] }}, complexity: \{{ ann[:complexity] }}, directives: reg.applied(\{{ ann[:directives] }}))
+      \{% end %}
+    \{% end %}
+  end
+end
+
+pub macro graphql_interface(name = nil, description = nil, implements = nil)
+  def self.gql_name : String
+    {{ name || @type.name.stringify.split("::").last }}
+  end
+  def self.gql_describe(reg : ::GraphqlIyi::Dsl::Registry) : Nil
+    t = reg.open(::GraphqlIyi::Ast::TypeKind::Interface, gql_name, {{ description }})
+    return if t.nil?
+    {% if implements %}
+      {% for i in implements %}
+        {{ i }}.gql_describe(reg)
+        t.interfaces << {{ i }}.gql_name
+      {% end %}
+    {% end %}
+    gql_fields(reg, t)
+  end
+  ::GraphqlIyi::Dsl.graphql_fields
+end
+
+pub macro graphql_union(*members, name = nil, description = nil)
+  getter value : {{ members.join(" | ").id }}
+  def initialize(@value : {{ members.join(" | ").id }})
+  end
+  def self.gql_name : String
+    {{ name || @type.name.stringify.split("::").last }}
+  end
+  impl ::GraphqlIyi::Execution::UnionType for {{ @type.name.split("::").last.id }}
+    def gql_value : ::GraphqlIyi::Execution::ObjectType
+      value
+    end
+  end
+  def self.gql_describe(reg : ::GraphqlIyi::Dsl::Registry) : Nil
+    t = reg.open(::GraphqlIyi::Ast::TypeKind::Union, gql_name, {{ description }})
+    return if t.nil?
+    {% for m in members %}
+      {{ m }}.gql_describe(reg)
+      t.members << {{ m }}.gql_name
+    {% end %}
+  end
+end
+
+# :nodoc:
+pub macro graphql_values_for(type, name)
+  def self.gql_name : String
+    {{ name }}
+  end
+  def initialize(*, gql_values : V) forall V
+    \{% begin %}
+    \{% i = 0 %}
+    \{% for m in @type.methods %}\{% if m.annotation(::GraphqlIyi::Dsl::Field) %}
+      @\{{ m.name }} = gql_values[\{{ i }}]
+      \{% i = i + 1 %}
+    \{% end %}\{% end %}
+    \{% end %}
+  end
+  def self.gql_input(v : ::Std::Json::Any?) : {{ type }} | ::GraphqlIyi::Wire::GraphQLError
+    h = v ? v.as_h? : nil
+    return ::GraphqlIyi::Wire::GraphQLError.new("Expected " + gql_name + ".", "BAD_USER_INPUT") if h.nil?
+    \{% for m in @type.methods %}\{% if ann = m.annotation(::GraphqlIyi::Dsl::Field) %}
+      \{% key = ann[:name] || m.name.stringify.camelcase(lower: true) %}
+      \{% if ann.named_args.keys.any? { |k| k.stringify == "default" } %}
+        \{{ m.name }}_ = h.has_key?(\{{ key }}) ? ::GraphqlIyi::Dsl::Coerce.to(\{{ m.return_type }}, h[\{{ key }}]?) : \{{ ann[:default] }}
+      \{% else %}
+        \{{ m.name }}_ = ::GraphqlIyi::Dsl::Coerce.to(\{{ m.return_type }}, h[\{{ key }}]?)
+      \{% end %}
+      if \{{ m.name }}_.is_a?(::GraphqlIyi::Wire::GraphQLError)
+        return \{{ m.name }}_
+      end
+    \{% end %}\{% end %}
+    \{% begin %}
+    new(gql_values: { \{% for m in @type.methods %}\{% if m.annotation(::GraphqlIyi::Dsl::Field) %}\{{ m.name }}_,\{% end %}\{% end %} })
+    \{% end %}
+  end
+  impl ::GraphqlIyi::Dsl::Encodes for {{ type }}
+  def gql_encode : ::Std::Json::Any
+    h = {} of String => ::Std::Json::Any
+    \{% for m in @type.methods %}\{% if ann = m.annotation(::GraphqlIyi::Dsl::Field) %}
+      h[\{{ ann[:name] || m.name.stringify.camelcase(lower: true) }}] = ::GraphqlIyi::Dsl::Encode.from(\{{ m.name }}) if ::GraphqlIyi::Dsl::Encode.given?(\{{ m.name }})
+    \{% end %}\{% end %}
+    ::Std::Json::Any.new(h)
+  end
+  end
+end
+
+pub macro graphql_input(name = nil, description = nil, one_of = false)
+  ::GraphqlIyi::Dsl.graphql_values_for({{ @type.name.split("::").last.id }}, {{ name || @type.name.stringify.split("::").last }})
+  def self.gql_describe(reg : ::GraphqlIyi::Dsl::Registry) : Nil
+    t = reg.open(::GraphqlIyi::Ast::TypeKind::InputObject, gql_name, {{ description }})
+    return if t.nil?
+    t.one_of = {{ one_of }}
+    \{% for m in @type.methods %}\{% if ann = m.annotation(::GraphqlIyi::Dsl::Field) %}
+      t.input_fields << ::GraphqlIyi::Schema::InputValueDef.new(\{{ ann[:name] || m.name.stringify.camelcase(lower: true) }}, reg.ref(\{{ m.return_type }})\{% if ann.named_args.keys.any? { |k| k.stringify == "default" } %}, reg.value(\{{ ann[:default] }})\{% end %}, description: \{{ ann[:description] }}, deprecated: \{{ ann[:deprecated] }})
+    \{% end %}\{% end %}
+  end
+end
+
+# The type writes `def self.parse(v : Any) : T | GraphQLError` and `def serialize : Any | GraphQLError`.
+pub macro graphql_scalar(name = nil, description = nil, specified_by = nil)
+  def self.gql_name : String
+    {{ name || @type.name.stringify.split("::").last }}
+  end
+  impl ::GraphqlIyi::Execution::ScalarType for {{ @type.name.split("::").last.id }}
+    def gql_output : ::Std::Json::Any | ::GraphqlIyi::Wire::GraphQLError
+      serialize
+    end
+  end
+  def self.gql_input(v : ::Std::Json::Any?) : {{ @type.name.split("::").last.id }} | ::GraphqlIyi::Wire::GraphQLError
+    v.nil? ? ::GraphqlIyi::Wire::GraphQLError.new("Expected " + gql_name + ".", "BAD_USER_INPUT") : parse(v)
+  end
+  def self.gql_describe(reg : ::GraphqlIyi::Dsl::Registry) : Nil
+    t = reg.open(::GraphqlIyi::Ast::TypeKind::Scalar, gql_name, {{ description }})
+    return if t.nil?
+    t.specified_by = {{ specified_by }}
+    t.check = ->(v : ::Std::Json::Any) {
+      r = parse(v)
+      r.is_a?(::GraphqlIyi::Wire::GraphQLError) ? r : v
+    }
+  end
+end
+
+# `authorize AppCtx do |ctx, user| ... end` answers an Access. The second block argument, when
+# taken, is the object, or nil when a filter asks about the type.
+pub macro authorize(context, &block)
+  def self.gql_access({{ block.args[0] }} : {{ context }}, {{ block.args.size > 1 ? block.args[1] : "gql_object".id }} : {{ @type.name.split("::").last.id }}?) : ::GraphqlIyi::Dsl::Access
+    {{ block.body }}
+  end
+  def self.gql_access_for(call : ::GraphqlIyi::Execution::Call, on : {{ @type.name.split("::").last.id }}?) : ::GraphqlIyi::Dsl::Access | ::GraphqlIyi::Wire::GraphQLError
+    c = call.context({{ context }})
+    c.is_a?(::GraphqlIyi::Wire::GraphQLError) ? c : gql_access(c, on)
+  end
+  impl ::GraphqlIyi::Execution::Guarded for {{ @type.name.split("::").last.id }}
+    def gql_guard(call : ::GraphqlIyi::Execution::Call) : ::GraphqlIyi::Wire::GraphQLError?
+      a = {{ @type.name.split("::").last.id }}.gql_access_for(call, self)
+      return a if a.is_a?(::GraphqlIyi::Wire::GraphQLError)
+      a.allows?(call.name) ? nil : ::GraphqlIyi::Wire::GraphQLError.new("Not allowed to read " + call.name + ".", "FORBIDDEN")
+    end
+  end
+end
+
+# What codegen's structs use: `field`s read from a response, or written into variables.
+pub macro graphql_data
+  ::GraphqlIyi::Dsl.graphql_values_for({{ @type.name.split("::").last.id }}, {{ @type.name.stringify.split("::").last }})
+end
+
+# ---- iyi values to variables ----
+pub trait Encodes
+  abstract def gql_encode : Any
+end
+
+pub struct Encode
+  def self.from(v : Nil) : Any
+    Any.new(nil)
+  end
+
+  def self.from(v : Bool) : Any
+    Any.new(v)
+  end
+
+  def self.from(v : Int32) : Any
+    Any.new(v.to_i64)
+  end
+
+  def self.from(v : Float64) : Any
+    Any.new(v)
+  end
+
+  def self.from(v : String) : Any
+    Any.new(v)
+  end
+
+  def self.from(v : ID) : Any
+    Any.new(v.value)
+  end
+
+  def self.from(v : Any) : Any
+    v
+  end
+
+  def self.from(v : Enum) : Any
+    Any.new(Names.enum_output(v))
+  end
+
+  def self.from(v : Array(T)) : Any forall T
+    Any.new(v.map { |x| Encode.from(x) })
+  end
+
+  def self.from(v : Maybe(T)) : Any forall T
+    Encode.from(v.value)
+  end
+
+  def self.from(v : Encodes) : Any
+    v.gql_encode
+  end
+
+  def self.from(v : ScalarType) : Any
+    o = v.gql_output
+    o.is_a?(Any) ? o : Any.new(nil)
+  end
+
+  def self.given?(v : Maybe(T)) : Bool forall T
+    v.given
+  end
+
+  def self.given?(v : T) : Bool forall T
+    true
+  end
+end

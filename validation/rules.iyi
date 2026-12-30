@@ -1,0 +1,10 @@
+module validation/rules
+
+import ast::{Document}
+import wire::{GraphQLError}
+import schema::{Schema}
+
+# Every rule for executable documents, in document order. Empty is valid.
+pub def check(schema : Schema, document : Document, max_errors : Int32 = 100) : Array(GraphQLError)
+  [] of GraphQLError
+end

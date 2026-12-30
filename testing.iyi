@@ -1,0 +1,31 @@
+module testing
+
+import std/json::{Any}
+import wire::{Service, Request, Payload, Context, NoContext, GraphQLError, Incremental, stream}
+
+pub class Answer
+  getter payloads : Array(Payload)
+
+  def initialize(@payloads : Array(Payload))
+  end
+
+  # The first payload as JSON text, the whole answer for a plain operation.
+  def json : String
+    @payloads.empty? ? "" : @payloads[0].to_any.to_json
+  end
+
+  def errors : Array(GraphQLError)
+    @payloads.empty? ? [] of GraphQLError : @payloads[0].errors
+  end
+end
+
+# Runs a document against a service with no transport. *take* stops a subscription after that many events.
+pub def run(service : Service, query : String, variables : Hash(String, Any) = {} of String => Any, context : Context = NoContext.new, incremental : Incremental = Incremental::Off, take : Int32 = 0) : Answer
+  got = [] of Payload
+  r = Request.new(query, variables: variables, context: context, incremental: incremental)
+  stream(service, r) do |p|
+    got << p
+    take == 0 || got.size < take
+  end
+  Answer.new(got)
+end

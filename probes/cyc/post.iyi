@@ -1,0 +1,10 @@
+module cyc/post
+import graphql/dsl::{graphql_type, field, Field}
+
+pub class Post
+  graphql_type
+  field title : String
+
+  def initialize(@title : String)
+  end
+end

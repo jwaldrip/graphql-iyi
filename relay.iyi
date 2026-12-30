@@ -1,0 +1,161 @@
+module relay
+
+import std/base64::{Base64}
+import std/json::{Any}
+import wire::{GraphQLError}
+import schema::{TypeRef, FieldDef}
+import ast::{TypeKind}
+import execution::{ObjectType, Call, ID}
+import dsl::{graphql_type, graphql_interface, field, Field, Registry, Page}
+
+pub trait Node : ObjectType
+  graphql_interface description: "An object with a globally unique ID."
+  @[Field]
+  abstract def id : ID
+end
+
+pub struct GlobalID
+  getter type : String
+  getter key : String
+
+  def initialize(@type : String, @key : String)
+  end
+
+  def self.decode(id : ID) : GlobalID | GraphQLError
+    text = Base64.decode?(id.value)
+    at = text.is_a?(String) ? text.index(":") : nil
+    return GraphQLError.new("Not a global ID.", "BAD_USER_INPUT") if !text.is_a?(String) || at.nil?
+    GlobalID.new(text[0, at], text[at + 1, text.size - at - 1])
+  end
+
+  def to_id : ID
+    ID.new(Base64.encode(@type + ":" + @key))
+  end
+end
+
+pub struct PageInfo
+  graphql_type
+  field has_next_page : Bool
+  field has_previous_page : Bool
+  field start_cursor : String?
+  field end_cursor : String?
+
+  def initialize(@has_next_page : Bool, @has_previous_page : Bool, @start_cursor : String?, @end_cursor : String?)
+  end
+end
+
+pub struct Edge(T)
+  getter node : T
+  getter cursor : String
+
+  def initialize(@node : T, @cursor : String)
+  end
+
+  def self.gql_name : String
+    T.gql_name + "Edge"
+  end
+
+  def self.gql_describe(reg : Registry) : Nil
+    if t = reg.open(TypeKind::Object, gql_name, nil)
+      t.fields << FieldDef.new("node", reg.ref(T).nullable)
+      t.fields << FieldDef.new("cursor", reg.ref(String))
+    end
+  end
+end
+
+impl ObjectType for Edge(T) forall T
+  def gql_type : String
+    Edge(T).gql_name
+  end
+
+  def gql_resolve(call : Call) : Nil
+    call.name == "node" ? call.complete(@node) : call.complete(@cursor)
+  end
+end
+
+pub class Connection(T)
+  getter edges : Array(Edge(T))
+  getter page_info : PageInfo
+
+  def initialize(@edges : Array(Edge(T)), @page_info : PageInfo)
+  end
+
+  # Relay's slicing algorithm over a list already in memory.
+  def self.of(items : Array(T), page : Page) : Connection(T)
+    edges = [] of Edge(T)
+    items.each_with_index { |x, i| edges << Edge(T).new(x, Base64.encode("cursor:#{i}")) }
+    from = 0
+    upto = edges.size
+    if a = page.after
+      edges.each_with_index { |e, i| from = i + 1 if e.cursor == a }
+    end
+    if b = page.before
+      edges.each_with_index { |e, i| upto = i if e.cursor == b }
+    end
+    lo = from
+    hi = upto
+    if n = page.first
+      hi = lo + n if lo + n < hi
+    end
+    if n = page.last
+      lo = hi - n if hi - n > lo
+    end
+    cut = lo < hi ? edges[lo, hi - lo] : [] of Edge(T)
+    Connection(T).new(cut, PageInfo.new(hi < edges.size, lo > 0, cut.empty? ? nil : cut[0].cursor, cut.empty? ? nil : cut[cut.size - 1].cursor))
+  end
+
+  def self.gql_name : String
+    T.gql_name + "Connection"
+  end
+
+  def self.gql_describe(reg : Registry) : Nil
+    if t = reg.open(TypeKind::Object, gql_name, nil)
+      t.fields << FieldDef.new("edges", reg.ref(Array(Edge(T))))
+      t.fields << FieldDef.new("nodes", reg.ref(Array(T)))
+      t.fields << FieldDef.new("pageInfo", reg.ref(PageInfo))
+    end
+  end
+end
+
+impl ObjectType for Connection(T) forall T
+  def gql_type : String
+    Connection(T).gql_name
+  end
+
+  def gql_resolve(call : Call) : Nil
+    case call.name
+    when "edges"    then call.complete(@edges)
+    when "nodes"    then call.complete(@edges.map { |e| e.node })
+    when "pageInfo" then call.complete(@page_info)
+    end
+  end
+end
+
+# `Query.node(id:)` and `Query.nodes(ids:)` over types that write
+# `def self.find(key : String, ctx : AppCtx) : T | GraphQLError | Nil`.
+# A type whose `find` answers a `Later` needs a hand-written `node` that maps it.
+pub macro node_field(context, *types)
+  @[::GraphqlIyi::Dsl::Field(description: "Fetches an object by its global ID.")]
+  def node(ctx : {{ context }}, id : ::GraphqlIyi::Execution::ID) : ::GraphqlIyi::Relay::Node | ::GraphqlIyi::Wire::GraphQLError | Nil
+    g = ::GraphqlIyi::Relay::GlobalID.decode(id)
+    return g if g.is_a?(::GraphqlIyi::Wire::GraphQLError)
+    {% for t in types %}
+      return {{ t }}.find(g.key, ctx) if g.type == {{ t }}.gql_name
+    {% end %}
+    nil
+  end
+  @[::GraphqlIyi::Dsl::Field(description: "Fetches objects by their global IDs, null where there is none.")]
+  def nodes(ctx : {{ context }}, ids : Array(::GraphqlIyi::Execution::ID)) : Array(::GraphqlIyi::Relay::Node | ::GraphqlIyi::Wire::GraphQLError | Nil)
+    found = [] of ::GraphqlIyi::Relay::Node | ::GraphqlIyi::Wire::GraphQLError | Nil
+    ids.each { |id| found << node(ctx, id); nil }
+    found
+  end
+end
+
+# `expose User, AppCtx, as: user, by: id : ID`: one field that finds one object.
+pub macro expose(type, context, as_name, by)
+  @[::GraphqlIyi::Dsl::Field]
+  def {{ as_name }}(ctx : {{ context }}, {{ by }}) : {{ type }} | ::GraphqlIyi::Wire::GraphQLError | Nil
+    {{ type }}.find({{ by.var }}.to_s, ctx)
+  end
+end

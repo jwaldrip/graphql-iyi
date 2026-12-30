@@ -1,0 +1,32 @@
+module encoding
+
+import std/json::{Any}
+import wire::{Payload, Incremental, GraphQLError, Location, PendingEntry, IncrementalEntry, CompletedEntry}
+
+# One response's payloads as wire objects. Stateful: Legacy names a fragment by path and label,
+# which only `pending` carries. Make one per response.
+pub class Encoder
+  def initialize(@format : Incremental)
+    @places = {} of String => PendingEntry
+  end
+
+  # Empty when the format has nothing to say for this payload.
+  def encode(payload : Payload) : Array(Any)
+    [payload.to_any]
+  end
+end
+
+# The way back, for client transports.
+pub class Decoder
+  def initialize(@format : Incremental)
+  end
+
+  def decode(value : Any) : Payload | GraphQLError
+    h = value.as_h?
+    return GraphQLError.new("not a GraphQL response", "BAD_RESPONSE") if h.nil?
+    p = Payload.new(h["data"]?, h.has_key?("data"))
+    n = h["hasNext"]?
+    p.has_next = n ? n.as_bool? : nil
+    p
+  end
+end

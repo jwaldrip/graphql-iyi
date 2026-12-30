@@ -1,0 +1,38 @@
+module ws
+
+import std/http
+import std/http::{Response}
+import std/json::{Any}
+import wire::{Service, Sink, Request, Payload, Context, GraphQLError, Incremental}
+
+pub struct WSOptions
+  getter init_timeout_ms : Int32
+  getter ping_ms : Int32
+  getter legacy : Bool
+  # A socket has no Accept header, so the server says which incremental shape `next` carries.
+  getter incremental : Incremental
+
+  def initialize(@init_timeout_ms : Int32 = 3000, @ping_ms : Int32 = 12000, @legacy : Bool = true, @incremental : Incremental = Incremental::V2)
+  end
+end
+
+# Upgrades and speaks graphql-transport-ws (and subscriptions-transport-ws when `legacy`). The
+# block makes the context from `connection_init`'s payload; an error closes 4403.
+pub def upgrade(service : Service, request : ::Std::Http::Request, options : WSOptions = WSOptions.new, &context : ::Std::Http::Request, Any? -> Context | GraphQLError) : Response
+  Response.new(501, "slice S", {"Content-Type" => "text/plain"})
+end
+
+# One socket, many operations. Its reader lives in *group*, so the connection ends with it.
+pub class WSTransport
+  def self.connect(group : IyiGroup, url : String, init : Any? = nil, headers : Hash(String, String) = {} of String => String) : WSTransport | GraphQLError
+    WSTransport.new
+  end
+
+  def close : Nil
+  end
+end
+
+impl Service for WSTransport
+  def call(request : Request, sink : Sink) : Nil
+  end
+end

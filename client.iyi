@@ -1,0 +1,126 @@
+module client
+
+import std/json::{Any}
+import wire::{Service, Request, Payload, GraphQLError, BlockSink}
+import dsl::{Coerce}
+
+pub class Result(D)
+  getter data : D?
+  getter errors : Array(GraphQLError)
+  getter has_next : Bool
+
+  def initialize(@data : D?, @errors : Array(GraphQLError), @has_next : Bool)
+  end
+end
+
+# Folds a response's payloads into one growing document.
+pub class Assembler
+  getter data : Any?
+  getter errors : Array(GraphQLError)
+
+  def initialize
+    @data = nil
+    @errors = [] of GraphQLError
+    @places = {} of String => Tuple(Array(Any), String?)
+  end
+
+  private def at(path : Array(Any)) : Any?
+    v = @data
+    path.each do |k|
+      break if v.nil?
+      if (h = v.as_h?) && (s = k.as_s?)
+        v = h[s]?
+      elsif (a = v.as_a?) && (i = k.as_i?)
+        v = a[i.to_i32]?
+      else
+        v = nil
+      end
+    end
+    v
+  end
+
+  private def mark(path : Array(Any), label : String?, on : Bool) : Nil
+    return if label.nil?
+    v = at(path)
+    h = v ? v.as_h? : nil
+    return if h.nil?
+    key = "__pending:" + label
+    on ? (h[key] = Any.new(true)) : h.delete(key)
+    nil
+  end
+
+  def add(p : Payload) : Nil
+    if p.has_data
+      @data = p.data
+    end
+    @errors.concat(p.errors)
+    p.incremental.each do |e|
+      @errors.concat(e.errors)
+      if place = @places[e.id]?
+        v = at(place[0] + e.sub_path)
+        if (items = e.items) && v && (a = v.as_a?)
+          a.concat(items)
+        elsif (d = e.data) && v && (h = v.as_h?) && (from = d.as_h?)
+          merge(h, from)
+        end
+      end
+    end
+    p.pending.each do |e|
+      @places[e.id] = {e.path, e.label}
+      mark(e.path, e.label, true)
+    end
+    p.completed.each do |e|
+      @errors.concat(e.errors)
+      if (place = @places[e.id]?) && e.errors.empty?
+        mark(place[0], place[1], false)
+      end
+    end
+  end
+
+  private def merge(to : Hash(String, Any), from : Hash(String, Any)) : Nil
+    from.each do |k, v|
+      old = to[k]?
+      if old && (a = old.as_h?) && (b = v.as_h?)
+        merge(a, b)
+      else
+        to[k] = v
+      end
+    end
+  end
+end
+
+pub class Client
+  def initialize(@service : Service)
+  end
+
+  # Every state of the response, as it grows; false from the block stops it.
+  def each(request : Request, d : D.class, &block : Result(D) -> Bool) : Nil forall D
+    all = Assembler.new
+    @service.call(request, BlockSink.new(->(p : Payload) {
+      all = Assembler.new if p.has_data
+      all.add(p)
+      block.call(decode(D, all, p.has_next == true))
+    }))
+  end
+
+  def call(request : Request, d : D.class) : Result(D) forall D
+    last = Result(D).new(nil, [GraphQLError.new("no response")], false)
+    each(request, D) { |r| last = r; true }
+    last
+  end
+
+  private def decode(d : D.class, all : Assembler, more : Bool) : Result(D) forall D
+    v = all.data
+    return Result(D).new(nil, all.errors, more) if v.nil? || v.raw.nil?
+    x = Coerce.to(D, v)
+    x.is_a?(GraphQLError) ? Result(D).new(nil, all.errors + [x], more) : Result(D).new(x, all.errors, more)
+  end
+end
+
+# A deferred fragment's fields: nil until they arrive.
+pub def deferred(t : T.class, v : Any, label : String) : T? forall T
+  h = v.as_h?
+  return nil if h.nil? || h.has_key?("__pending:" + label)
+  x = Coerce.to(T, v)
+  x.is_a?(GraphQLError) ? nil : x
+end

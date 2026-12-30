@@ -1,0 +1,4 @@
+module graphql_iyi
+
+# Import what you use: `graphql/dsl`, `graphql/engine`, `graphql/http`, `graphql/client`.
+# iyi 0.22.0 cannot import a hyphenated package root, so nothing is declared here.

@@ -1,0 +1,212 @@
+@[Unsafe("Schema is trusted Share: it is built by one owner and never written after build")]
+module schema
+
+pub import std/json
+import std/json::{Any}
+import ast::{TypeKind, Value, Directive, BooleanValue, IntValue, StringValue}
+import wire::{GraphQLError}
+
+pub enum Wrap
+  Named
+  List
+  NonNull
+end
+
+pub class TypeRef
+  getter wrap : Wrap
+  getter name : String # the named type at the bottom
+  getter of : TypeRef? # nil when wrap is Named
+
+  def initialize(@wrap : Wrap, @name : String, @of : TypeRef? = nil)
+  end
+
+  def self.named(name : String) : TypeRef
+    TypeRef.new(Wrap::Named, name)
+  end
+
+  def list : TypeRef
+    TypeRef.new(Wrap::List, @name, self)
+  end
+
+  def non_null : TypeRef
+    @wrap.non_null? ? self : TypeRef.new(Wrap::NonNull, @name, self)
+  end
+
+  # Without an outer non-null.
+  def nullable : TypeRef
+    o = @of
+    @wrap.non_null? && o ? o : self
+  end
+
+  def non_null? : Bool
+    @wrap.non_null?
+  end
+
+  def list? : Bool
+    nullable.wrap.list?
+  end
+
+  # The item type of a list, looking through an outer non-null.
+  def item : TypeRef
+    nullable.of || self
+  end
+
+  def to_s : String
+    o = @of
+    return @name if o.nil?
+    @wrap.list? ? "[" + o.to_s + "]" : o.to_s + "!"
+  end
+end
+
+pub class InputValueDef
+  getter name : String
+  getter type : TypeRef
+  getter default : Value?
+  getter description : String?
+  getter deprecated : String?
+  getter directives : Array(Directive)
+
+  def initialize(@name : String, @type : TypeRef, @default : Value? = nil, @description : String? = nil, @deprecated : String? = nil, @directives : Array(Directive) = [] of Directive)
+  end
+end
+
+pub class FieldDef
+  getter name : String
+  getter type : TypeRef
+  getter args : Array(InputValueDef)
+  getter description : String?
+  getter deprecated : String?
+  getter directives : Array(Directive)
+  getter complexity : Int32?
+
+  def initialize(@name : String, @type : TypeRef, @args : Array(InputValueDef) = [] of InputValueDef, @description : String? = nil, @deprecated : String? = nil, @directives : Array(Directive) = [] of Directive, @complexity : Int32? = nil)
+  end
+end
+
+pub class EnumValueDef
+  getter name : String
+  getter description : String?
+  getter deprecated : String?
+  getter directives : Array(Directive)
+
+  def initialize(@name : String, @description : String? = nil, @deprecated : String? = nil, @directives : Array(Directive) = [] of Directive)
+  end
+end
+
+# A scalar's input check: the value to hand on, or what is wrong with it.
+pub alias ScalarCheck = Proc(Any, Any | GraphQLError)
+
+pub class TypeDef
+  getter kind : TypeKind
+  getter name : String
+  property description : String?
+  getter fields : Array(FieldDef)
+  getter input_fields : Array(InputValueDef)
+  getter interfaces : Array(String)
+  getter members : Array(String)
+  getter values : Array(EnumValueDef)
+  property specified_by : String?
+  property one_of : Bool
+  property check : ScalarCheck?
+  property directives : Array(Directive)
+
+  def initialize(@kind : TypeKind, @name : String, @description : String? = nil)
+    @fields = [] of FieldDef
+    @input_fields = [] of InputValueDef
+    @interfaces = [] of String
+    @members = [] of String
+    @values = [] of EnumValueDef
+    @one_of = false
+    @directives = [] of Directive
+  end
+
+  def field?(name : String) : FieldDef?
+    @fields.find { |f| f.name == name }
+  end
+end
+
+pub class DirectiveDef
+  getter name : String
+  getter args : Array(InputValueDef)
+  getter locations : Array(String)
+  getter repeatable : Bool
+  getter description : String?
+  getter deprecated : String?
+
+  def initialize(@name : String, @args : Array(InputValueDef), @locations : Array(String), @repeatable : Bool = false, @description : String? = nil, @deprecated : String? = nil)
+  end
+end
+
+# Trusted: built by one owner, frozen by `Engine.build` / `Sdl.build`, read by many.
+@[Share]
+pub class Schema
+  property description : String?
+  property query : String
+  property mutation : String?
+  property subscription : String?
+  getter types : Hash(String, TypeDef)
+  getter directives : Hash(String, DirectiveDef)
+
+  def initialize(@query : String, @mutation : String? = nil, @subscription : String? = nil)
+    @types = {} of String => TypeDef
+    @directives = {} of String => DirectiveDef
+  end
+
+  # The five scalars and the seven directives every schema has.
+  def add_builtins : Nil
+    ["Int", "Float", "String", "Boolean", "ID"].each do |n|
+      @types[n] = TypeDef.new(TypeKind::Scalar, n) unless @types.has_key?(n)
+      nil
+    end
+    yes = [BooleanValue.new(true)] of Value
+    zero = [IntValue.new("0")] of Value
+    reason = [StringValue.new("No longer supported")] of Value
+    flag = TypeRef.named("Boolean").non_null
+    text = TypeRef.named("String")
+    on_use = ["FIELD", "FRAGMENT_SPREAD", "INLINE_FRAGMENT"]
+    add_directive DirectiveDef.new("skip", [InputValueDef.new("if", flag)], on_use)
+    add_directive DirectiveDef.new("include", [InputValueDef.new("if", flag)], on_use)
+    add_directive DirectiveDef.new("defer", [InputValueDef.new("if", flag, yes[0]), InputValueDef.new("label", text)], ["FRAGMENT_SPREAD", "INLINE_FRAGMENT"])
+    add_directive DirectiveDef.new("stream", [InputValueDef.new("if", flag, yes[0]), InputValueDef.new("label", text), InputValueDef.new("initialCount", TypeRef.named("Int").non_null, zero[0])], ["FIELD"])
+    add_directive DirectiveDef.new("deprecated", [InputValueDef.new("reason", text.non_null, reason[0])], ["FIELD_DEFINITION", "ARGUMENT_DEFINITION", "INPUT_FIELD_DEFINITION", "ENUM_VALUE", "DIRECTIVE_DEFINITION"])
+    add_directive DirectiveDef.new("specifiedBy", [InputValueDef.new("url", text.non_null)], ["SCALAR"])
+    add_directive DirectiveDef.new("oneOf", [] of InputValueDef, ["INPUT_OBJECT"])
+  end
+
+  def add_directive(d : DirectiveDef) : Nil
+    @directives[d.name] = d
+  end
+
+  def type?(name : String) : TypeDef?
+    @types[name]?
+  end
+
+  # A field as a selection sees it, `__typename`, `__schema` and `__type` included.
+  def field_on(type : String, name : String) : FieldDef?
+    if name == "__typename"
+      return FieldDef.new(name, TypeRef.named("String").non_null)
+    end
+    if type == @query && name == "__schema"
+      return FieldDef.new(name, TypeRef.named("__Schema").non_null)
+    end
+    if type == @query && name == "__type"
+      return FieldDef.new(name, TypeRef.named("__Type"), [InputValueDef.new("name", TypeRef.named("String").non_null)])
+    end
+    t = @types[type]?
+    t ? t.field?(name) : nil
+  end
+
+  # Object type names an abstract type can be; the name itself for an object.
+  def possible(name : String) : Array(String)
+    t = @types[name]?
+    return [] of String if t.nil?
+    case t.kind
+    when TypeKind::Union
+      t.members
+    when TypeKind::Interface
+      @types.values.select { |o| o.kind.object? && o.interfaces.includes?(name) }.map { |o| o.name }
+    else
+      [name]
+    end
+  end
+end

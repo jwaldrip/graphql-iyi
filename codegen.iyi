@@ -1,0 +1,40 @@
+module codegen
+
+import wire::{GraphQLError}
+import schema::{Schema}
+import ast::{Document}
+
+pub class Config
+  # What each custom scalar is in iyi: `"Date" => "Day"`, and the module that has it: `"Day" => "app/day"`.
+  getter scalars : Hash(String, String)
+  getter imports : Hash(String, String)
+  getter module_path : String
+  getter alias_path : String
+  getter strict_scalars : Bool
+
+  def initialize(@module_path : String, @alias_path : String = "graphql", @scalars : Hash(String, String) = {} of String => String, @imports : Hash(String, String) = {} of String => String, @strict_scalars : Bool = false)
+  end
+end
+
+pub struct SourceFile
+  getter path : String
+  getter text : String
+
+  def initialize(@path : String, @text : String)
+  end
+end
+
+# Typed operations. Pure: same input, same text.
+pub def client(schema : Schema, documents : Document, config : Config) : Array(SourceFile) | Array(GraphQLError)
+  [] of SourceFile
+end
+
+# Resolver stubs for a schema: one module, since types may name each other.
+pub def server(schema : Schema, config : Config) : Array(SourceFile) | Array(GraphQLError)
+  [] of SourceFile
+end
+
+# `client|server|sdl|manifest --schema FILE|URL --documents GLOB --out PATH [--scalar A=B:module] [--check]`
+pub def run_cli(args : Array(String)) : Int32
+  2
+end

@@ -1,0 +1,151 @@
+module doc
+import graphql/dsl::*
+import graphql/execution::{ObjectType, ID, Loader, Later, Call, Source, Values}
+import graphql/wire::{Context, GraphQLError, Hooks}
+import graphql/relay::{Node, GlobalID, Connection, node_field, expose}
+import graphql/validation/limits::{Limits}
+import graphql/pubsub::{PubSub}
+import graphql/http/options::{HTTPOptions}
+import graphql/engine
+import graphql/http
+import graphql/ws
+import std/http::{Server, Response}
+import std/http
+import std/socket::{IyiSocket}
+import std/json::{Any}
+
+class AppCtx
+  getter admin : Bool
+  getter viewer : User?
+  getter users : Loader(String, User)
+
+  def initialize(@viewer : User?, @admin : Bool)
+    @users = Loader(String, User).new { |keys| h = {} of String => User; keys.each { |k| h[k] = User.new(k, Role::Admin); nil }; h }
+  end
+
+  def self.from(r : ::Std::Http::Request) : AppCtx
+    AppCtx.new(nil, false)
+  end
+
+  def posts_of(key : String) : Array(Post)
+    [Post.new("p1", "Hello")]
+  end
+end
+
+impl Context for AppCtx
+  def hooks : Array(Hooks)
+    [Trace.new] of Hooks
+  end
+end
+
+class Trace
+end
+
+impl Hooks for Trace
+end
+
+enum Role
+  Admin
+  PendingApproval
+end
+
+class Post
+  graphql_type implements: [Node]
+  field title : String
+
+  def initialize(@key : String, @title : String)
+  end
+
+  def self.find(key : String, ctx : AppCtx) : Post?
+    Post.new(key, "found")
+  end
+end
+
+impl Node for Post
+  @[Field]
+  def id : ID
+    GlobalID.new("Post", @key).to_id
+  end
+end
+
+class User
+  graphql_type "User", implements: [Node], description: "A person"
+  authorize AppCtx do |ctx, user|
+    ctx.admin ? Access.all : Access.only("id", "nickName")
+  end
+  field nick_name : String?, description: "Shown on posts"
+  field role : Role
+
+  def initialize(@key : String, @role : Role, @nick_name : String? = nil)
+  end
+
+  def self.find(key : String, ctx : AppCtx) : User?
+    User.new(key, Role::Admin)
+  end
+
+  @[Field(description: "Newest first", complexity: 5)]
+  def posts(ctx : AppCtx, page : Page, role : Role? = nil) : Connection(Post)
+    Connection(Post).of(ctx.posts_of(@key), page)
+  end
+
+  @[Field]
+  def manager(ctx : AppCtx) : Later(User?)
+    ctx.users.load(@key)
+  end
+
+  @[Field]
+  def score(info : Call) : Later(Int32)
+    key = @key
+    info.async { key.size }
+  end
+end
+
+impl Node for User
+  @[Field]
+  def id : ID
+    GlobalID.new("User", @key).to_id
+  end
+end
+
+struct PostAdded
+  graphql_type
+  field title : String
+
+  def initialize(@title : String)
+  end
+end
+
+class Query
+  graphql_type
+  node_field AppCtx, User, Post
+  expose User, AppCtx, user, id : ID
+  @[Field]
+  def me(ctx : AppCtx) : User?
+    ctx.viewer
+  end
+end
+
+class Subscription
+  graphql_type
+
+  def initialize(@bus : PubSub(PostAdded))
+  end
+
+  @[Field]
+  def post_added(topic : String) : Source(PostAdded)
+    @bus.subscribe(topic)
+  end
+end
+
+OPTIONS = HTTPOptions.new(origins: ["https://app.example"])
+engine = GraphqlIyi::Engine.build(query: Query.new, subscription: Subscription.new(PubSub(PostAdded).new), limits: Limits.new(max_depth: 12, max_complexity: 1000))
+engine.schema.types.each { |n, t| puts "#{n} #{t.fields.map { |f| "#{f.name}(#{f.args.map { |a| a.name }.join(",")}): #{f.type}" }}"; nil }
+if Program.args.size > 0
+  Server.serve(IyiSocket.listen("0.0.0.0", 4000)) do |request|
+    case request.path
+    when "/graphql" then GraphqlIyi::Http.answer(engine, request, OPTIONS) { |r| AppCtx.from(r) }
+    when "/ws"      then GraphqlIyi::Ws.upgrade(engine, request) { |r, init| AppCtx.from(r) }
+    else                 Response.new(404, "")
+    end
+  end
+end

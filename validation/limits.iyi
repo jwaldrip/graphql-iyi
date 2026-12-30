@@ -1,0 +1,23 @@
+module validation/limits
+
+import std/json::{Any}
+import ast::{Document, OperationDefinition}
+import wire::{GraphQLError}
+import schema::{Schema}
+
+# What an operation may cost. 0 is no limit.
+pub struct Limits
+  getter max_tokens : Int32
+  getter max_depth : Int32
+  getter max_complexity : Int32
+  getter max_aliases : Int32
+  getter introspection : Bool
+
+  def initialize(@max_tokens : Int32 = 15000, @max_depth : Int32 = 0, @max_complexity : Int32 = 0, @max_aliases : Int32 = 0, @introspection : Bool = true)
+  end
+end
+
+# Runs after variables are coerced and before any resolver, since a cost may depend on them.
+pub def check(schema : Schema, document : Document, operation : OperationDefinition, variables : Hash(String, Any), limits : Limits) : Array(GraphQLError)
+  [] of GraphQLError
+end

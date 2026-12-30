@@ -1,0 +1,54 @@
+module coercion
+
+import std/json::{Any}
+import std/text
+import ast::*
+import wire::{GraphQLError}
+import schema::{Schema, TypeRef, InputValueDef}
+
+# CoerceVariableValues. A variable that was not given and has no default is an absent key.
+pub def variables(schema : Schema, operation : OperationDefinition, raw : Hash(String, Any)) : Hash(String, Any) | Array(GraphQLError)
+  raw
+end
+
+# CoerceArgumentValues. An argument that was not given and has no default is an absent key.
+pub def arguments(schema : Schema, defs : Array(InputValueDef), nodes : Array(Argument), variables : Hash(String, Any)) : Hash(String, Any) | GraphQLError
+  args = {} of String => Any
+  defs.each do |a|
+    node = nodes.find { |x| x.name == a.name }
+    x = node ? literal(node.value, variables) : nil
+    if x.nil? && (dv = a.default)
+      x = literal(dv, variables)
+    end
+    args[a.name] = x unless x.nil?
+    nil
+  end
+  args
+end
+
+# A JSON value for an input position.
+pub def input(schema : Schema, type : TypeRef, value : Any) : Any | GraphQLError
+  value
+end
+
+# A literal as JSON, without its type: nil when it is a variable that was not given.
+pub def literal(v : Value, variables : Hash(String, Any)) : Any?
+  case v
+  when Variable     then variables[v.name]?
+  when IntValue     then (i = v.raw.to_i64?) ? Any.new(i) : Any.new(v.raw.to_f? || 0.0)
+  when FloatValue   then Any.new(v.raw.to_f? || 0.0)
+  when StringValue  then Any.new(v.value)
+  when BooleanValue then Any.new(v.value)
+  when NullValue    then Any.new(nil)
+  when EnumValue    then Any.new(v.name)
+  when ListValue    then Any.new(v.items.map { |x| literal(x, variables) || Any.new(nil) })
+  when ObjectValue
+    h = {} of String => Any
+    v.fields.each do |f|
+      x = literal(f.value, variables)
+      h[f.name] = x unless x.nil?
+      nil
+    end
+    Any.new(h)
+  end
+end

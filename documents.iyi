@@ -1,0 +1,102 @@
+module documents
+
+import std/mutex::{Mutex}
+import std/json::{Any}
+import std/digest::{SHA256}
+import wire::{Service, Shape, Sink, Request, Payload, GraphQLError}
+
+# A layer is a Service that holds a Service. Generic in what it holds, so it is Share when that is.
+
+# Automatic persisted queries, Apollo's `extensions.persistedQuery`.
+pub class PersistedQueries(S)
+  def initialize(@inner : S, @capacity : Int32 = 1000)
+    @held = Mutex(Hash(String, String)).new { {} of String => String }
+  end
+
+  def held(hash : String) : String?
+    r = @held.get { |h| h[hash]? }
+    r.is_a?(String) ? r : nil
+  end
+
+  def hold(hash : String, query : String) : Nil
+    @held.lock do |h|
+      h.delete(h.keys[0]) if h.size >= @capacity
+      h[hash] = query
+      nil
+    end
+    nil
+  end
+end
+
+impl Service for PersistedQueries(S) forall S
+  # Puts the held text on the request; what is wrong with it otherwise. Safe to call twice.
+  def resolve(request : Request) : GraphQLError?
+    p = request.extensions["persistedQuery"]?
+    h = p ? p.as_h? : nil
+    hash = h && (x = h["sha256Hash"]?) ? x.as_s? : nil
+    return nil if hash.nil?
+    query = request.query
+    if query.nil?
+      known = held(hash)
+      return GraphQLError.new("PersistedQueryNotFound", "PERSISTED_QUERY_NOT_FOUND") if known.nil?
+      request.query = known
+    elsif SHA256.hexdigest(query) != hash
+      return GraphQLError.new("provided sha does not match query", "BAD_REQUEST")
+    else
+      hold(hash, query)
+    end
+    nil
+  end
+
+  def shape(request : Request) : Shape
+    resolve(request) ? Shape::Single : @inner.shape(request)
+  end
+
+  def call(request : Request, sink : Sink) : Nil
+    if no = resolve(request)
+      sink.push(Payload.new(errors: [no]))
+      return
+    end
+    @inner.call(request, sink)
+  end
+end
+
+# Only documents from a manifest run. The id is `documentId`, `doc_id`, `id`, or an APQ hash.
+pub class TrustedDocuments(S)
+  def initialize(@inner : S, manifest : Hash(String, String), @only : Bool = true)
+    @manifest = Mutex(Hash(String, String)).new { {} of String => String }
+    # Entry by entry: a lock's block may not capture the hash itself.
+    held = @manifest
+    manifest.each do |id, text|
+      held.lock { |h| h[id] = text; nil }
+      nil
+    end
+  end
+end
+
+impl Service for TrustedDocuments(S) forall S
+  def resolve(request : Request) : GraphQLError?
+    if id = request.document_id
+      r = @manifest.get { |h| h[id]? }
+      if r.is_a?(String)
+        request.query = r
+        return nil
+      end
+    elsif !@only
+      return nil
+    end
+    GraphQLError.new("This document is not in the trusted set.", "PERSISTED_QUERY_NOT_FOUND")
+  end
+
+  def shape(request : Request) : Shape
+    resolve(request) ? Shape::Single : @inner.shape(request)
+  end
+
+  def call(request : Request, sink : Sink) : Nil
+    if no = resolve(request)
+      sink.push(Payload.new(errors: [no]))
+      return
+    end
+    @inner.call(request, sink)
+  end
+end

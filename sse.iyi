@@ -1,0 +1,30 @@
+module sse
+
+import std/http
+import std/http::{Response}
+import wire::{Service, Sink, Request, Context}
+
+# graphql-sse, distinct connections: the request's own response is the event stream.
+pub def answer(service : Service, request : ::Std::Http::Request, &context : ::Std::Http::Request -> Context) : Response
+  Response.new(501, "slice S", {"Content-Type" => "text/plain"})
+end
+
+# graphql-sse, single connection: the reservations a server holds. Share; one per process.
+pub class Streams
+  def initialize(@capacity : Int32 = 10000)
+  end
+
+  def answer(service : Service, request : ::Std::Http::Request, &context : ::Std::Http::Request -> Context) : Response
+    Response.new(501, "slice S", {"Content-Type" => "text/plain"})
+  end
+end
+
+pub class SSETransport
+  def initialize(@url : String, @headers : Hash(String, String) = {} of String => String)
+  end
+end
+
+impl Service for SSETransport
+  def call(request : Request, sink : Sink) : Nil
+  end
+end

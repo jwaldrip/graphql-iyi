@@ -1,0 +1,57 @@
+module pubsub
+
+import std/mutex::{Mutex}
+import std/list::{List}
+import execution::{Source}
+
+# In-process fan-out by topic. One value serves every worker, so T must be `Share`.
+# A subscriber *capacity* events behind is dropped: its Source ends.
+pub class PubSub(T)
+  def initialize(@capacity : Int32 = 64)
+    @topics = Mutex(Hash(String, List(Channel(T)))).new { {} of String => List(Channel(T)) }
+  end
+
+  def subscribe(topic : String) : Source(T)
+    c = Channel(T).new(@capacity)
+    @topics.lock do |t|
+      held = t[topic]?
+      t[topic] = held ? held.appended(c) : List(Channel(T)).new([c])
+      nil
+    end
+    Source(T).new(c) { drop(topic, c) }
+  end
+
+  # How many subscribers were handed the value.
+  def publish(topic : String, value : T) : Int32
+    to = @topics.get { |t| t[topic]? }
+    return 0 unless to.is_a?(List(Channel(T)))
+    sent = 0
+    to.each do |c|
+      if c.send_ready?
+        sent += 1 if c.send(value).nil?
+      else
+        c.close
+        drop(topic, c)
+      end
+      nil
+    end
+    sent
+  end
+
+  def subscribers(topic : String) : Int32
+    n = @topics.get { |t| (l = t[topic]?) ? l.size : 0 }
+    n.is_a?(Int32) ? n : 0
+  end
+
+  def drop(topic : String, c : Channel(T)) : Nil
+    @topics.lock do |t|
+      if held = t[topic]?
+        left = [] of Channel(T)
+        held.each { |x| left << x unless x.object_id == c.object_id; nil }
+        left.empty? ? t.delete(topic) : (t[topic] = List(Channel(T)).new(left))
+      end
+      nil
+    end
+    nil
+  end
+end

@@ -1,0 +1,28 @@
+module http
+
+import std/http
+import std/http::{Response}
+import http/options::{HTTPOptions}
+import wire::{Service, Sink, Request, Payload, Context, GraphQLError}
+
+# Answers one HTTP request: preflight, GET, POST, batch, upload, incremental and subscription streams.
+pub def answer(service : Service, request : ::Std::Http::Request, options : HTTPOptions = HTTPOptions.new, &context : ::Std::Http::Request -> Context | Response) : Response
+  c = context.call(request)
+  return c if c.is_a?(Response)
+  Response.new(501, "slice H", {"Content-Type" => "text/plain"})
+end
+
+# A server somewhere else, as a Service.
+pub class HTTPTransport
+  getter url : String
+
+  def initialize(@url : String, @headers : Hash(String, String) = {} of String => String, @persisted : Bool = false, @use_get : Bool = false, @timeout_ms : Int32 = 0)
+  end
+end
+
+impl Service for HTTPTransport
+  def call(request : Request, sink : Sink) : Nil
+    sink.push(Payload.new(errors: [GraphQLError.new("slice H", "NETWORK_ERROR")]))
+    nil
+  end
+end

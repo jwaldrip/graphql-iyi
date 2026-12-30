@@ -1,0 +1,33 @@
+module layers
+
+import graphql/dsl::*
+import graphql/engine
+import graphql/documents::{PersistedQueries, TrustedDocuments}
+import graphql/wire::{Request, Payload, Service, stream}
+import std/digest::{SHA256}
+import std/json::{JSON, Any}
+
+class Query
+  graphql_type
+  @[Field]
+  def hi : String
+    "x"
+  end
+end
+
+def say(s : Service, r : Request) : Nil
+  puts s.shape(r)
+  stream(s, r) { |p| puts p.to_any.to_json; true }
+end
+
+e = GraphqlIyi::Engine.build(query: Query.new)
+apq = PersistedQueries(typeof(e)).new(e)
+hash = SHA256.hexdigest("{ hi }")
+ext = {"persistedQuery" => JSON.parse(%({"version":1,"sha256Hash":"#{hash}"}))}
+say apq, Request.new(nil, extensions: ext)
+say apq, Request.new("{ other }", extensions: ext)
+say apq, Request.new("{ hi }", extensions: ext)
+say apq, Request.new(nil, extensions: ext)
+trusted = TrustedDocuments(typeof(apq)).new(apq, {"q1" => "{ hi }"})
+say trusted, Request.new("{ hi }")
+say trusted, Request.new(document_id: "q1")

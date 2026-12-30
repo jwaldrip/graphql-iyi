@@ -1,0 +1,91 @@
+module ex
+import graphql/ast::*
+import graphql/wire::{Payload, GraphQLError, Request, stream, Incremental, BlockSink}
+import graphql/schema::{Schema, TypeRef, TypeDef, FieldDef, InputValueDef}
+import graphql/execution::{Exec, Call, ObjectType, Later, Loader, ID}
+
+class Person
+  def initialize(@n : Int32, @l : Loader(Int32, String))
+  end
+end
+
+impl ObjectType for Person
+  def gql_type : String
+    "Person"
+  end
+
+  def gql_resolve(call : Call) : Nil
+    case call.name
+    when "id"   then call.complete(@n)
+    when "name" then call.complete(@l.load(@n))
+    when "bad"  then call.complete(GraphQLError.new("boom"))
+    when "boom"
+      call.complete(call.async { x = [1]; x[7] })
+    when "slow"
+      n = @n
+      call.complete(call.async { sleep(60); "slow#{n}" })
+    when "friends"
+      l = @l
+      call.complete([Person.new(2, l), Person.new(3, l), Person.new(4, l)])
+    when "self" then call.complete(self)
+    end
+  end
+end
+
+class Query
+  def initialize(@l : Loader(Int32, String))
+  end
+end
+
+impl ObjectType for Query
+  def gql_type : String
+    "Query"
+  end
+
+  def gql_resolve(call : Call) : Nil
+    call.complete(Person.new(1, @l))
+  end
+end
+
+s = Schema.new("Query")
+q = TypeDef.new(TypeKind::Object, "Query")
+q.fields << FieldDef.new("person", TypeRef.named("Person"))
+s.types["Query"] = q
+pt = TypeDef.new(TypeKind::Object, "Person")
+{"id" => TypeRef.named("Int").non_null, "name" => TypeRef.named("String"), "bad" => TypeRef.named("String").non_null, "boom" => TypeRef.named("Int"), "slow" => TypeRef.named("String"), "friends" => TypeRef.named("Person").non_null.list.non_null, "self" => TypeRef.named("Person")}.each { |k, t| pt.fields << FieldDef.new(k, t) }
+s.types["Person"] = pt
+
+def f(name : String, sels : Array(Selection) = [] of Selection, dirs : Array(Directive) = [] of Directive) : Selection
+  x = [Field.new(name, nil, [] of Argument, dirs, sels)] of Selection
+  x[0]
+end
+
+def dfr(label : String, sels : Array(Selection)) : Selection
+  x = [InlineFragment.new(nil, [Directive.new("defer", [Argument.new("label", StringValue.new(label))] of Argument)] of Directive, sels)] of Selection
+  x[0]
+end
+
+def go(s : Schema, title : String, inc : Incremental, sels : Array(Selection)) : Nil
+  puts "## #{title}"
+  op = OperationDefinition.new(OperationKind::Query, nil, [] of VariableDefinition, [] of Directive, sels)
+  defs = [op] of Definition
+  batches = [] of Int32
+  l = Loader(Int32, String).new { |ks| batches << ks.size; h = {} of Int32 => String; ks.each { |k| h[k] = "p#{k}" }; h }
+  req = Request.new(incremental: inc)
+  Exec.new(s, Document.new(defs), req, {} of String => Std::Json::Any).run(Query.new(l), op, BlockSink.new(->(p : Payload) { puts p.to_any.to_json; true }))
+  puts "batches #{batches}"
+end
+
+ns = [] of Selection
+go s, "loader", Incremental::Off, [f("person", [f("id"), f("name"), f("friends", [f("name")])])]
+go s, "null bubbling and a panic", Incremental::Off, [f("person", [f("id"), f("boom"), f("self", [f("bad")]), f("friends", [f("id")])])]
+go s, "bubble through a list", Incremental::Off, [f("person", [f("id"), f("friends", [f("bad")])])]
+go s, "legacy, before encoding", Incremental::Legacy, [f("person", [f("id"), dfr("a", [f("id"), f("slow")]), dfr("b", [f("name")])])]
+go s, "defer failing", Incremental::V2, [f("person", [f("id"), dfr("a", [f("bad")])])]
+st = [Directive.new("stream", [Argument.new("initialCount", IntValue.new("1"))] of Argument)] of Directive
+go s, "shared nested", Incremental::V2, [f("person", [f("id"), dfr("a", [f("slow"), f("self", [f("name"), f("id")])]), dfr("b", [f("self", [f("name")])])])]
+go s, "shared nested rev", Incremental::V2, [f("person", [f("id"), dfr("b", [f("self", [f("name")])]), dfr("a", [f("slow"), f("self", [f("name"), f("id")])])])]
+go s, "stream in defer", Incremental::V2, [f("person", [dfr("a", [f("slow"), f("friends", [f("id")], st)])])]
+go s, "defer in stream", Incremental::V2, [f("person", [f("friends", [f("id"), dfr("d", [f("slow")])], st)])]
+go s, "defer nulled parent", Incremental::V2, [f("person", [f("bad"), dfr("a", [f("slow")])])]
+go s, "defer already sent", Incremental::V2, [f("person", [f("id"), dfr("a", [f("id")])])]

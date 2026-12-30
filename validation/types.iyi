@@ -1,0 +1,9 @@
+module validation/types
+
+import wire::{GraphQLError}
+import schema::{Schema}
+
+# The type system's own rules (spec section 3), over any Schema: built from iyi types or from SDL.
+pub def check(schema : Schema) : Array(GraphQLError)
+  [] of GraphQLError
+end

@@ -1,0 +1,27 @@
+module sdl
+
+import std/json::{Any}
+import ast::{Document}
+import wire::{GraphQLError}
+import schema::{Schema}
+
+# A Schema from type definitions and extensions, checked by `Validation.check_schema`.
+pub def build(document : Document) : Schema | Array(GraphQLError)
+  Schema.new("Query")
+end
+
+pub def parse(source : String) : Schema | Array(GraphQLError)
+  Schema.new("Query")
+end
+
+# Definition order, or by name when *sorted*. Built-in scalars and directives are left out.
+pub def print(schema : Schema, sorted : Bool = false) : String
+  ""
+end
+
+# A Schema from an introspection result's `data`, and the query that asks for one.
+pub def from_introspection(data : Any) : Schema | Array(GraphQLError)
+  Schema.new("Query")
+end
+
+INTROSPECTION_QUERY = "query IntrospectionQuery { __schema { queryType { name } } }"

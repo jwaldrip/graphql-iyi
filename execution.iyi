@@ -1,0 +1,1034 @@
+module execution
+
+pub import std/json
+import std/json::{Any}
+import ast::*
+import wire::{GraphQLError, Location, Request, Payload, Sink, Incremental, PendingEntry, IncrementalEntry, CompletedEntry, Context}
+import schema::{Schema, TypeRef, FieldDef}
+import coercion
+
+# ---- what resolvers may return ------------------------------------------
+
+pub trait Settles
+  abstract def fire : Nil
+end
+
+pub trait Batcher
+  abstract def flush(exec : Exec) : Nil
+end
+
+pub struct Unset
+end
+
+# A value that arrives after the resolver returned.
+pub class Later(T)
+  getter batcher : Batcher?
+  getter failure : String?
+  @slot : T | Unset
+  @waiters : Array(Proc(Nil))
+
+  def initialize(@batcher : Batcher? = nil)
+    @slot = Unset.new
+    @waiters = [] of Proc(Nil)
+    @failure = nil
+  end
+
+  def fill(v : T) : Nil
+    @slot = v
+  end
+
+  def fail(text : String) : Nil
+    @failure = text
+  end
+
+  def settled? : Bool
+    !@slot.is_a?(Unset) || !@failure.nil?
+  end
+
+  def value? : T | Unset
+    @slot
+  end
+
+  def on_settle(&block : -> Nil) : Nil
+    settled? ? block.call : (@waiters << block)
+    nil
+  end
+
+  def map(&block : T -> U) : Later(U) forall U
+    r = Later(U).new(@batcher)
+    on_settle do
+      v = @slot
+      if v.is_a?(Unset)
+        r.fail(@failure || "never settled")
+      else
+        r.fill(block.call(v))
+      end
+      r.fire
+    end
+    r
+  end
+end
+
+impl Settles for Later(T) forall T
+  def fire : Nil
+    w = @waiters
+    @waiters = [] of Proc(Nil)
+    w.each { |p| p.call }
+  end
+end
+
+# Batches and caches by key for one request. Make one per context.
+pub class Loader(K, V)
+  @queue : Array(K)
+  @held : Hash(K, Later(V?))
+
+  def initialize(&block : Array(K) -> Hash(K, V) | GraphQLError)
+    @fetch = block
+    @queue = [] of K
+    @held = {} of K => Later(V?)
+  end
+
+  def load(key : K) : Later(V?)
+    if l = @held[key]?
+      return l
+    end
+    l = Later(V?).new(self)
+    @held[key] = l
+    @queue << key
+    l
+  end
+
+  def prime(key : K, value : V) : Nil
+    l = Later(V?).new
+    l.fill(value)
+    @held[key] = l
+  end
+
+  def clear(key : K) : Nil
+    @held.delete(key)
+  end
+end
+
+impl Batcher for Loader(K, V) forall K, V
+  def flush(exec : Exec) : Nil
+    return if @queue.empty?
+    keys = @queue
+    @queue = [] of K
+    held = @held
+    fetch = @fetch
+    batch = exec.async { fetch.call(keys) }
+    batch.on_settle do
+      got = batch.value?
+      keys.each do |k|
+        if l = held[k]?
+          case got
+          when Hash
+            l.fill(got[k]?)
+          when GraphQLError
+            l.fail(got.message)
+          else
+            l.fail(batch.failure || "batch failed")
+          end
+          l.fire
+        end
+      end
+    end
+  end
+end
+
+pub struct Finished
+end
+
+# Values over time: a subscription's events, or a list that arrives in pieces.
+pub class Source(T)
+  getter channel : Channel(T)
+
+  def initialize(@channel : Channel(T), &on_close : -> Nil)
+    @on_close = on_close
+  end
+
+  def next : T | Finished
+    v = @channel.receive
+    case v
+    when ChannelClosed, Cancelled
+      Finished.new
+    else
+      v
+    end
+  end
+
+  def close : Nil
+    @channel.close
+    @on_close.call
+  end
+end
+
+# ---- what the DSL implements ----------------------------------------------
+
+pub trait ObjectType
+  abstract def gql_type : String
+  abstract def gql_resolve(call : Call) : Nil
+end
+
+# Resolves a field another module added to the type (`graphql_extend`).
+pub alias AddedField = Proc(ObjectType, Call, Nil)
+
+pub trait UnionType
+  abstract def gql_value : ObjectType
+end
+
+pub trait ScalarType
+  abstract def gql_output : Any | GraphQLError
+end
+
+# Field access by type (GreenFairy's `authorize`). nil: allowed.
+pub trait Guarded
+  abstract def gql_guard(call : Call) : GraphQLError?
+end
+
+pub struct ID
+  getter value : String
+
+  def initialize(@value : String)
+  end
+
+  def ==(other : ID) : Bool
+    @value == other.value
+  end
+
+  def to_s : String
+    @value
+  end
+end
+
+# `@[Values(names: {"Admin" => "SUPERUSER"}, descriptions: {...}, deprecated: {...})]` on an enum.
+pub annotation Values
+end
+
+pub struct Names
+  # GraphQL's name for a member: `PendingApproval` is `PENDING_APPROVAL`.
+  def self.enum_value(t : T.class, member : String) : String forall T
+    {% if (a = T.annotation(Values)) && a[:names] %}
+      {{ a[:names] }}[member]? || Names.screaming(member)
+    {% else %}
+      Names.screaming(member)
+    {% end %}
+  end
+
+  def self.enum_output(v : T) : String forall T
+    Names.enum_value(T, v.to_s)
+  end
+
+  def self.screaming(s : String) : String
+    r = ""
+    s.each_char do |c|
+      r += "_" if c >= 'A' && c <= 'Z' && r != ""
+      r += c.to_s
+    end
+    r.upcase
+  end
+end
+
+# ---- selections -------------------------------------------------------------
+
+pub class DeferUsage
+  getter label : String?
+  getter parent : DeferUsage?
+
+  def initialize(@label : String?, @parent : DeferUsage?)
+  end
+end
+
+pub struct FieldDetails
+  getter node : Field
+  getter usage : DeferUsage?
+
+  def initialize(@node : Field, @usage : DeferUsage?)
+  end
+end
+
+pub class FieldGroup
+  getter details : Array(FieldDetails)
+
+  def initialize
+    @details = [] of FieldDetails
+  end
+
+  def node : Field
+    @details[0].node
+  end
+end
+
+class Collected
+  getter groups : Hash(String, FieldGroup)
+  getter usages : Array(DeferUsage)
+  # Legacy only: the fragments left whole.
+  getter whole : Array(Tuple(DeferUsage, Array(Selection)))
+
+  def initialize
+    @groups = {} of String => FieldGroup
+    @usages = [] of DeferUsage
+    @whole = [] of Tuple(DeferUsage, Array(Selection))
+  end
+end
+
+# ---- places and units of work ------------------------------------------------
+
+pub class Slot
+  getter parent : Slot?
+  getter key : String | Int32
+  getter type : TypeRef
+  getter hash : Hash(String, Any)?
+  getter list : Array(Any)?
+  getter work : Work
+  # A boundary ends null propagation; `parent` is then only the path above it.
+  getter boundary : Bool
+  property nulled : Bool
+  getter fragments : Array(Tuple(DeferUsage, Fragment))
+
+  def initialize(@parent : Slot?, @key : String | Int32, @type : TypeRef, @work : Work, @hash : Hash(String, Any)? = nil, @list : Array(Any)? = nil, @boundary : Bool = false)
+    @nulled = false
+    @fragments = [] of Tuple(DeferUsage, Fragment)
+  end
+
+  def put(v : Any) : Nil
+    if h = @hash
+      h[@key.to_s] = v
+    elsif l = @list
+      k = @key
+      l[k] = v if k.is_a?(Int32)
+    end
+  end
+
+  def path : Array(Any)
+    r = [] of Any
+    s : Slot? = self
+    while s
+      unless s.boundary
+        k = s.key
+        r << (k.is_a?(Int32) ? Any.new(k.to_i64) : Any.new(k))
+      end
+      s = s.parent
+    end
+    r.reversed
+  end
+
+  def dead? : Bool
+    s : Slot? = self
+    while s
+      return true if s.nulled
+      s = s.parent
+    end
+    false
+  end
+
+  def fragment?(u : DeferUsage) : Fragment?
+    s : Slot? = self
+    while s
+      s.fragments.each { |t| return t[1] if t[0].object_id == u.object_id }
+      s = s.parent
+    end
+    nil
+  end
+end
+
+# A set of fields (or one streamed item) that finishes together.
+pub class Work
+  property data : Any
+  property errors : Array(GraphQLError)
+  property open : Int32
+  property failed : Bool
+  property started : Bool
+  property sent : Bool
+  getter fragments : Array(Fragment)
+  # Where its data goes: the path of the object (or list) it adds to.
+  property path : Array(Any)
+  # The defer usages its fields are already delivered under.
+  property within : Array(DeferUsage)
+  property start : Proc(Work, Nil)?
+
+  def initialize
+    @data = Any.new(nil)
+    @errors = [] of GraphQLError
+    @open = 1
+    @failed = false
+    @started = false
+    @sent = false
+    @fragments = [] of Fragment
+    @path = [] of Any
+    @within = [] of DeferUsage
+    @start = nil
+  end
+
+  def done? : Bool
+    @started && @open == 0
+  end
+end
+
+# One `@defer`red fragment occurrence, or one `@stream`ed list.
+pub class Fragment
+  property id : String
+  getter at : Slot
+  getter path : Array(Any)
+  getter label : String?
+  getter parent : Fragment?
+  getter works : Array(Work)
+  getter stream : Bool
+  property announced : Bool
+  property finished : Bool
+  property ended : Bool # a stream that has no more items to come
+  property start : Int32
+
+  def initialize(@at : Slot, @path : Array(Any), @label : String?, @parent : Fragment?, @stream : Bool)
+    @id = ""
+    @works = [] of Work
+    @announced = false
+    @finished = false
+    @ended = true
+    @start = 0
+  end
+end
+
+# ---- one field being resolved -------------------------------------------------
+
+pub class Call
+  getter exec : Exec
+  getter slot : Slot
+  getter picks : FieldGroup
+  getter field : FieldDef
+  getter args : Hash(String, Any)
+
+  def initialize(@exec : Exec, @slot : Slot, @picks : FieldGroup, @field : FieldDef, @args : Hash(String, Any))
+  end
+
+  def name : String
+    @field.name
+  end
+
+  def path : Array(Any)
+    @slot.path
+  end
+
+  def request : Request
+    @exec.request
+  end
+
+  def context(t : T.class) : T | GraphQLError forall T
+    c = @exec.request.context
+    c.is_a?(T) ? c : GraphQLError.new("this request's context is not a " + {{ T.name.stringify }}, "INTERNAL_SERVER_ERROR")
+  end
+
+  # Runs the block in its own task; the field completes when it answers.
+  def async(&block : -> T) : Later(T) forall T
+    @exec.async(&block)
+  end
+
+  def complete(v : T) : Nil forall T
+    @exec.complete(@slot, @picks, v)
+  end
+end
+
+# ---- one operation --------------------------------------------------------------
+
+pub class Exec
+  getter schema : Schema
+  getter request : Request
+  getter variables : Hash(String, Any)
+  @live : Int32
+
+  def initialize(@schema : Schema, @document : Document, @request : Request, @variables : Hash(String, Any), @added : Hash(String, AddedField) = {} of String => AddedField, @meta : ObjectType? = nil)
+    @tasks = nil.as(IyiGroup?)
+    @done = Channel(Settles).new(1024)
+    @live = 0
+    @batchers = [] of Batcher
+    @fragments = [] of Fragment
+    @ids = 0
+    @hooks = @request.context.hooks
+  end
+
+  # --- async ---
+  def async(&block : -> T) : Later(T) forall T
+    later = Later(T).new
+    done = @done
+    @live += 1
+    g = @tasks
+    if g.nil?
+      later.fail("no operation is running")
+      return later
+    end
+    g.spawn(unit: :same) do
+      # Its own group, so that a panic here does not cancel the siblings.
+      r = group do |inner|
+        inner.spawn(unit: :same) { later.fill(block.call); nil }.value
+      end
+      later.fail("panic: " + r.message) if r.is_a?(Panicked)
+      done.send(later)
+      nil
+    end
+    later
+  end
+
+  private def step : Bool
+    unless @batchers.empty?
+      b = @batchers
+      @batchers = [] of Batcher
+      b.each { |x| x.flush(self) }
+      return true
+    end
+    return false if @live == 0
+    s = @done.receive
+    case s
+    when Settles
+      @live -= 1
+      s.fire
+      true
+    else
+      false
+    end
+  end
+
+  # --- run ---
+  @on_event : Proc(Proc(Exec, Slot, Nil), Bool)?
+  @subscribed : Bool = false
+
+  # A subscription: the root field answers a Source, and each event runs the selection anew.
+  def subscribe(root : ObjectType, op : OperationDefinition, sink : Sink) : Nil
+    @on_event = ->(deliver : Proc(Exec, Slot, Nil)) {
+      e = Exec.new(@schema, @document, @request, @variables, @added, @meta)
+      e.event(root, op, sink, deliver)
+    }
+    run(root, op, sink)
+  end
+
+  def event(root : ObjectType, op : OperationDefinition, sink : Sink, deliver : Proc(Exec, Slot, Nil)) : Bool
+    group do |g|
+      @tasks = g
+      c = Collected.new
+      collect(root.gql_type, op.selections, nil, c, [] of String)
+      work = Work.new
+      map = {} of String => Any
+      box = {"data" => Any.new(map)}
+      top = Slot.new(nil, "data", TypeRef.named(root.gql_type), work, hash: box, boundary: true)
+      c.groups.each do |key, picks|
+        t = @schema.type?(root.gql_type)
+        d = t ? t.field?(picks.node.name) : nil
+        next if d.nil?
+        map[key] = Any.new(nil)
+        deliver.call(self, Slot.new(top, key, d.type, work, hash: map))
+      end
+      work.open -= 1
+      while work.open > 0
+        break unless step
+      end
+      emit(sink, Payload.new(box["data"], true, work.errors))
+    end
+  end
+
+  def run(root : ObjectType, op : OperationDefinition, sink : Sink) : Nil
+    group do |g|
+      @tasks = g
+      @request.cancel.on_cancel { g.cancel_children }
+      work = Work.new
+      work.started = true
+      box = {} of String => Any
+      top = Slot.new(nil, "data", TypeRef.named(root.gql_type), work, hash: box, boundary: true)
+      c = Collected.new
+      collect(root.gql_type, op.selections, nil, c, [] of String)
+      fill_object(top, root, c, [] of DeferUsage, op.kind.mutation?)
+      work.open -= 1
+      while work.open > 0
+        break unless step
+      end
+      next nil if @subscribed
+      work.sent = true
+      p = Payload.new(box["data"]? || Any.new(nil), true, work.errors)
+      announce(p)
+      more = pending?
+      p.has_next = true if more
+      ok = emit(sink, p)
+      while ok && more
+        ready = @fragments.select { |f| f.announced && !f.finished && settled?(f) }
+        if ready.empty? && !step
+          break
+        end
+        q = Payload.new
+        @fragments.select { |f| f.announced && !f.finished }.each { |f| deliver(f, q) }
+        announce(q)
+        more = pending?
+        q.has_next = more
+        next if q.incremental.empty? && q.completed.empty? && q.pending.empty?
+        ok = emit(sink, q)
+      end
+      g.cancel_children unless ok
+      nil
+    end
+  end
+
+  private def pending? : Bool
+    @fragments.any? { |f| f.announced && !f.finished }
+  end
+
+  private def settled?(f : Fragment) : Bool
+    f.stream ? f.works.any? { |w| w.done? && !w.sent } : f.works.all? { |w| w.done? }
+  end
+
+  # Fragments whose parent has been delivered become pending, and start.
+  private def announce(p : Payload) : Nil
+    @fragments.each do |f|
+      next if f.announced
+      par = live_parent(f)
+      next if par && !par.finished
+      # What encloses it has to be with the client first.
+      next unless f.at.work.sent || f.at.work.failed || f.at.dead?
+      if f.at.dead? || f.at.work.failed || (f.works.empty? && f.ended)
+        f.announced = true
+        f.finished = true
+        next
+      end
+      f.announced = true
+      f.id = @ids.to_s
+      @ids += 1
+      p.pending << PendingEntry.new(f.id, f.path, f.label, f.start)
+      f.works.dup.each { |w| start(w) }
+    end
+  end
+
+  private def live_parent(f : Fragment) : Fragment?
+    x = f.parent
+    while x && x.works.empty?
+      x = x.parent
+    end
+    x
+  end
+
+  private def start(w : Work) : Nil
+    return if w.started
+    w.started = true
+    if s = w.start
+      s.call(w)
+    end
+    w.open -= 1
+  end
+
+  private def deliver(f : Fragment, p : Payload) : Nil
+    if f.stream
+      items = [] of Any
+      errors = [] of GraphQLError
+      while (w = f.works.first?) && w.done?
+        f.works.shift
+        if w.failed
+          p.completed << CompletedEntry.new(f.id, w.errors)
+          f.finished = true
+          break
+        end
+        w.sent = true
+        items << w.data
+        errors.concat(w.errors)
+      end
+      p.incremental << IncrementalEntry.new(f.id, [] of Any, nil, items, errors) unless items.empty?
+      if !f.finished && f.works.empty? && f.ended
+        f.finished = true
+        p.completed << CompletedEntry.new(f.id)
+      end
+      return
+    end
+    return unless f.works.all? { |w| w.done? }
+    f.finished = true
+    if bad = f.works.find { |w| w.failed }
+      p.completed << CompletedEntry.new(f.id, bad.errors)
+      return
+    end
+    f.works.each do |w|
+      next if w.sent
+      w.sent = true
+      best = f
+      w.fragments.each { |o| best = o if o.announced && o.id != "" && o.path.size > best.path.size }
+      p.incremental << IncrementalEntry.new(best.id, w.path.size > best.path.size ? w.path[best.path.size, w.path.size - best.path.size] : [] of Any, w.data, nil, w.errors)
+    end
+    p.completed << CompletedEntry.new(f.id)
+  end
+
+  # --- selection ---
+  private def directive_arg(ds : Array(Directive), name : String, arg : String) : Any?
+    d = ds.find { |x| x.name == name }
+    return nil if d.nil?
+    a = d.arguments.find { |x| x.name == arg }
+    a.nil? ? nil : Coercion.literal(a.value, @variables)
+  end
+
+  private def included?(ds : Array(Directive)) : Bool
+    s = directive_arg(ds, "skip", "if")
+    return false if s && s.as_bool? == true
+    i = directive_arg(ds, "include", "if")
+    !(i && i.as_bool? == false)
+  end
+
+  private def defer_usage(ds : Array(Directive), parent : DeferUsage?) : DeferUsage?
+    return nil if @request.incremental.off?
+    return nil unless ds.any? { |d| d.name == "defer" }
+    i = directive_arg(ds, "defer", "if")
+    return nil if i && i.as_bool? == false
+    l = directive_arg(ds, "defer", "label")
+    DeferUsage.new(l ? l.as_s? : nil, parent)
+  end
+
+  private def collect(type : String, sels : Array(Selection), usage : DeferUsage?, c : Collected, seen : Array(String)) : Nil
+    sels.each do |s|
+      next unless included?(s.directives)
+      case s
+      when Field
+        g = c.groups[s.response_key]? || (c.groups[s.response_key] = FieldGroup.new)
+        g.details << FieldDetails.new(s, usage)
+      when InlineFragment
+        cond = s.type_condition
+        next if cond && !@schema.possible(cond).includes?(type)
+        nested(type, s.selections, defer_usage(s.directives, usage), usage, c, seen)
+      when FragmentSpread
+        u = defer_usage(s.directives, usage)
+        next if u.nil? && seen.includes?(s.name)
+        seen << s.name if u.nil?
+        name = s.name
+        f = @document.definitions.find { |d| d.is_a?(FragmentDefinition) && d.name == name }
+        next unless f.is_a?(FragmentDefinition)
+        next unless @schema.possible(f.type_condition).includes?(type)
+        nested(type, f.selections, u, usage, c, seen)
+      end
+    end
+  end
+
+  private def nested(type : String, sels : Array(Selection), u : DeferUsage?, outer : DeferUsage?, c : Collected, seen : Array(String)) : Nil
+    if u.nil?
+      collect(type, sels, outer, c, seen)
+    elsif @request.incremental.legacy?
+      c.whole << {u, sels}
+    else
+      c.usages << u
+      collect(type, sels, u, c, seen)
+    end
+  end
+
+  # The defer usages a field group waits for: none when any selection of it is immediate.
+  private def usages_of(g : FieldGroup) : Array(DeferUsage)
+    r = [] of DeferUsage
+    g.details.each do |d|
+      u = d.usage
+      return [] of DeferUsage if u.nil?
+      r << u unless r.any? { |x| x.object_id == u.object_id }
+    end
+    r.reject do |u|
+      p = u.parent
+      covered = false
+      while p
+        q = p
+        covered = true if r.any? { |x| x.object_id == q.object_id }
+        p = p.parent
+      end
+      covered
+    end
+  end
+
+  private def same_set?(a : Array(DeferUsage), b : Array(DeferUsage)) : Bool
+    a.size == b.size && a.all? { |x| b.any? { |y| y.object_id == x.object_id } }
+  end
+
+  # --- completion ---
+  private def fill_object(slot : Slot, v : ObjectType, c : Collected, within : Array(DeferUsage), serial : Bool = false) : Nil
+    map = {} of String => Any
+    slot.put(Any.new(map))
+    c.usages.each { |u| new_fragment(slot, u) }
+    now = {} of String => FieldGroup
+    later = [] of Tuple(Array(DeferUsage), Hash(String, FieldGroup))
+    c.groups.each do |key, g|
+      set = usages_of(g)
+      if set.empty? || same_set?(set, within)
+        now[key] = g
+      elsif t = later.find { |x| same_set?(x[0], set) }
+        t[1][key] = g
+      else
+        later << {set, {key => g}}
+      end
+    end
+    fields(slot, v, map, now, serial)
+    later.each do |t|
+      set, groups = t
+      w = deferred_work(slot, v, groups, set)
+      w.path = slot.path
+      set.each do |u|
+        if f = slot.fragment?(u)
+          f.works << w
+          w.fragments << f
+        end
+      end
+      # A fragment already announced has started its other works.
+      start(w) if w.fragments.any? { |f| f.announced }
+    end
+    c.whole.each do |t|
+      usage, sels = t
+      f = new_fragment(slot, usage)
+      inner = Collected.new
+      collect(v.gql_type, sels, nil, inner, [] of String)
+      w = Work.new
+      w.path = slot.path
+      w.start = ->(x : Work) { deferred_start(slot, v, inner, x) }
+      f.works << w
+      w.fragments << f
+    end
+  end
+
+  private def new_fragment(slot : Slot, u : DeferUsage) : Fragment
+    par = u.parent
+    f = Fragment.new(slot, slot.path, u.label, par ? slot.fragment?(par) : nil, false)
+    slot.fragments << {u, f}
+    @fragments << f
+    f
+  end
+
+  private def deferred_work(slot : Slot, v : ObjectType, groups : Hash(String, FieldGroup), set : Array(DeferUsage)) : Work
+    w = Work.new
+    w.start = ->(x : Work) {
+      map = {} of String => Any
+      x.data = Any.new(map)
+      edge = Slot.new(slot, "", slot.type, x, boundary: true)
+      x.within = set
+      fields(edge, v, map, groups, false)
+    }
+    w
+  end
+
+  private def deferred_start(slot : Slot, v : ObjectType, c : Collected, w : Work) : Nil
+    box = {} of String => Any
+    edge = Slot.new(slot, "", slot.type, w, hash: box, boundary: true)
+    fill_object(edge, v, c, [] of DeferUsage)
+    w.data = box[""]? || Any.new(nil)
+  end
+
+  private def fields(slot : Slot, v : ObjectType, map : Hash(String, Any), groups : Hash(String, FieldGroup), serial : Bool) : Nil
+    type = v.gql_type
+    groups.each do |key, g|
+      map[key] = Any.new(nil)
+      name = g.node.name
+      if name == "__typename"
+        map[key] = Any.new(type)
+        next
+      end
+      d = @schema.field_on(type, name)
+      if d.nil?
+        fail(Slot.new(slot, key, TypeRef.named("String"), slot.work, hash: map), g, GraphQLError.new("Cannot query field #{name} on type #{type}."))
+        next
+      end
+      child = Slot.new(slot, key, d.type, slot.work, hash: map)
+      args = Coercion.arguments(@schema, d.args, g.node.arguments, @variables)
+      if args.is_a?(GraphQLError)
+        fail(child, g, args)
+        next
+      end
+      call = Call.new(self, child, g, d, args)
+      if no = refused(type, name, child)
+        fail(child, g, no)
+        next
+      end
+      if v.is_a?(Guarded) && (no = v.gql_guard(call))
+        fail(child, g, no)
+        next
+      end
+      if (name == "__schema" || name == "__type") && (meta = @meta)
+        meta.gql_resolve(call)
+      elsif more = @added[type + "." + name]?
+        more.call(v, call)
+      else
+        v.gql_resolve(call)
+      end
+      if serial
+        while slot.work.open > 1
+          break unless step
+        end
+      end
+    end
+  end
+
+  private def refused(type : String, name : String, at : Slot) : GraphQLError?
+    return nil if @hooks.empty?
+    path = at.path
+    @hooks.each do |h|
+      if no = h.before_field(type, name, path)
+        return no
+      end
+    end
+    nil
+  end
+
+  # Every payload leaves through here.
+  private def emit(sink : Sink, p : Payload) : Bool
+    @hooks.each { |h| h.on_payload(p) }
+    sink.push(p)
+  end
+
+  def fail(slot : Slot, picks : FieldGroup, e : Error) : Nil
+    return if slot.dead?
+    locs = picks.details.map { |d| Location.new(d.node.loc.line, d.node.loc.column) }
+    err = e.is_a?(GraphQLError) ? e : GraphQLError.new(e.message)
+    err = err.at(slot.path, locs)
+    @hooks.each { |h| err = h.on_error(err); nil }
+    slot.work.errors << err
+    null(slot)
+  end
+
+  private def null(slot : Slot) : Nil
+    s = slot
+    while s.type.non_null? && !s.boundary
+      p = s.parent
+      break if p.nil?
+      s = p
+    end
+    s.nulled = true unless s.boundary && !s.parent.nil?
+    s.work.failed = true if s.boundary
+    s.put(Any.new(nil))
+  end
+
+  def complete(slot : Slot, picks : FieldGroup, v : Nil) : Nil
+    if slot.type.non_null?
+      fail(slot, picks, GraphQLError.new("Cannot return null for non-nullable field.", "INTERNAL_SERVER_ERROR"))
+    else
+      slot.put(Any.new(nil)) unless slot.dead?
+    end
+  end
+
+  def complete(slot : Slot, picks : FieldGroup, v : Error) : Nil
+    fail(slot, picks, v)
+  end
+
+  def complete(slot : Slot, picks : FieldGroup, v : Bool) : Nil
+    slot.put(Any.new(v))
+  end
+
+  def complete(slot : Slot, picks : FieldGroup, v : Int32) : Nil
+    slot.put(Any.new(v.to_i64))
+  end
+
+  def complete(slot : Slot, picks : FieldGroup, v : Float64) : Nil
+    slot.put(Any.new(v))
+  end
+
+  def complete(slot : Slot, picks : FieldGroup, v : String) : Nil
+    slot.put(Any.new(v))
+  end
+
+  def complete(slot : Slot, picks : FieldGroup, v : ID) : Nil
+    slot.put(Any.new(v.value))
+  end
+
+  def complete(slot : Slot, picks : FieldGroup, v : Enum) : Nil
+    slot.put(Any.new(Names.enum_output(v)))
+  end
+
+  def complete(slot : Slot, picks : FieldGroup, v : ScalarType) : Nil
+    o = v.gql_output
+    o.is_a?(Any) ? slot.put(o) : fail(slot, picks, o)
+  end
+
+  def complete(slot : Slot, picks : FieldGroup, v : UnionType) : Nil
+    complete(slot, picks, v.gql_value)
+  end
+
+  def complete(slot : Slot, picks : FieldGroup, v : ObjectType) : Nil
+    return if slot.dead?
+    c = Collected.new
+    seen = [] of String
+    picks.details.each { |d| collect(v.gql_type, d.node.selections, d.usage, c, seen) }
+    fill_object(slot, v, c, slot.work.within)
+  end
+
+  def complete(slot : Slot, picks : FieldGroup, v : Array(T)) : Nil forall T
+    first = v.size
+    ds = picks.node.directives
+    streaming = !@request.incremental.off? && ds.any? { |d| d.name == "stream" }
+    if streaming
+      i = directive_arg(ds, "stream", "if")
+      streaming = false if i && i.as_bool? == false
+    end
+    if streaming
+      n = directive_arg(ds, "stream", "initialCount")
+      want = ((n ? n.as_i? : nil) || 0).to_i32
+      first = want if want < first
+    end
+    items = Array(Any).new(first) { Any.new(nil) }
+    slot.put(Any.new(items))
+    item = slot.type.item
+    first.times { |i| complete(Slot.new(slot, i, item, slot.work, list: items), picks, v[i]) }
+    return if first == v.size
+    l = directive_arg(ds, "stream", "label")
+    f = Fragment.new(slot, slot.path, l ? l.as_s? : nil, nil, true)
+    f.start = first
+    (first...v.size).each do |i|
+      w = Work.new
+      w.within = slot.work.within
+      w.start = ->(x : Work) {
+        box = {} of String => Any
+        edge = Slot.new(slot, "", item, x, boundary: true)
+        cell = [Any.new(nil)]
+        complete(StreamSlot.build(edge, i, item, x, box), picks, v[i])
+        x.data = box[i.to_s]? || Any.new(nil)
+      }
+      f.works << w
+    end
+    @fragments << f
+  end
+
+  # Subscribe mode: every event is one response. Otherwise the events are a list.
+  def complete(slot : Slot, picks : FieldGroup, v : Source(T)) : Nil forall T
+    if on = @on_event
+      on_source(v, picks, on)
+      return
+    end
+    all = [] of T
+    while true
+      x = v.next
+      break if x.is_a?(Finished)
+      all << x
+    end
+    complete(slot, picks, all)
+  end
+
+  # A def of its own: a captured local loses its narrowing, a parameter does not.
+  private def delivery(x : T, picks : FieldGroup) : Proc(Exec, Slot, Nil) forall T
+    ->(e : Exec, s : Slot) { e.complete(s, picks, x) }
+  end
+
+  private def on_source(v : Source(T), picks : FieldGroup, on : Proc(Proc(Exec, Slot, Nil), Bool)) : Nil forall T
+    @request.cancel.on_cancel { v.close }
+    @subscribed = true
+    while true
+      x = v.next
+      break if x.is_a?(Finished)
+      unless on.call(delivery(x, picks))
+        v.close
+        break
+      end
+    end
+  end
+
+  def complete(slot : Slot, picks : FieldGroup, v : Later(T)) : Nil forall T
+    unless v.settled?
+      if b = v.batcher
+        @batchers << b
+      end
+    end
+    slot.work.open += 1
+    v.on_settle do
+      x = v.value?
+      case x
+      when Unset
+        fail(slot, picks, GraphQLError.new(v.failure || "never settled", "INTERNAL_SERVER_ERROR"))
+      else
+        complete(slot, picks, x)
+      end
+      slot.work.open -= 1
+    end
+  end
+end
+
+class StreamSlot
+  def self.build(edge : Slot, i : Int32, item : TypeRef, w : Work, box : Hash(String, Any)) : Slot
+    Slot.new(edge, i, item, w, hash: box)
+  end
+end
