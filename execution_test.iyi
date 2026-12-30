@@ -75,8 +75,15 @@ alias Item = Nil | Bool | Int32 | Float64 | String | Obj | GraphQLError | Array(
 class World
   getter schema : Schema
   getter refs : Hash(String, Any)
+  # `{"$gate": "name", "to": x}` waits until the case's `release` opens *name*.
+  getter gates : Hash(String, Channel(Nil))
 
   def initialize(@schema : Schema, @refs : Hash(String, Any))
+    @gates = {} of String => Channel(Nil)
+  end
+
+  def gate(name : String) : Channel(Nil)
+    @gates[name] ||= Channel(Nil).new
   end
 end
 
@@ -95,8 +102,15 @@ impl ObjectType for Obj
 
   def gql_resolve(call : Call) : Nil
     v = @data[call.name]?
+    world = @world
     if (h = marker(v, "$source")) && (items = h.as_a?)
-      call.complete(source_of(call, items, call.field.type.item, @world))
+      call.complete(source_of(call, items, call.field.type.item, world))
+    elsif (name = marker(v, "$gate")) && (h = marker(marker(v, "to"), "$source")) && (items = h.as_a?)
+      call.complete(late_source(call, world.gate(name.as_s? || ""), items, call.field.type.item, world))
+    elsif (h = marker(marker(v, "$later"), "$source")) && (items = h.as_a?)
+      gate = Channel(Nil).new
+      gate.close
+      call.complete(late_source(call, gate, items, call.field.type.item, world))
     elsif h = marker(v, "$forever")
       items = h.as_a? || [] of Any
       call.complete(endless(call, items, call.field.type.item, @world))
@@ -122,6 +136,24 @@ def value_of(call : Call, v : Any?, type : TypeRef, world : World) : Val
     end
     if m = h["$panic"]?
       raise(m.as_s? || "panic")
+    end
+    if m = h["$byKey"]?
+      key = call.path.last.as_s? || ""
+      return value_of(call, marker(m, key), type, world)
+    end
+    if m = h["$arg"]?
+      return value_of(call, call.args[m.as_s? || ""]?, type, world)
+    end
+    if h["$args"]?
+      return "{ " + call.args.keys.map { |k| k + ": " + call.args[k].to_json }.join(", ") + " }"
+    end
+    if m = h["$gate"]?
+      gate = world.gate(m.as_s? || "")
+      x = h["to"]?
+      return call.async do
+        gate.receive
+        value_of(call, x, type, world).as(Val)
+      end
     end
     if x = h["$later"]?
       ms = ((n = h["ms"]?) ? n.as_i? : nil) || 0_i64
@@ -179,13 +211,48 @@ def item_of(v : Any, type : TypeRef, world : World) : Item
   end
 end
 
-# A source already holding every item, closed. *item* is what a list of them
-# holds, or the field's own type for a subscription's events.
+# A source of *items*. *item* is what a list of them holds, or the field's own
+# type for a subscription's events. It closes after the last one, unless a
+# `{"$fail": "message"}` ends it with that error. With a `$gate` among them a
+# task feeds them as the gates open.
 def source_of(call : Call, items : Array(Any), item : TypeRef, world : World) : Source(Item)
   c = Channel(Item).new(items.size + 1)
-  items.each { |x| c.send(item_of(x, item, world)); nil }
-  c.close
-  Source(Item).new(c) { }
+  source = Source(Item).new(c) { }
+  if items.any? { |x| !marker(x, "$gate").nil? }
+    call.async do
+      feed(source, items, item, world)
+      0
+    end
+  else
+    feed(source, items, item, world)
+  end
+  source
+end
+
+# A source that is only there once *gate* opens.
+def late_source(call : Call, gate : Channel(Nil), items : Array(Any), item : TypeRef, world : World) : Later(Source(Item))
+  call.async do
+    gate.receive
+    source_of(call, items, item, world)
+  end
+end
+
+def feed(source : Source(Item), items : Array(Any), item : TypeRef, world : World) : Nil
+  items.each do |raw|
+    x = raw
+    if name = marker(x, "$gate")
+      world.gate(name.as_s? || "").receive
+      x = marker(raw, "to") || Any.new(nil)
+    end
+    if m = marker(x, "$fail")
+      source.fail(GraphQLError.new(m.as_s? || "error"))
+      return
+    end
+    source.channel.send(item_of(x, item, world)) unless marker(x, "$end")
+    nil
+  end
+  source.channel.close
+  nil
 end
 
 # A source that holds its items and then never ends.
@@ -219,7 +286,7 @@ def parsed(query : String) : Document
   doc
 end
 
-def execute(schema : Schema, query : String, root : Any?, incremental : Incremental, variables : Hash(String, Any) = {} of String => Any, name : String? = nil, context : Context? = nil, stop_after : Int32 = 0, refs : Hash(String, Any) = {} of String => Any) : Array(Payload)
+def execute(schema : Schema, query : String, root : Any?, incremental : Incremental, variables : Hash(String, Any) = {} of String => Any, name : String? = nil, context : Context? = nil, stop_after : Int32 = 0, refs : Hash(String, Any) = {} of String => Any, release : Array(Any) = [] of Any) : Array(Payload)
   doc = parsed(query)
   op = operation(doc, name)
   root_type = case op.kind
@@ -235,12 +302,17 @@ def execute(schema : Schema, query : String, root : Any?, incremental : Incremen
   coerced = Coercion.variables(schema, op, variables)
   raise "variables refused" if coerced.is_a?(Array(GraphQLError))
   run = Run.new
+  world = World.new(schema, refs)
   sink = BlockSink.new(->(p : Payload) {
+    # After the Nth payload, open the gates `release` names at N.
+    if names = release[run.payloads.size]?
+      (names.as_a? || [] of Any).each { |n| world.gate(n.as_s? || "").close; nil }
+    end
     run.payloads << p
     stop_after == 0 || run.payloads.size < stop_after
   })
   exec = Exec.new(schema, doc, request, coerced)
-  o = Obj.new(root_type, data, World.new(schema, refs))
+  o = Obj.new(root_type, data, world)
   op.kind.subscription? ? exec.subscribe(o, op, sink) : exec.run(o, op, sink)
   run.payloads
 end
@@ -382,7 +454,8 @@ def run_case(schema_text : String, refs : Hash(String, Any), c : Any) : String?
   if root && (name = marker(root, "$ref"))
     root = refs[name.as_s? || ""]?
   end
-  payloads = execute(schema, query, root, incremental, variables, text(h["operation"]?), refs: refs)
+  release = ((l = h["release"]?) ? l.as_a? : nil) || [] of Any
+  payloads = execute(schema, query, root, incremental, variables, text(h["operation"]?), refs: refs, release: release)
   subscription = operation(parsed(query), text(h["operation"]?)).kind.subscription?
   if bad = malformed(payloads, subscription)
     return bad + ": " + shown(payloads)
@@ -401,7 +474,7 @@ def run_case(schema_text : String, refs : Hash(String, Any), c : Any) : String?
   end
   # How async values are grouped into payloads depends on the order they
   # finish in, so those cases compare the response a client ends up with.
-  if (given = h["root"]?) && timed?(given.to_json)
+  if (given = h["root"]?) && release.empty? && timed?(given.to_json)
     return nil if matches?(fold(decoded(expected, incremental)), fold(decoded(actual, incremental)))
     return nil if incremental.legacy? && entries(expected) == entries(actual)
     return "folded from " + Any.new(actual).to_json

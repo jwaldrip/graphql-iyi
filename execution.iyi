@@ -454,8 +454,10 @@ pub class Work
     @start = nil
   end
 
+  # A failed one has nothing left to wait for: what is still running under it is
+  # thrown away.
   def done? : Bool
-    @started && @open == 0
+    @started && (@open == 0 || @failed)
   end
 
   def result : Any
@@ -494,7 +496,7 @@ pub class Fragment
 
   # Whether the next payload has something to say of it.
   def ready? : Bool
-    return @works.all? { |w| w.done? } unless @stream
+    return @works.any? { |w| w.failed } || @works.all? { |w| w.done? } unless @stream
     w = @works.first?
     w ? w.done? : @ended
   end
@@ -770,7 +772,7 @@ pub class Exec
   # One thing less to wait for in *w*.
   private def release(w : Work) : Nil
     w.open -= 1
-    w.done_at = (@clock += 1) if w.open == 0
+    w.done_at = (@clock += 1) if w.open == 0 && !w.failed
   end
 
   # --- the stack ---
@@ -924,7 +926,7 @@ pub class Exec
   # Runs until nothing of *work* is left to do.
   private def finish(work : Work) : Nil
     drain
-    while work.open > 0 && !stopped?
+    while work.open > 0 && !work.failed && !stopped?
       break if !step && give_up == 0
       drain
     end
@@ -1515,10 +1517,32 @@ pub class Exec
       s = p
     end
     s.nulled = true unless s.boundary && !s.parent.nil?
-    s.work.failed = true if s.boundary
+    if s.boundary
+      s.work.done_at = (@clock += 1) unless s.work.failed
+      s.work.failed = true
+    end
     s.put(Any.new(nil))
+    # What was still waited for under a place that is gone is not waited for.
+    abandon_waiting if s.object_id != slot.object_id || s.boundary
     # A source feeding a place that is gone would hold the response forever.
     @consumers.each { |c| c.close.call if c.slot.dead? || c.slot.work.failed }
+  end
+
+  private def abandon_waiting : Nil
+    waiting = @waiting
+    @waiting = [] of Waiting
+    waiting.each do |w|
+      next if w.done
+      unless w.slot.dead? || w.slot.work.failed
+        @waiting << w
+        next
+      end
+      w.done = true
+      if a = w.after
+        report(a)
+      end
+      release(w.slot.work)
+    end
   end
 
   private def leaf(slot : Slot, v : Any) : Nil
