@@ -1,0 +1,245 @@
+module encoding_test
+
+import std/json::{JSON, Any}
+import ast::*
+import wire::{Payload, GraphQLError, Request, Incremental, BlockSink, Location, PendingEntry, IncrementalEntry, CompletedEntry}
+import schema::{Schema, TypeRef, TypeDef, FieldDef}
+import execution::{Exec, Call, ObjectType, Later, Loader}
+import encoding::{Encoder, Decoder}
+import client::{Assembler}
+
+class Person
+  def initialize(@n : Int32, @l : Loader(Int32, String))
+  end
+end
+
+impl ObjectType for Person
+  def gql_type : String
+    "Person"
+  end
+
+  def gql_resolve(call : Call) : Nil
+    case call.name
+    when "id"    then call.complete(@n)
+    when "name"  then call.complete(@l.load(@n))
+    when "bad"   then call.complete(GraphQLError.new("boom"))
+    when "maybe" then call.complete(GraphQLError.new("soft", "OOPS"))
+    when "slow"
+      n = @n
+      call.complete(call.async { sleep(20); "slow#{n}" })
+    when "friends"
+      l = @l
+      call.complete([Person.new(2, l), Person.new(3, l), Person.new(4, l)])
+    when "self" then call.complete(self)
+    end
+  end
+end
+
+class Query
+  def initialize(@l : Loader(Int32, String))
+  end
+end
+
+impl ObjectType for Query
+  def gql_type : String
+    "Query"
+  end
+
+  def gql_resolve(call : Call) : Nil
+    call.complete(Person.new(1, @l))
+  end
+end
+
+def schema : Schema
+  s = Schema.new("Query")
+  q = TypeDef.new(TypeKind::Object, "Query")
+  q.fields << FieldDef.new("person", TypeRef.named("Person"))
+  s.types["Query"] = q
+  pt = TypeDef.new(TypeKind::Object, "Person")
+  {"id" => TypeRef.named("Int").non_null, "name" => TypeRef.named("String"), "bad" => TypeRef.named("String").non_null, "maybe" => TypeRef.named("String"), "slow" => TypeRef.named("String"), "friends" => TypeRef.named("Person").non_null.list.non_null, "self" => TypeRef.named("Person")}.each { |k, t| pt.fields << FieldDef.new(k, t) }
+  s.types["Person"] = pt
+  s
+end
+
+def f(name : String, sels : Array(Selection) = [] of Selection, dirs : Array(Directive) = [] of Directive) : Selection
+  x = [Field.new(name, nil, [] of Argument, dirs, sels)] of Selection
+  x[0]
+end
+
+def dfr(label : String, sels : Array(Selection)) : Selection
+  x = [InlineFragment.new(nil, [Directive.new("defer", [Argument.new("label", StringValue.new(label))] of Argument)] of Directive, sels)] of Selection
+  x[0]
+end
+
+def stream_from_one : Array(Directive)
+  [Directive.new("stream", [Argument.new("initialCount", IntValue.new("1"))] of Argument)] of Directive
+end
+
+def run(inc : Incremental, sels : Array(Selection)) : Array(Payload)
+  op = OperationDefinition.new(OperationKind::Query, nil, [] of VariableDefinition, [] of Directive, sels)
+  l = Loader(Int32, String).new { |ks| h = {} of Int32 => String; ks.each { |k| h[k] = "p#{k}" }; h }
+  out = [] of Payload
+  req = Request.new(incremental: inc)
+  Exec.new(schema, Document.new([op] of Definition), req, {} of String => Any).run(Query.new(l), op, BlockSink.new(->(p : Payload) { out << p; true }))
+  out
+end
+
+# What goes over the wire for a response, one string per part.
+def wire_parts(format : Incremental, payloads : Array(Payload)) : Array(String)
+  encoder = Encoder.new(format)
+  parts = [] of String
+  payloads.each do |p|
+    encoder.encode(p).each do |v|
+      parts << v.to_json
+      nil
+    end
+    nil
+  end
+  parts
+end
+
+def read_back(format : Incremental, parts : Array(String)) : Array(Payload)
+  decoder = Decoder.new(format)
+  out = [] of Payload
+  parts.each do |text|
+    v = JSON.parse?(text)
+    if v.is_a?(Any)
+      p = decoder.decode(v)
+      p.is_a?(Payload) ? (out << p) : raise("refused: #{text}")
+    else
+      raise("not JSON: #{text}")
+    end
+    nil
+  end
+  out
+end
+
+def fold(payloads : Array(Payload)) : Assembler
+  all = Assembler.new
+  payloads.each do |p|
+    all.add(p)
+    nil
+  end
+  all
+end
+
+def texts(errors : Array(GraphQLError)) : Array(String)
+  errors.map { |e| "#{e.text} #{(p = e.path) ? Any.new(p).to_json : ""}" }.sorted
+end
+
+def document(a : Assembler) : String
+  (d = a.data) ? d.to_json : "nil"
+end
+
+# Both formats, encoded and decoded, fold to the document Off answers with.
+def same_as_off(sels : Array(Selection)) : Nil
+  off = fold(run(Incremental::Off, sels))
+  recorded = run(Incremental::V2, sels)
+  v2 = read_back(Incremental::V2, wire_parts(Incremental::V2, recorded))
+  assert_eq recorded.map { |p| p.to_any.to_json }, v2.map { |p| p.to_any.to_json }
+  legacy = read_back(Incremental::Legacy, wire_parts(Incremental::Legacy, run(Incremental::Legacy, sels)))
+  {fold(v2), fold(legacy)}.each do |a|
+    assert a.data == off.data
+    assert_eq texts(off.errors), texts(a.errors)
+  end
+end
+
+test "plain, deferred and overlapping fragments fold to the Off document" do
+  same_as_off([f("person", [f("id"), f("name")])])
+  same_as_off([f("person", [f("id"), dfr("a", [f("id"), f("slow")]), dfr("b", [f("name")])])])
+  same_as_off([f("person", [f("id"), dfr("a", [f("slow"), f("self", [f("name"), f("id")])]), dfr("b", [f("self", [f("name")])])])])
+  same_as_off([f("person", [f("id"), dfr("b", [f("self", [f("name")])]), dfr("a", [f("slow"), f("self", [f("name"), f("id")])])])])
+  same_as_off([f("person", [f("id"), dfr("a", [f("id")])])])
+  same_as_off([f("person", [dfr("outer", [f("self", [f("id"), dfr("inner", [f("slow")])])])])])
+end
+
+test "streams and fragments inside them fold to the Off document" do
+  same_as_off([f("person", [dfr("a", [f("slow"), f("friends", [f("id")], stream_from_one)])])])
+  same_as_off([f("person", [f("friends", [f("id"), dfr("d", [f("slow")])], stream_from_one)])])
+end
+
+test "errors inside and at the edge of a fragment survive both formats" do
+  same_as_off([f("person", [f("id"), dfr("a", [f("maybe"), f("name")])])])
+  same_as_off([f("person", [f("bad"), dfr("a", [f("slow")])])])
+  # A non-null field inside a fragment fails only the fragment, unlike Off.
+  sels = [f("person", [f("id"), dfr("a", [f("bad")])])]
+  {Incremental::V2, Incremental::Legacy}.each do |format|
+    a = fold(read_back(format, wire_parts(format, run(format, sels))))
+    assert_eq ["boom [\"person\",\"bad\"]"], texts(a.errors)
+    assert_eq "1", (d = a.data) ? d["person"]["id"].to_json : "nil"
+    assert !document(a).includes?("boom")
+  end
+end
+
+test "legacy wire: paths, labels, no ids" do
+  sels = [f("person", [f("id"), dfr("a", [f("slow"), f("self", [f("name"), f("id")])]), dfr("b", [f("self", [f("name")])])])]
+  assert_eq [
+    %({"data":{"person":{"id":1}},"hasNext":true}),
+    %({"incremental":[{"path":["person"],"label":"b","data":{"self":{"name":"p1"}}}],"hasNext":true}),
+    %({"incremental":[{"path":["person"],"label":"a","data":{"slow":"slow1","self":{"name":"p1","id":1}}}],"hasNext":false}),
+  ], wire_parts(Incremental::Legacy, run(Incremental::Legacy, sels))
+end
+
+def entry(id : String, sub_path : Array(Any), data : Any?, items : Array(Any)?) : IncrementalEntry
+  IncrementalEntry.new(id, sub_path, data, items, [] of GraphQLError)
+end
+
+test "legacy wire: an item path is pending start plus items sent" do
+  first = Payload.new(nil, false, [] of GraphQLError, true)
+  first.pending << PendingEntry.new("7", [Any.new("person"), Any.new("friends")], "s", 1)
+  first.incremental << entry("7", [] of Any, nil, [Any.new(3_i64), Any.new(4_i64)])
+  second = Payload.new(nil, false, [] of GraphQLError, false)
+  second.incremental << entry("7", [] of Any, nil, [Any.new(5_i64)])
+  assert_eq [
+    %({"incremental":[{"path":["person","friends",1],"label":"s","items":[3,4]}],"hasNext":true}),
+    %({"incremental":[{"path":["person","friends",3],"label":"s","items":[5]}],"hasNext":false}),
+  ], wire_parts(Incremental::Legacy, [first, second])
+end
+
+test "legacy wire: a failed fragment, a dropped part and an empty last one" do
+  sels = [f("person", [f("id"), dfr("a", [f("bad")])])]
+  assert_eq [
+    %({"data":{"person":{"id":1}},"hasNext":true}),
+    %({"incremental":[{"path":["person"],"label":"a","data":null,"errors":[{"message":"boom","locations":[{"line":0,"column":0}],"path":["person","bad"]}]}],"hasNext":false}),
+  ], wire_parts(Incremental::Legacy, run(Incremental::Legacy, sels))
+  silent = Payload.new(nil, false, [] of GraphQLError, true)
+  silent.pending << PendingEntry.new("0", [] of Any, nil)
+  last = Payload.new(nil, false, [] of GraphQLError, false)
+  assert_eq [%({"hasNext":false})], wire_parts(Incremental::Legacy, [silent, last])
+end
+
+test "an error keeps its path, locations and extensions" do
+  e = GraphQLError.new("no", "DENIED", [Location.new(2, 5)], [Any.new("a"), Any.new(0_i64)], {"why" => Any.new("x")})
+  sent = Payload.new(nil, false, [e])
+  {Incremental::V2, Incremental::Legacy}.each do |format|
+    got = read_back(format, wire_parts(format, [sent]))[0].errors[0]
+    assert_eq e.to_any.to_json, got.to_any.to_json
+    assert_eq "DENIED", got.code
+    assert_eq 5, got.locations[0].column
+  end
+end
+
+test "what is not a response is refused" do
+  {Incremental::V2, Incremental::Legacy}.each do |format|
+    got = Decoder.new(format).decode(Any.new("nope"))
+    assert got.is_a?(GraphQLError)
+  end
+end
+
+test "an id announced and delivered in one payload is applied" do
+  first = Payload.new(Any.new({"a" => Any.new({} of String => Any)}), true, [] of GraphQLError, true)
+  second = Payload.new(nil, false, [] of GraphQLError, false)
+  second.pending << PendingEntry.new("0", [Any.new("a")], "x")
+  second.incremental << entry("0", [] of Any, Any.new({"n" => Any.new(1_i64)}), nil)
+  second.completed << CompletedEntry.new("0")
+  assert_eq %({"a":{"n":1}}), document(fold([first, second]))
+end
+
+test "a nested defer is marked on an object the same payload delivers" do
+  first = Payload.new(Any.new({} of String => Any), true, [] of GraphQLError, true)
+  first.pending << PendingEntry.new("0", [] of Any, "outer")
+  second = Payload.new(nil, false, [] of GraphQLError, true)
+  second.incremental << entry("0", [] of Any, Any.new({"o" => Any.new({} of String => Any)}), nil)
+  second.pending << PendingEntry.new("1", [Any.new("o")], "inner")
+  assert_eq %({"__pending:outer":true,"o":{"__pending:inner":true}}), document(fold([first, second]))
+end
