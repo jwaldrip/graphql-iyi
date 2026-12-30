@@ -3,8 +3,7 @@ name: CI
 on:
   pull_request:
   push:
-    # slice/n is temporary, while slice N is brought up.
-    branches: [main, slice/n]
+    branches: [main]
   # A file trace cannot see the clock or the toolchain's own files, so every
   # command runs again each night.
   schedule:
