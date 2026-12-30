@@ -142,6 +142,14 @@ pub def check_literal(schema : Schema, type : TypeRef, v : Value) : Array(GraphQ
   walk.problems.map { |p| GraphQLError.new(p.text, "GRAPHQL_VALIDATION_FAILED", locations(p.loc), nil, p.extensions) }
 end
 
+# A schema's default value against its type, every problem prefixed:
+# `<prefix> at .a[0]: <text>` (graphql-js validateSchema).
+pub def check_default(schema : Schema, type : TypeRef, v : Value, prefix : String) : Array(GraphQLError)
+  walk = Walk.new(schema, nil, MAX_ERRORS)
+  walk.from_literal(type, v)
+  walk.problems.map { |p| p.error(prefix, Loc.new) }
+end
+
 # A literal as JSON, without its type: nil when it is a variable that was not
 # given. A number too large for JSON's Int64 or Float64 stays as its text.
 pub def literal(v : Value, variables : Hash(String, Any)) : Any?
@@ -662,7 +670,7 @@ def enum_hint(t : TypeDef, word : String) : String
   did_you_mean(word, t.values.map { |e| e.name }, "the enum value ")
 end
 
-def did_you_mean(word : String, options : Array(String), noun : String) : String
+pub def did_you_mean(word : String, options : Array(String), noun : String) : String
   threshold = word.size * 2 // 5 + 1
   found = [] of Tuple(Int32, String)
   options.each do |option|
