@@ -409,6 +409,8 @@ pub class Work
   property data : Any
   # Where a boundary's value lands, when the value is not `data` itself.
   property box : Hash(String, Any)?
+  # The object a deferred work adds to.
+  property at : Slot?
   property key : String
   property errors : Array(GraphQLError)
   property open : Int32
@@ -427,6 +429,7 @@ pub class Work
   def initialize
     @data = Any.new(nil)
     @key = ""
+    @at = nil
     @errors = [] of GraphQLError
     @open = 1
     @failed = false
@@ -1020,6 +1023,7 @@ pub class Exec
         drop(f)
         next
       end
+      prune(f)
       # Nothing of its own to send: never announced, and its children may be.
       if !f.stream && f.works.empty?
         f.announced = true
@@ -1031,6 +1035,19 @@ pub class Exec
       @ids += 1
       p.pending << PendingEntry.new(f.id, f.path, f.label, f.start)
       f.works.dup.each { |w| start(w) }
+    end
+  end
+
+  # Deferred work under an object that has since been nulled adds nothing.
+  private def prune(f : Fragment) : Nil
+    i = 0
+    while i < f.works.size
+      a = f.works[i].at
+      if a && a.dead?
+        f.works.delete_at(i)
+      else
+        i += 1
+      end
     end
   end
 
@@ -1079,6 +1096,7 @@ pub class Exec
       p.completed << CompletedEntry.new(f.id, bad.errors)
       return
     end
+    prune(f)
     f.works.each do |w|
       next if w.sent
       w.sent = true
@@ -1306,6 +1324,7 @@ pub class Exec
 
   private def defer_fields(slot : Slot, v : ObjectType, set : Array(DeferUsage), groups : Hash(String, FieldGroup)) : Nil
     w = Work.new
+    w.at = slot
     w.path = slot.path
     w.start = ->(x : Work) {
       map = {} of String => Any
@@ -1336,6 +1355,7 @@ pub class Exec
     f = new_fragment(slot, usage)
     found << f
     w = Work.new
+    w.at = slot
     w.path = slot.path
     w.start = ->(x : Work) {
       box = {} of String => Any
