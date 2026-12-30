@@ -78,6 +78,10 @@ export function recording() {
 }
 
 // The server's own error for a field it does not have.
-export const UNKNOWN_FIELD = 'Cannot query field "helo" on type "Query".';
+export const UNKNOWN_FIELD = 'Cannot query field "helo" on type "Query". Did you mean "hello"?';
+
+// Apollo Client and urql add `__typename` to selections of their own accord.
+export const bare = (value) =>
+  JSON.parse(JSON.stringify(value, (key, held) => (key === "__typename" ? undefined : held)));
 
 export const TITLES = ["Alpha", "Beta", "Gamma", "Delta", "Epsilon"];

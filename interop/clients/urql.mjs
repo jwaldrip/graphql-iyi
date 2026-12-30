@@ -3,7 +3,7 @@ import { Client, fetchExchange, gql, subscriptionExchange } from "@urql/core";
 import { persistedExchange } from "@urql/exchange-persisted";
 import { createClient } from "graphql-ws";
 import { onEnd, pipe, subscribe } from "wonka";
-import { TITLES, UNKNOWN_FIELD, listening, recording, suite, version } from "../lib.mjs";
+import { TITLES, UNKNOWN_FIELD, bare, listening, recording, suite, version } from "../lib.mjs";
 
 // urql sends a query as a GET by default, which the server's CSRF guard takes only with one of
 // its preflight headers.
@@ -148,8 +148,8 @@ export default function urql({ http, ws }) {
     assert.ok(seen.length > 1, "the list arrived in one piece");
     assert.equal(seen[0].data.recent.length, 1);
     assert.deepEqual(
-      seen.at(-1).data.recent,
-      TITLES.map((title) => ({ __typename: "Post", title, summary: `About ${title}` })),
+      bare(seen.at(-1).data.recent),
+      TITLES.map((title) => ({ title, summary: `About ${title}` })),
     );
     assert.equal(seen.at(-1).error, undefined);
   });
@@ -203,8 +203,7 @@ export default function urql({ http, ws }) {
       })
       .toPromise();
     assert.equal(one.error, undefined);
-    assert.deepEqual(one.data.upload, {
-      __typename: "UploadedFile",
+    assert.deepEqual(bare(one.data.upload), {
       filename: "one.txt",
       contentType: "text/plain",
       size: text.length,

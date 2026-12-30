@@ -7,7 +7,7 @@ import { GraphQLWsLink } from "@apollo/client/link/subscriptions";
 import UploadHttpLink from "apollo-upload-client/UploadHttpLink.mjs";
 import { createClient } from "graphql-ws";
 import { beside, documented } from "../documented.mjs";
-import { TITLES, UNKNOWN_FIELD, listening, recording, sha256, suite, version } from "../lib.mjs";
+import { TITLES, UNKNOWN_FIELD, bare, listening, recording, sha256, suite, version } from "../lib.mjs";
 
 const PREFLIGHT = { "Apollo-Require-Preflight": "1" };
 
@@ -57,7 +57,7 @@ const POST_ADDED = gql`
   }
 `;
 
-const summaries = TITLES.map((title) => ({ __typename: "Post", title, summary: `About ${title}` }));
+const summaries = TITLES.map((title) => ({ title, summary: `About ${title}` }));
 
 export default function apollo({ http, ws }) {
   const s = suite(`apollo-client ${version("@apollo/client")} (apollo-upload-client ${version("apollo-upload-client")})`);
@@ -73,7 +73,7 @@ export default function apollo({ http, ws }) {
         next: (result) => {
           if (result.error) return reject(result.error);
           if (result.dataState === "empty") return;
-          seen.push(structuredClone(result.data));
+          seen.push(bare(result.data));
           if (result.dataState === "complete" && !result.loading) {
             setTimeout(() => subscription.unsubscribe());
             resolve(seen);
@@ -251,8 +251,7 @@ export default function apollo({ http, ws }) {
       `,
       variables: { file: file("one.txt") },
     });
-    assert.deepEqual(one.data.upload, {
-      __typename: "UploadedFile",
+    assert.deepEqual(bare(one.data.upload), {
       filename: "one.txt",
       contentType: "text/plain",
       size: text.length,

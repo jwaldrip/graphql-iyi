@@ -68,8 +68,8 @@ export default async function relay({ http, ws }) {
     const first = await get(Feed, { count: 2 });
     assert.equal(first.posts.pageInfo.hasNextPage, true);
     const second = await get(Feed, { count: 2, cursor: first.posts.pageInfo.endCursor });
-    assert.equal(second.posts.edges.length, 2);
-    // Relay merged the two pages into one connection.
+    // Relay merged the two pages into one connection, which both reading and the store show.
+    assert.equal(second.posts.edges.length, 4);
     let titles;
     let id;
     environment.commitUpdate((store) => {
