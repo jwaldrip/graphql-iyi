@@ -553,11 +553,11 @@ class OpenField
   getter from : Mark
   getter siblings : Array(Selection)
 
-  def initialize(@from : Mark, @siblings : Array(Selection), @head : Tuple(String?, String, Array(Argument), Array(Directive)))
+  def initialize(@from : Mark, @siblings : Array(Selection), @head : Tuple(String?, String, Array(Argument), Array(Directive)), @brace : Loc)
   end
 
   def close(selections : Array(Selection), loc : Loc) : Selection
-    Field.new(@head[1], @head[0], @head[2], @head[3], selections, loc, true)
+    Field.new(@head[1], @head[0], @head[2], @head[3], selections, loc, true, @brace)
   end
 end
 
@@ -1260,8 +1260,9 @@ class Parser
       variables = variable_definitions!
       applied = directives(false, 1)!
     end
+    brace = here
     selections = selection_set!
-    OperationDefinition.new(kind, operation_name, variables, applied, selections, described_by[0], since(from), described_by[1], name_loc)
+    OperationDefinition.new(kind, operation_name, variables, applied, selections, described_by[0], since(from), described_by[1], name_loc, brace)
   end
 
   private def variable_definitions : Array(VariableDefinition) | SyntaxError
@@ -1278,6 +1279,7 @@ class Parser
     from = mark
     described_by = description!
     expect("$")!
+    name_loc = here
     variable = name!
     expect(":")!
     given_type = type_node(1)!
@@ -1286,7 +1288,7 @@ class Parser
       default = value(true, 1)!
     end
     applied = directives(true, 1)!
-    VariableDefinition.new(variable, given_type, default, applied, since(from), described_by[0], described_by[1])
+    VariableDefinition.new(variable, given_type, default, applied, since(from), described_by[0], described_by[1], name_loc)
   end
 
   private def fragment_definition(from : Mark, described_by : Tuple(String?, Bool)) : FragmentDefinition | SyntaxError
@@ -1330,8 +1332,9 @@ class Parser
         head = field_head(open.size + 1)!
         if punct?("{")
           nested(open.size + 2)!
+          brace = here
           advance!
-          open << OpenField.new(from, selections, head)
+          open << OpenField.new(from, selections, head, brace)
           selections = [] of Selection
         else
           selections << Field.new(head[1], head[0], head[2], head[3], [] of Selection, since(from))
@@ -1368,9 +1371,10 @@ class Parser
   end
 
   private def spread(from : Mark, depth : Int32) : Selection | SyntaxError
+    name_loc = here
     fragment_name = name!
     applied = directives(false, depth)!
-    FragmentSpread.new(fragment_name, applied, since(from))
+    FragmentSpread.new(fragment_name, applied, since(from), name_loc)
   end
 
   # --- values, arguments, directives, types ----------------------------------
