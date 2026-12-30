@@ -19,3 +19,4 @@
 - Sockets and streams: GraphQL over WebSocket (`graphql-transport-ws` and `subscriptions-transport-ws`) and graphql-sse (distinct and single connection), with `WSTransport` and `SSETransport`; `PubSub` publish never blocks on a full subscriber.
 - Execution: a `Source` can fail mid-way; failed streams are `items: null` in Legacy; failed fragments complete without waiting; introspection has its own depth floor and skips the root `authorize`; the remaining graphql-js 17.2.0 execution cases ported.
 - HTTP extras: batches, multipart uploads, CORS, a CSRF guard and an optional GraphiQL page; WebSocket upgrades check `Origin`; operations per socket and a client's unread payloads are capped; queries prefer JSON over SSE.
+- Codegen: `gqlgen client`, `server`, `sdl` and `manifest` write typed operations and server stubs from SDL, introspection JSON or a URL; open enums from any module and interfaces that implement interfaces now compile.
