@@ -237,7 +237,8 @@ engine = GraphqlIyi::Engine.build(query: Query.new(bus), mutation: Mutation.new(
 
 mode = Program.args.empty? ? "serve" : Program.args[0]
 if mode == "sdl"
-  puts GraphqlIyi::Sdl.print(engine.schema)
+  # relay-compiler refuses `@defer` and `@stream` unless the schema declares them.
+  puts GraphqlIyi::Sdl.print(engine.schema, incremental: true)
 else
   port = (Program.args.size > 1 ? Program.args[1].to_i? : nil) || 4000
   service = PersistedQueries(typeof(engine)).new(engine)
