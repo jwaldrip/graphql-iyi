@@ -8,6 +8,7 @@ import cql/model::{OrderKey}
 # A condition written as SQL with its bound arguments. No database is imported:
 # whoever runs the text hands `args` to their driver.
 
+# SQL text and the values of its placeholders, in order.
 pub struct Statement
   getter text : String
   getter args : Array(Datum)
@@ -38,7 +39,9 @@ pub trait Dialect
   end
 
   # *column* matches *pattern*, in which `!` escapes `%`, `_` and itself.
-  # Whether case counts is the column's collation.
+  # Whether case counts is the database's: Postgres counts it, as the in-memory
+  # adapter does; MySQL follows the column's collation; SQLite's `like` ignores
+  # ASCII case unless `case_sensitive_like` is on.
   def like(sql : Sql, column : String, pattern : String) : Nil
     sql.name(column)
     sql.text(" like ")

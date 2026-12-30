@@ -42,6 +42,10 @@ import cql/query::{Plan, Paged}
 #
 # No database is imported. `list` and `connection` answer from an array; `plan`
 # answers the same query for a database package to run through a `Store`.
+#
+#     import graphql/cql::{graphql_table, custom_filter, Filter, Order, list, connection, plan}
+#     import graphql/cql/tree::{compare, any_of, Op, Where}   # inside custom filters
+#     import graphql/cql/sql::{Postgres}                      # a `Store`'s dialect
 
 # Says where a type's rows are kept: a column per stored field (`field x : T`),
 # named as the field is in iyi. `columns:` renames by GraphQL name

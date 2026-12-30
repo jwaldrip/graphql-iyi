@@ -109,6 +109,7 @@ pub class AnyOf
   end
 end
 
+# The part does not hold.
 pub class Not
   getter part : Where
 
@@ -128,6 +129,7 @@ pub class Raw
   end
 end
 
+# A condition.
 pub alias Where = Compare | All | AnyOf | Not | Raw
 
 # `name op value`, on the stored field *name*.
@@ -143,6 +145,7 @@ pub def compare(name : String, op : Op, values : Array(Datum)) : Where
   c[0]
 end
 
+# `All`, `AnyOf` and `Not` as a `Where`, which is what an array of conditions holds.
 pub def all_of(parts : Array(Where)) : Where
   c = [All.new(parts)] of Where
   c[0]

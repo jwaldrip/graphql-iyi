@@ -14,6 +14,7 @@ import cql/memory::{holds, arrange}
 # A query that has passed authorization: which rows, in which order, how many.
 # A database package runs its statements; the in-memory adapter applies it.
 
+# What `Plan#aggregate` computes.
 pub enum Aggregate
   Count
   Sum
@@ -22,6 +23,7 @@ pub enum Aggregate
   Max
 end
 
+# The rows of one table that pass a condition, in a total order, at most `limit`.
 pub class Plan
   getter table : Table
   getter where : Where
@@ -291,10 +293,12 @@ pub class Paged
     @query.statement(dialect, also)
   end
 
+  # `totalCount`'s statement.
   def count(dialect : Dialect) : Statement | GraphQLError
     @plan.count(dialect)
   end
 
+  # The page's rows out of *items*: `statement`, in memory.
   def apply(items : Array(T)) : Array(T) forall T
     @query.apply(items)
   end

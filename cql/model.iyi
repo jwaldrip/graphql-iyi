@@ -51,6 +51,7 @@ pub def ops(kind : Kind) : Array(Op)
   end
 end
 
+# Whether a filter and an order may name a column of *kind*.
 pub def filterable?(kind : Kind) : Bool
   !ops(kind).empty?
 end
