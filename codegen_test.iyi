@@ -1,0 +1,268 @@
+module codegen_test
+
+# The generated modules under `fixtures/codegen` are what `gqlgen` writes today,
+# compile, and read what a server built from this library answers.
+
+import std/indexable
+import std/text
+import std/enumerable
+import std/file
+import std/process::{Process}
+import std/digest::{SHA256}
+import std/http::{Server, Response}
+import std/http
+import std/socket::{IyiSocket}
+import std/json::{JSON, Any}
+import dsl::{Maybe}
+import execution::{ID}
+import wire::{GraphQLError, Incremental, NoContext, Request, Service, BlockSink, Payload}
+import schema::{Schema}
+import language
+import sdl
+import engine
+import http
+import testing
+import documents
+import client::{Client, Result}
+import codegen
+import codegen::{Config}
+import fixtures/codegen/server::{server, printed}
+import fixtures/codegen/day::{Day}
+import fixtures/codegen/gen/words::{ReservedQuery, ThingsQuery, LaterQuery, EndsSubscription, ReservedData, ThingsData, LaterData, EndsData}
+import fixtures/codegen/gen/words::{ThingsDataNodeFilm, ThingsDataNodePerson, ThingsDataSearchFilm, ThingsDataSearchPerson, EndsDataEndPerson}
+import fixtures/codegen/gen/types::{Group, Filter, NodeBitsFilm, Other}
+import fixtures/codegen/stubs/server::{Query, Mutation, Subscription}
+
+def words : Array(String)
+  ["client", "--schema", "fixtures/codegen/schema.graphql", "--documents", "fixtures/codegen/*.graphql", "--out", "fixtures/codegen/gen", "--alias", "", "--scalar", "Date=Day:fixtures/codegen/day", "--check"]
+end
+
+def read(path : String) : String
+  text = File.read?(path)
+  text.is_a?(String) ? text : ""
+end
+
+# A file under /tmp that no run beside this one writes.
+def temp(name : String) : String
+  "/tmp/graphql-iyi-#{Process.pid}-#{name}"
+end
+
+def typed : Client
+  GraphqlIyi::Testing.client(server) { NoContext.new }
+end
+
+test "the checked-in client, server stubs and schema are what gqlgen writes" do
+  assert_eq read("fixtures/codegen/schema.graphql"), printed
+  assert_eq 0, GraphqlIyi::Codegen.run_cli(words)
+  made = temp("stubs.iyi")
+  assert_eq 0, GraphqlIyi::Codegen.run_cli(["server", "--schema", "fixtures/codegen/stubs/schema.graphql", "--out", made, "--module", "fixtures/codegen/stubs/server", "--alias", ""])
+  assert_eq read("fixtures/codegen/stubs/server.iyi"), read(made)
+  # An existing file is left alone.
+  assert_eq 1, GraphqlIyi::Codegen.run_cli(["server", "--schema", "fixtures/codegen/stubs/schema.graphql", "--out", made, "--module", "x"])
+  assert_eq read("fixtures/codegen/stubs/server.iyi"), read(made)
+  File.delete(made)
+end
+
+test "stubs of a schema whose names are reserved words give the schema back" do
+  wanted = GraphqlIyi::Sdl.parse(read("fixtures/codegen/stubs/schema.graphql"))
+  made = wanted.is_a?(Schema) ? GraphqlIyi::Sdl.print(wanted, sorted: true) : "did not parse"
+  # The three the stubs say they change: a default with no iyi literal, a list
+  # iyi cannot narrow, and a parameter after one with a default.
+  made = made.gsub("if: [String] = [\"a\"]", "if: [String]").gsub("litter: [Dog!]!", "litter: [Pet!]!").gsub("upper: Boolean)", "upper: Boolean = null)")
+  e = GraphqlIyi::Engine.build(query: Query.new, mutation: Mutation.new, subscription: Subscription.new)
+  assert_eq made, GraphqlIyi::Sdl.print(e.schema, sorted: true)
+  answer = GraphqlIyi::Testing.run(e, "{ group { id } }").json
+  assert_eq true, answer.includes?("\"message\":\"not implemented\"")
+end
+
+test "variables and response keys that are reserved words go both ways" do
+  asked = ReservedQuery.new(Day.new("2026-12-30"), type_: Maybe(Group?).new(true, Group::End))
+  result = asked.run(typed)
+  assert_eq "", result.errors.map { |e| e.text }.join(";")
+  data = result.data
+  assert_eq true, !data.nil?
+  if data
+    assert_eq 1, data.films.size
+    film = data.films[0]
+    assert_eq "f1 Up End 9", "#{film.def_.value} #{film.class_} #{film.type_} #{film.end_}"
+    assert_eq "2026-12-30", data.on.text
+    assert_eq "a,b Query", "#{data.nil_.join(",")} #{data.self_}"
+  end
+  # An input object with reserved fields, and an enum value that is `nil`.
+  filtered = ReservedQuery.new(Day.new("2026-12-30"), filter: Maybe(Filter?).new(true, Filter.new(type_: Maybe(Group?).new(true, Group::NilValue)))).run(typed)
+  if d = filtered.data
+    assert_eq "Heat", d.films.map { |f| f.class_ }.join(",")
+  end
+  assert_eq true, !filtered.data.nil?
+end
+
+def told(data : ThingsData) : String
+  parts = [] of String
+  if node = data.node
+    value = node.value
+    case value
+    when ThingsDataNodeFilm
+      later = value.deferred
+      parts << "film #{value.end_} #{later ? later.defer_ : "..."}"
+    when ThingsDataNodePerson then parts << "person #{value.name} #{value.def_}"
+    else                           parts << "other " + value.type_name
+    end
+    bits = node.node_bits.value
+    parts << bits.title if bits.is_a?(NodeBitsFilm)
+  end
+  data.search.each do |found|
+    value = found.value
+    case value
+    when ThingsDataSearchFilm
+      bits = value.film_bits
+      parts << "#{value.title}:#{bits ? "#{bits.group_}/#{bits.type_}" : "-"}"
+    when ThingsDataSearchPerson
+      name = value.name
+      parts << "name:" + (name.given ? name.value.to_s : "-")
+    else
+      parts << "other " + value.type_name
+    end
+    nil
+  end
+  parts.join(", ")
+end
+
+def things(id : String, names : Bool) : String
+  result = ThingsQuery.new(ID.new(id), names).run(typed)
+  return result.errors.map { |e| e.text }.join(";") unless result.errors.empty?
+  data = result.data
+  data ? told(data) : "no data"
+end
+
+test "abstract selections, fragments on them and conditions read by type" do
+  assert_eq "film 9 Up defer, Up, Up:Up group/End, name:-", things("f1", true)
+  assert_eq "person Ada person, Up:-, name:Ada", things("p1", false)
+  assert_eq "Up:-, name:Ada", things("zz", false)
+end
+
+def state(data : LaterData) : String
+  data.films.map do |f|
+    bits = f.film_bits
+    later = f.deferred
+    "#{f.title}|#{bits ? "#{bits.group_}/#{bits.type_}" : "-"}|#{later ? later.defer_ : "-"}"
+  end.join(" ")
+end
+
+def states(incremental : Incremental) : Array(String)
+  request = LaterQuery.new.request
+  request.incremental = incremental
+  seen = [] of String
+  typed.each(request, LaterData) do |r|
+    if d = r.data
+      seen << state(d)
+    end
+    true
+  end
+  seen
+end
+
+FILLED = "Up|Up group/End|Up defer Heat|Heat group/NilValue|Heat defer"
+
+test "a deferred fragment reads once it has arrived, in V2, Legacy and inline" do
+  assert_eq FILLED, states(Incremental::Off).join(" then ")
+  v2 = states(Incremental::V2)
+  assert_eq "Up|-|- Heat|-|-", v2[0]
+  assert_eq FILLED, v2[v2.size - 1]
+  legacy = states(Incremental::Legacy)
+  assert_eq "Up|-|- Heat|-|-", legacy[0]
+  assert_eq FILLED, legacy[legacy.size - 1]
+end
+
+test "a subscription yields each event, a type it asks nothing of as Other" do
+  seen = [] of String
+  EndsSubscription.new.subscribe(typed) do |r|
+    if d = r.data
+      value = d.end_.value
+      seen << "#{d.end_.id.value} " + (value.is_a?(EndsDataEndPerson) ? value.name : value.type_name)
+    end
+    true
+  end
+  assert_eq "f1 Film, p1 Ada", seen.join(", ")
+end
+
+test "the manifest names each DOCUMENT by its SHA-256 and a server runs it by name" do
+  path = temp("manifest.json")
+  assert_eq 0, GraphqlIyi::Codegen.run_cli(["manifest", "--schema", "fixtures/codegen/schema.graphql", "--documents", "fixtures/codegen/*.graphql", "--out", path, "--scalar", "Date=Day:fixtures/codegen/day"])
+  trusted = GraphqlIyi::Documents.manifest(path)
+  assert_eq false, trusted.is_a?(GraphQLError)
+  if trusted.is_a?(Hash(String, String))
+    assert_eq 4, trusted.size
+    [ReservedQuery::DOCUMENT, ThingsQuery::DOCUMENT, LaterQuery::DOCUMENT, EndsSubscription::DOCUMENT].each do |document|
+      assert_eq document, trusted[SHA256.hexdigest(document)]?
+      nil
+    end
+  end
+  File.delete(path)
+end
+
+test "errors name the file's line, and each refusal has a reason" do
+  schema = GraphqlIyi::Sdl.parse("scalar Date\ntype Query { on: Date a: Int }")
+  assert_eq true, schema.is_a?(Schema)
+  if schema.is_a?(Schema)
+    assert_eq "Cannot query field \"b\" on type \"Query\". Did you mean \"a\"? 1:11", failures(schema, "query Q { b }", Config.new("g"))
+    assert_eq "Name this operation: gqlgen makes its types from the name. 1:1", failures(schema, "{ a }", Config.new("g"))
+    assert_eq "No --scalar for Date, and --strict-scalars is set. ", failures(schema, "query Q { on }", Config.new("g", strict_scalars: true))
+    assert_eq "", failures(schema, "query Q { on }", Config.new("g"))
+  end
+end
+
+def failures(schema : Schema, source : String, config : Config) : String
+  document = GraphqlIyi::Language.parse(source)
+  return "syntax" if document.is_a?(GraphqlIyi::Language::SyntaxError)
+  made = GraphqlIyi::Codegen.client(schema, document, config)
+  return "" unless made.is_a?(Array(GraphQLError))
+  made.map { |e| "#{e.text} #{e.locations.map { |l| "#{l.line}:#{l.column}" }.join(",")}" }.join(";")
+end
+
+test "the same input is the same text, whatever order the definitions come in" do
+  schema = GraphqlIyi::Sdl.parse("type Query { a(x: Int): T } type T { b: Int c: T }")
+  if schema.is_a?(Schema)
+    one = texts(schema, "query B { a { ...F } } fragment F on T { b } query A { a { c { ... @defer { b } } } }")
+    two = texts(schema, "query A { a { c { ... @defer { b } } } } fragment F on T { b } query B { a { ...F } }")
+    assert_eq one, two
+    assert_eq true, one.includes?("ADataAC_deferred")
+  end
+  assert_eq true, schema.is_a?(Schema)
+end
+
+def texts(schema : Schema, source : String) : String
+  document = GraphqlIyi::Language.parse(source)
+  return "syntax" if document.is_a?(GraphqlIyi::Language::SyntaxError)
+  made = GraphqlIyi::Codegen.client(schema, document, Config.new("g"))
+  made.is_a?(Array(GraphQLError)) ? "errors" : made.map { |f| f.path + "\n" + f.text }.join
+end
+
+# The schema `gqlgen sdl` writes from *source*.
+def sdl_from(source : String) : String
+  path = temp("schema.graphql")
+  code = GraphqlIyi::Codegen.run_cli(["sdl", "--schema", source, "--out", path])
+  made = read(path)
+  File.delete(path) if code == 0
+  made
+end
+
+test "a schema is read from introspection JSON and from a server's URL" do
+  wanted = read("fixtures/codegen/schema.graphql")
+  json = temp("introspection.json")
+  File.write(json, GraphqlIyi::Testing.run(server, GraphqlIyi::Sdl::INTROSPECTION_QUERY).json)
+  assert_eq wanted, sdl_from(json)
+  File.delete(json)
+
+  socket = IyiSocket.listen("127.0.0.1", 0)
+  url = "http://127.0.0.1:#{socket.local_port}/graphql"
+  service = server
+  group do |g|
+    g.spawn do
+      Server.serve(socket) do |request|
+        GraphqlIyi::Http.answer(service, request) { |r| NoContext.new }
+      end
+    end
+    assert_eq wanted, sdl_from(url)
+    g.cancel_children
+  end
+end

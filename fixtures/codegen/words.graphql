@@ -1,0 +1,57 @@
+query Reserved($type: Group, $filter: Filter, $out: Int, $date: Date!) {
+  films(type: $type, filter: $filter, out: $out) {
+    def: id
+    class: title
+    type
+    end
+  }
+  on(date: $date)
+  nil: words
+  self: __typename
+}
+
+query Things($id: ID!, $with: Boolean!) {
+  node(id: $id) {
+    id
+    ...NodeBits
+    ... on Person {
+      name
+      def
+    }
+    ... on Film {
+      end
+      ... @defer {
+        defer
+      }
+    }
+  }
+  search {
+    ... on Film {
+      title
+      ...FilmBits @include(if: $with)
+    }
+    ... on Person {
+      name @skip(if: $with)
+    }
+  }
+}
+
+query Later {
+  films {
+    ...FilmBits @defer(label: "bits")
+    title
+    ... @defer {
+      title
+      defer
+    }
+  }
+}
+
+subscription Ends {
+  end {
+    id
+    ... on Person {
+      name
+    }
+  }
+}

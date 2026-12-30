@@ -1,0 +1,24 @@
+module fixtures/codegen/day
+
+# The custom scalar `Date`, on both ends of `codegen_test.iyi`.
+
+import dsl::*
+import std/json::{Any}
+import wire::{GraphQLError}
+
+pub struct Day
+  graphql_scalar "Date"
+  getter text : String
+
+  def initialize(@text : String)
+  end
+
+  def self.parse(v : Any) : Day | GraphQLError
+    s = v.as_s?
+    s && s.size == 10 ? Day.new(s) : GraphQLError.new("Expected a date.", "BAD_USER_INPUT")
+  end
+
+  def serialize : Any | GraphQLError
+    Any.new(@text)
+  end
+end

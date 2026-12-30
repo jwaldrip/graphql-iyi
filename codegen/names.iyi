@@ -6,14 +6,35 @@ import std/indexable
 import std/text
 import std/enumerable
 
-# Words that are no name for a method, a getter or a parameter in generated code,
-# and the methods every object already has.
-KEYWORDS = ["abstract", "alias", "annotation", "as", "asm", "begin", "break", "case", "class", "def", "defer", "do", "else", "elsif", "end", "ensure", "enum", "extend", "false", "for", "fun", "group", "if", "impl", "import", "in", "include", "instance_sizeof", "is_a", "lib", "macro", "module", "next", "nil", "of", "offsetof", "out", "pointerof", "private", "protected", "pub", "require", "rescue", "responds_to", "return", "select", "self", "sizeof", "spawn", "struct", "super", "then", "trait", "true", "type", "typeof", "uninitialized", "union", "unless", "unsafe", "until", "verbatim", "when", "while", "with", "yield"]
+# Words that are no name for a method, a getter or a parameter in generated code.
+def keyword?(s : String) : Bool
+  case s
+  when "abstract", "alias", "annotation", "as", "asm", "begin", "break", "case", "class", "def", "defer", "do", "else", "elsif", "end", "ensure", "enum", "extend", "false", "for", "fun", "group", "if", "impl", "import", "in", "include", "instance_sizeof", "is_a", "lib", "macro", "module", "next", "nil", "of", "offsetof", "out", "pointerof", "private", "protected", "pub", "require", "rescue", "responds_to", "return", "select", "self", "sizeof", "spawn", "struct", "super", "then", "trait", "true", "type", "typeof", "uninitialized", "union", "unless", "unsafe", "until", "verbatim", "when", "while", "with", "yield"
+    true
+  else
+    false
+  end
+end
 
-METHODS = ["clone", "crystal_type_id", "dup", "finalize", "hash", "initialize", "inspect", "itself", "new", "not_nil", "object_id", "pretty_print", "tap", "to_json", "to_s", "try"]
+# The methods every object already has.
+def method?(s : String) : Bool
+  case s
+  when "clone", "crystal_type_id", "dup", "finalize", "hash", "initialize", "inspect", "itself", "new", "not_nil", "object_id", "pretty_print", "tap", "to_json", "to_s", "try"
+    true
+  else
+    false
+  end
+end
 
 # Types the generated code itself names, so a schema's type of the same name is renamed.
-pub TYPES = ["Access", "Annotation", "Any", "Arg", "Array", "Atomic", "Bool", "Box", "Bytes", "Call", "Channel", "Char", "Check", "Class", "Client", "Coerce", "Comparable", "Context", "Deque", "Dir", "Encode", "Encodes", "Enum", "Enumerable", "Error", "Exception", "Fiber", "Field", "File", "Float", "Float32", "Float64", "GraphQLError", "Guarded", "Hash", "ID", "IO", "Incremental", "Indexable", "Int", "Int16", "Int32", "Int64", "Int8", "Iterable", "Iterator", "JSON", "Later", "List", "Loader", "Math", "Maybe", "Module", "Mutex", "NamedTuple", "Names", "Nil", "Number", "Object", "ObjectType", "Other", "Page", "Path", "Payload", "Pointer", "Proc", "Process", "Program", "Random", "Range", "Reference", "Regex", "Registry", "Request", "Result", "ScalarType", "Self", "Service", "Set", "Shape", "Signal", "Sink", "Slice", "Source", "String", "Struct", "Symbol", "Thread", "Time", "Tuple", "UInt16", "UInt32", "UInt64", "UInt8", "UUID", "Union", "UnionType", "UploadFile", "Value", "Values"]
+pub def reserved_type?(s : String) : Bool
+  case s
+  when "Access", "Annotation", "Any", "Arg", "Array", "Atomic", "Bool", "Box", "Bytes", "Call", "Channel", "Char", "Check", "Class", "Client", "Coerce", "Comparable", "Context", "Deque", "Dir", "Encode", "Encodes", "Enum", "Enumerable", "Error", "Exception", "Fiber", "Field", "File", "Float", "Float32", "Float64", "GraphQLError", "Guarded", "Hash", "ID", "IO", "Incremental", "Indexable", "Int", "Int16", "Int32", "Int64", "Int8", "Iterable", "Iterator", "JSON", "Later", "List", "Loader", "Math", "Maybe", "Module", "Mutex", "NamedTuple", "Names", "Nil", "Number", "Object", "ObjectType", "Other", "Page", "Path", "Payload", "Pointer", "Proc", "Process", "Program", "Random", "Range", "Reference", "Regex", "Registry", "Request", "Result", "ScalarType", "Self", "Service", "Set", "Shape", "Signal", "Sink", "Slice", "Source", "String", "Struct", "Symbol", "Thread", "Time", "Tuple", "UInt16", "UInt32", "UInt64", "UInt8", "UUID", "Union", "UnionType", "UploadFile", "Value", "Values"
+    true
+  else
+    false
+  end
+end
 
 pub def literal(s : String) : String
   s.inspect
@@ -84,7 +105,7 @@ end
 # A GraphQL type's name as an iyi type's: itself where it can be one.
 pub def type_name(s : String) : String
   r = !s.includes?("_") && upper?(s.chars[0]) ? s : pascal(s)
-  TYPES.includes?(r) ? r + "Type" : r
+  reserved_type?(r) ? r + "Type" : r
 end
 
 # *base*, or the first of `base2`, `base_2` and on that *taken* does not hold, which it then does.
@@ -109,7 +130,7 @@ pub def method_name(key : String) : String
   s = "u_" + s if key.starts_with?("_") || s.empty?
   s = "x_" + s if s.starts_with?("gql")
   s = "f_" + s unless lower?(s.chars[0])
-  KEYWORDS.includes?(s) || METHODS.includes?(s) ? s + "_" : s
+  keyword?(s) || method?(s) ? s + "_" : s
 end
 
 # The parameter dsl reads as the argument *arg*, or nil when no iyi name does:
@@ -126,6 +147,6 @@ def param(name : String, arg : String) : String?
   return nil unless lower?(c) || c == '_'
   # `ctx`, `info` and `page` are dsl's own; a trailing underscore is dropped by camelCase.
   special = name == "ctx" || name == "info" || name == "page"
-  made = special || KEYWORDS.includes?(name) ? name + "_" : name
+  made = special || keyword?(name) ? name + "_" : name
   camel(made) == arg ? made : nil
 end

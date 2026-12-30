@@ -1,0 +1,152 @@
+"""Every name a reserved word, and "quotes" with #{braces} and \ in text."""
+type Query {
+  end: String
+  type(type: type, group: group_in, out: Int = 1, defer: Boolean, self: String = "a #{b}", end: ID, ctx: Int, info: Int, page: Int, with: Int, orderBy: type = nil): group
+  group: group
+  defer: defer
+  out: out
+  self: self
+  def: def
+  class: class
+  nil: Nil
+  String: String_t
+  Int32: Int32
+  Time: Time
+  hash: Int!
+  initialize: Int!
+  value: Int
+  request: Int
+  _id: ID
+  URL: String
+  url: String
+  Url: String
+  gql_name: Int
+  puts: Int
+  if(if: Boolean!): Int
+  node(id: ID!): node
+  u: u
+  lonely: lonely
+  pet: Pet
+  shelter: Shelter
+}
+
+type Mutation {
+  """Takes an argument described."""
+  send(
+    """The input."""
+    in: in!
+    raise: String = "x" @deprecated(reason: "no")
+  ): Int @deprecated(reason: "gone")
+}
+
+type Subscription {
+  end(next: Int): node
+}
+
+type group implements node {
+  end: String
+  type: type!
+  self: group
+  id: ID!
+  kids(first: Int): [group!]!
+  as: [node!]!
+  one: node
+}
+
+interface node {
+  id: ID!
+  self: node
+  as: [node!]!
+  one: node
+}
+
+interface lonely {
+  begin: Int
+}
+
+union u = group | defer | out
+
+type defer {
+  class: class
+  yield: Int
+}
+
+type out {
+  module(require: [[in!]]!): Int
+}
+
+type self { def: def }
+type def { self: self }
+type class { then: Int! }
+type Nil { nil: Nil }
+type String_t { String: Int }
+type Int32 { Int32: Int32 }
+type Time { raw: unsafe, d: Date! }
+
+"""An orphan no field reaches."""
+type impl implements node {
+  id: ID!
+  self: node
+  as: [node!]!
+  one: node
+}
+
+interface Pet implements node {
+  id: ID!
+  self: node
+  as: [node!]!
+  one: node
+  mate: Pet
+  litter: [Pet!]!
+  name(short: Boolean = false): String
+}
+
+type Dog implements Pet & node {
+  id: ID!
+  self: Dog!
+  as: [node!]!
+  one: group
+  mate: Dog
+  litter: [Dog!]!
+  name(short: Boolean = false, upper: Boolean): String!
+}
+
+type Shelter {
+  pets: [Pet!]!
+}
+
+enum type {
+  nil
+  is_a
+  responds_to
+  as
+  Unknown
+  UNKNOWN
+  end
+  self
+  class
+  String
+  A_B
+  """Lower."""
+  a_b
+  _x @deprecated(reason: "old")
+  V1
+  v1
+}
+
+input group_in { x: Int }
+
+input in {
+  in: in
+  nil: Int = 3
+  type: type = end
+  Array: [type!] = [nil, self]
+  float: Float = 2.5
+  if: [String] = ["a"]
+  gql_values: Int
+  h: Int
+  v: Int
+}
+
+scalar unsafe
+scalar Date
