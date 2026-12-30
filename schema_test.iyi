@@ -1,0 +1,71 @@
+module schema_test
+
+import dsl::*
+import engine
+import sdl
+import schema::{Schema}
+
+enum CacheControlScope
+  Public
+  Private
+  Team
+end
+
+# The application's own scope type, described before the directive that names it.
+class Early
+  graphql_type "Query"
+
+  @[Field]
+  def scope : CacheControlScope
+    CacheControlScope::Team
+  end
+
+  @[Field(directives: "@cacheControl(maxAge: 60, scope: PRIVATE)")]
+  def held : String
+    "held"
+  end
+end
+
+# The same, described after it.
+class Late
+  graphql_type "Query"
+
+  @[Field(directives: "@cacheControl(maxAge: 60, scope: PRIVATE)")]
+  def held : String
+    "held"
+  end
+
+  @[Field]
+  def scope : CacheControlScope
+    CacheControlScope::Team
+  end
+end
+
+class Cached
+  graphql_type "Query", directives: "@cacheControl(maxAge: 300)"
+
+  @[Field(directives: "@cacheControl(maxAge: 60, scope: PRIVATE)")]
+  def held : String
+    "held"
+  end
+end
+
+def built(source : String) : Schema
+  schema = GraphqlIyi::Sdl.parse(source)
+  schema.is_a?(Schema) ? schema : raise("not a schema: " + source)
+end
+
+test "using @cacheControl defines it and its scope, so the exported schema parses" do
+  printed = GraphqlIyi::Sdl.print(GraphqlIyi::Engine.build(query: Cached.new).schema)
+  assert_eq "directive @cacheControl(maxAge: Int, scope: CacheControlScope, inheritMaxAge: Boolean) on FIELD_DEFINITION | OBJECT | INTERFACE | UNION\n\ntype Query @cacheControl(maxAge: 300) {\n  held: String! @cacheControl(maxAge: 60, scope: PRIVATE)\n}\n\nenum CacheControlScope {\n  PUBLIC\n  PRIVATE\n}", printed
+  assert_eq printed, GraphqlIyi::Sdl.print(built(printed))
+end
+
+test "a CacheControlScope the application declares is the one kept, in either order" do
+  early = GraphqlIyi::Sdl.print(GraphqlIyi::Engine.build(query: Early.new).schema)
+  late = GraphqlIyi::Sdl.print(GraphqlIyi::Engine.build(query: Late.new).schema)
+  wanted = "enum CacheControlScope {\n  PUBLIC\n  PRIVATE\n  TEAM\n}"
+  assert early.includes?(wanted)
+  assert late.includes?(wanted)
+  assert_eq late, GraphqlIyi::Sdl.print(built(late))
+end
