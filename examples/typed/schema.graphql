@@ -1,0 +1,46 @@
+type Query {
+  films(first: Int = null): [Film!]!
+  search(text: String!): [Found!]!
+}
+
+type Film implements Titled {
+  id: ID!
+  title: String!
+  genre: Genre!
+  director: Person!
+  tagline: String!
+}
+
+interface Titled {
+  title: String!
+}
+
+enum Genre {
+  DRAMA
+  SCI_FI
+}
+
+type Person {
+  name: String!
+}
+
+union Found = Film | Series
+
+type Series implements Titled {
+  title: String!
+  seasons: Int!
+}
+
+type Mutation {
+  addFilm(film: NewFilm!): Film!
+}
+
+input NewFilm {
+  title: String!
+  genre: Genre! = DRAMA
+  director: String
+}
+
+type Subscription {
+  premiere: Film!
+}

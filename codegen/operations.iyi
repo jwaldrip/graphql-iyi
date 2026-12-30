@@ -1,0 +1,1125 @@
+module codegen/operations
+
+# Typed operations from a validated document: one module for each file that has
+# operations, and one for what they share (enums, input objects, fragments).
+
+import std/indexable
+import std/text
+import std/enumerable
+import std/digest::{SHA256}
+import std/json::{Any}
+import ast::{Document, Definition, OperationDefinition, OperationKind, FragmentDefinition, VariableDefinition}
+import ast::{Selection, Field, FragmentSpread, InlineFragment, Directive, Argument, TypeKind}
+import ast::{TypeNode, NamedType, ListType, NonNullType, StringValue, BooleanValue}
+import schema::{Schema, TypeDef, TypeRef, FieldDef}
+import wire::{GraphQLError, Location}
+import execution::{Names}
+import language
+import codegen/names::{literal, camel, snake, pascal, type_name, unique, method_name, TYPES}
+
+pub class Options
+  getter module_path : String
+  getter alias_path : String
+  getter scalars : Hash(String, String)
+  getter imports : Hash(String, String)
+  getter strict_scalars : Bool
+  # Each documents file and the line its text starts on; empty for one document.
+  getter files : Array(Tuple(String, Int32))
+
+  def initialize(@module_path : String, @alias_path : String, @scalars : Hash(String, String), @imports : Hash(String, String), @strict_scalars : Bool, @files : Array(Tuple(String, Int32)))
+  end
+end
+
+# One module being written: its declarations and the names they use.
+class Mod
+  getter uses : Hash(String, Bool)
+  getter blocks : Array(String)
+
+  def initialize(@uses : Hash(String, Bool), @shared : Bool)
+    @blocks = [] of String
+  end
+
+  def shared? : Bool
+    @shared
+  end
+
+  def use(name : String) : Nil
+    @uses[name] = true
+    nil
+  end
+end
+
+# A selection set and the type it is selected on.
+class Part
+  getter selections : Array(Selection)
+  getter on : String
+  getter conditional : Bool
+
+  def initialize(@selections : Array(Selection), @on : String, @conditional : Bool)
+  end
+end
+
+# One response key of a struct.
+class Slot
+  getter key : String
+  getter field : FieldDef
+  getter parts : Array(Part)
+  # Selected somewhere without `@skip` or `@include`.
+  property always : Bool
+
+  def initialize(@key : String, @field : FieldDef)
+    @parts = [] of Part
+    @always = false
+  end
+end
+
+# A fragment the struct has a getter for: a named one, or a deferred inline one.
+class Spread
+  getter node : UInt64
+  getter fragment : String?
+  getter inline : Part?
+  getter deferral : Directive?
+  # Reached through a type condition the type asked for does not always meet.
+  getter narrowed : Bool
+  property conditional : Bool
+
+  def initialize(@node : UInt64, @fragment : String?, @inline : Part?, @deferral : Directive?, @conditional : Bool, @narrowed : Bool)
+  end
+end
+
+class Collected
+  getter slots : Hash(String, Slot)
+  getter spreads : Array(Spread)
+  # Something is selected only for a type narrower than the one selected on.
+  property specific : Bool
+
+  def initialize
+    @slots = {} of String => Slot
+    @spreads = [] of Spread
+    @specific = false
+  end
+end
+
+# A `field` of a generated struct.
+class Member
+  getter method : String
+  getter key : String
+  getter type : String
+  # Waited for before a deferred fragment reads.
+  getter required : Bool
+
+  def initialize(@method : String, @key : String, @type : String, @required : Bool)
+  end
+end
+
+# A getter of a generated struct that is no response key: a fragment, or `value`.
+class Getter
+  getter method : String
+  getter type : String
+  getter expr : String
+  # The fragment's struct when it is read with the object itself.
+  getter needs : String?
+
+  def initialize(@method : String, @type : String, @expr : String, @needs : String? = nil)
+  end
+end
+
+pub class Generator
+  getter errors : Array(GraphQLError)
+  # Each operation's document as its `DOCUMENT` holds it, by operation name.
+  getter documents : Array(String)
+
+  def initialize(@schema : Schema, @document : Document, @options : Options)
+    @errors = [] of GraphQLError
+    @documents = [] of String
+    @fragments = {} of String => FragmentDefinition
+    @operations = {} of String => OperationDefinition
+    @taken = {} of String => Bool
+    TYPES.each { |t| @taken[t] = true; nil }
+    @options.scalars.values.each { |t| @taken[t] = true; nil }
+    @fragment_structs = {} of String => String
+    @enums = {} of String => String
+    @inputs = {} of String => String
+    @shared = {} of String => Mod
+    @shared_uses = {} of String => Bool
+    @labels = {} of UInt64 => String
+    @user_labels = {} of String => Bool
+    @possible = {} of String => Array(String)
+  end
+
+  # Path and text of each module, sorted by path. Empty when `errors` is not.
+  def files : Array(Tuple(String, String))
+    none = [] of Tuple(String, String)
+    index
+    return none unless @errors.empty?
+    stems = file_stems
+    shared_stem = stems.includes?("types") ? "shared_types" : "types"
+    modules = {} of String => Mod
+    homes = {} of String => Tuple(String, Int32)
+    names = @operations.keys.sorted
+    # Every struct first: a fragment two operations spread has one label for each
+    # `@defer` in it, and an operation's text is made once all are given.
+    names.each do |name|
+      op = @operations[name]
+      stem = stems[file_of(op.loc.line)]
+      m = modules[stem]?
+      if m.nil?
+        m = Mod.new({} of String => Bool, false)
+        modules[stem] = m
+      end
+      homes[name] = {stem, m.blocks.size}
+      m.blocks << ""
+      root = root_of(op.kind)
+      build(m, pascal(name) + "Data", root, [Part.new(op.selections, root, false)])
+      nil
+    end
+    names.each do |name|
+      home = homes[name]
+      m = modules[home[0]]
+      text = document_text(@operations[name])
+      @documents << text
+      m.blocks[home[1]] = operation_text(m, name, @operations[name], text)
+      nil
+    end
+    return none unless @errors.empty?
+    out_ = {} of String => String
+    shared_names = @shared.keys.sorted
+    unless shared_names.empty?
+      m = Mod.new(@shared_uses, true)
+      shared_names.each do |k|
+        @shared[k].blocks.each { |b| m.blocks << b; nil }
+        nil
+      end
+      out_[shared_stem + ".iyi"] = module_text(m, shared_stem, shared_stem)
+    end
+    modules.keys.sorted.each do |stem|
+      out_[stem + ".iyi"] = module_text(modules[stem], stem, shared_stem)
+      nil
+    end
+    out_.keys.sorted.map { |k| {k, out_[k]} }
+  end
+
+  # ---- the documents ----
+
+  private def index : Nil
+    @document.definitions.each do |d|
+      case d
+      when FragmentDefinition
+        @fragments[d.name] = d
+        user_labels(d.selections)
+      when OperationDefinition
+        name = d.name
+        if name
+          @operations[name] = d
+        else
+          fail("Name this operation: gqlgen makes its types from the name.", d.loc.line, d.loc.column)
+        end
+        user_labels(d.selections)
+      end
+      nil
+    end
+    # Names a consumer imports are settled before any that are built from them.
+    @operations.keys.sorted.each do |name|
+      op = @operations[name]
+      base = pascal(name)
+      unique(base + kind_name(op.kind), @taken)
+      unique(base + "Data", @taken)
+      nil
+    end
+    @fragments.keys.sorted.each do |name|
+      @fragment_structs[name] = unique(type_name(name), @taken)
+      nil
+    end
+  end
+
+  private def fail(message : String, line : Int32, column : Int32) : Nil
+    @errors << GraphQLError.new(message, "GRAPHQL_VALIDATION_FAILED", [Location.new(line, column)])
+    nil
+  end
+
+  private def user_labels(selections : Array(Selection)) : Nil
+    selections.each do |s|
+      case s
+      when Field
+        user_labels(s.selections)
+      when InlineFragment
+        remember_label(s.directives)
+        user_labels(s.selections)
+      when FragmentSpread
+        remember_label(s.directives)
+      end
+      nil
+    end
+  end
+
+  private def remember_label(directives : Array(Directive)) : Nil
+    directives.each do |d|
+      if d.name == "defer" && (l = label_argument(d))
+        @user_labels[l] = true
+      end
+      nil
+    end
+  end
+
+  private def label_argument(d : Directive) : String?
+    a = d.arguments.find { |x| x.name == "label" }
+    return nil if a.nil?
+    v = a.value
+    v.is_a?(StringValue) ? v.value : nil
+  end
+
+  private def file_stems : Array(String)
+    return ["operations"] if @options.files.empty?
+    taken = {} of String => Bool
+    @options.files.map do |f|
+      base = f[0]
+      at = base.rindex('/')
+      base = base[at + 1, base.size - at - 1] if at
+      dot = base.rindex('.')
+      base = base[0, dot] if dot && dot > 0
+      made = [] of String
+      snake(base).each_char do |c|
+        made << (((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')) ? c.to_s : "_")
+        nil
+      end
+      stem = made.join
+      stem = "m_" + stem if stem.empty? || !(stem.chars[0] >= 'a' && stem.chars[0] <= 'z')
+      unique(stem, taken, "_")
+    end
+  end
+
+  private def file_of(line : Int32) : Int32
+    found = 0
+    i = 0
+    @options.files.each do |f|
+      found = i if f[1] <= line
+      i += 1
+    end
+    found
+  end
+
+  private def kind_name(kind : OperationKind) : String
+    return "Query" if kind == OperationKind::Query
+    kind == OperationKind::Mutation ? "Mutation" : "Subscription"
+  end
+
+  private def root_of(kind : OperationKind) : String
+    return @schema.query if kind == OperationKind::Query
+    r = kind == OperationKind::Mutation ? @schema.mutation : @schema.subscription
+    r || @schema.query
+  end
+
+  # ---- an operation ----
+
+  private def operation_text(m : Mod, name : String, op : OperationDefinition, document : String) : String
+    base = pascal(name)
+    struct_name = base + kind_name(op.kind)
+    data = base + "Data"
+    m.use("Request")
+    m.use("Client")
+    getters = [] of String
+    params = [] of String
+    optional = [] of String
+    sets = [] of String
+    taken = {} of String => Bool
+    ["request", "run", "each", "subscribe", "initialize"].each { |x| taken[x] = true; nil }
+    op.variables.each do |v|
+      method = unique(method_name(v.name), taken, "_")
+      t = v.type
+      nonnull = t.is_a?(NonNullType)
+      core = variable_type(m, t)
+      if nonnull && v.default.nil?
+        getters << "  getter #{method} : #{core}"
+        params << "@#{method} : #{core}"
+        sets << "    v[#{literal(v.name)}] = Encode.from(@#{method})"
+      else
+        m.use("Maybe")
+        type = "Maybe(#{nonnull ? core : core + "?"})"
+        getters << "  getter #{method} : #{type}"
+        optional << "@#{method} : #{type} = #{type}.new(false, nil)"
+        sets << "    v[#{literal(v.name)}] = Encode.from(@#{method}) if @#{method}.given"
+      end
+      m.use("Encode")
+      nil
+    end
+    params.concat(optional)
+    lines = ["pub struct #{struct_name}", "  DOCUMENT = " + literal(document)]
+    lines.concat(getters)
+    unless params.empty?
+      lines << ""
+      lines << "  def initialize(#{params.join(", ")})"
+      lines << "  end"
+    end
+    lines << ""
+    lines << "  def request : Request"
+    named = ["DOCUMENT"]
+    unless sets.empty?
+      m.use("Any")
+      lines << "    v = {} of String => Any"
+      lines.concat(sets)
+      named << "variables: v"
+    end
+    named << "operation_name: #{literal(name)}"
+    if incremental?(op.selections, {} of String => Bool)
+      m.use("Incremental")
+      named << "incremental: Incremental::V2"
+    end
+    lines << "    Request.new(#{named.join(", ")})"
+    lines << "  end"
+    lines << ""
+    if op.kind == OperationKind::Subscription
+      m.use("Result")
+      lines << "  def subscribe(client : Client, &block : Result(#{data}) -> Bool) : Nil"
+      lines << "    client.subscribe(request, #{data}, &block)"
+      lines << "  end"
+    else
+      m.use("Result")
+      lines << "  def run(client : Client) : Result(#{data})"
+      lines << "    client.call(request, #{data})"
+      lines << "  end"
+      lines << ""
+      lines << "  def each(client : Client, &block : Result(#{data}) -> Bool) : Nil"
+      lines << "    client.each(request, #{data}, &block)"
+      lines << "  end"
+    end
+    lines << "end"
+    lines.join("\n")
+  end
+
+  private def incremental?(selections : Array(Selection), seen : Hash(String, Bool)) : Bool
+    selections.any? do |s|
+      case s
+      when Field
+        s.directives.any? { |d| d.name == "stream" } || incremental?(s.selections, seen)
+      when InlineFragment
+        !deferred(s.directives).nil? || incremental?(s.selections, seen)
+      else
+        if !deferred(s.directives).nil?
+          true
+        elsif seen.has_key?(s.name)
+          false
+        else
+          seen[s.name] = true
+          incremental?(@fragments[s.name].selections, seen)
+        end
+      end
+    end
+  end
+
+  # ---- collecting ----
+
+  # The `@defer` that applies: `if: false` turns one off.
+  private def deferred(directives : Array(Directive)) : Directive?
+    directives.find do |d|
+      d.name == "defer" && !d.arguments.any? { |a| a.name == "if" && literal?(a, false) }
+    end
+  end
+
+  private def literal?(a : Argument, flag : Bool) : Bool
+    v = a.value
+    v.is_a?(BooleanValue) && v.value == flag
+  end
+
+  # Whether `@skip` or `@include` may leave the selection out.
+  private def conditional?(directives : Array(Directive)) : Bool
+    directives.any? do |d|
+      (d.name == "include" && !d.arguments.any? { |a| literal?(a, true) }) || (d.name == "skip" && !d.arguments.any? { |a| literal?(a, false) })
+    end
+  end
+
+  private def possible(name : String) : Array(String)
+    found = @possible[name]?
+    return found if found
+    made = @schema.possible(name)
+    @possible[name] = made
+    made
+  end
+
+  private def abstract?(name : String) : Bool
+    t = @schema.type?(name)
+    t ? (t.kind == TypeKind::Union || t.kind == TypeKind::Interface) : false
+  end
+
+  # Whether a condition on *on* holds for every object of *target*, or, with no
+  # target, for everything *root* can be.
+  private def applies?(on : String, target : String?, root : String) : Bool
+    return possible(on).includes?(target) if target
+    return true if on == root
+    all = possible(on)
+    possible(root).all? { |t| all.includes?(t) }
+  end
+
+  private def collect(parts : Array(Part), target : String?, root : String) : Collected
+    into = Collected.new
+    parts.each do |p|
+      walk(p.selections, p.on, p.conditional, false, target, root, into)
+      nil
+    end
+    into
+  end
+
+  # With a *target*, what an object of that type answers; without, what every
+  # object of *root* does.
+  private def walk(selections : Array(Selection), on : String, conditional : Bool, narrowed : Bool, target : String?, root : String, into : Collected) : Nil
+    selections.each do |s|
+      case s
+      when Field
+        add_field(s, target || on, on, conditional || conditional?(s.directives), into)
+        into.specific = true if narrowed
+      when InlineFragment
+        under = s.type_condition || on
+        if applies?(under, target, root)
+          narrow = narrowed || !applies?(under, nil, root)
+          if d = deferred(s.directives)
+            part = Part.new(s.selections, under, false)
+            into.spreads << Spread.new(s.object_id, nil, part, d, conditional || conditional?(s.directives), narrow)
+            into.specific = true if narrow
+          else
+            walk(s.selections, under, conditional || conditional?(s.directives), narrow, target, root, into)
+          end
+        end
+      else
+        f = @fragments[s.name]
+        if applies?(f.type_condition, target, root)
+          narrow = narrowed || !applies?(f.type_condition, nil, root)
+          add_spread(s, conditional || conditional?(s.directives), narrow, into)
+          into.specific = true if narrow
+        end
+      end
+      nil
+    end
+  end
+
+  private def add_field(node : Field, on : String, written_on : String, conditional : Bool, into : Collected) : Nil
+    key = node.response_key
+    slot = into.slots[key]?
+    if slot.nil?
+      found = @schema.field_on(on, node.name) || @schema.field_on(written_on, node.name)
+      return if found.nil?
+      slot = Slot.new(key, found)
+      into.slots[key] = slot
+    end
+    slot.always = true unless conditional
+    slot.parts << Part.new(node.selections, slot.field.type.name, conditional)
+    nil
+  end
+
+  private def add_spread(node : FragmentSpread, conditional : Bool, narrowed : Bool, into : Collected) : Nil
+    d = deferred(node.directives)
+    if d.nil?
+      found = into.spreads.find { |x| x.deferral.nil? && x.fragment == node.name }
+      if found
+        found.conditional = false unless conditional
+        return
+      end
+    end
+    into.spreads << Spread.new(node.object_id, node.name, nil, d, conditional, narrowed)
+    nil
+  end
+
+  # ---- structs ----
+
+  private def build(m : Mod, name : String, type : String, parts : Array(Part)) : Nil
+    abstract?(type) ? build_abstract(m, name, type, parts) : build_object(m, name, type, parts)
+    nil
+  end
+
+  private def build_object(m : Mod, name : String, type : String, parts : Array(Part)) : Nil
+    slot = m.blocks.size
+    m.blocks << ""
+    found = collect(parts, type, type)
+    taken = {} of String => Bool
+    members = members_of(m, name, found, taken)
+    getters = getters_of(m, name, type, found.spreads, taken)
+    m.blocks[slot] = struct_text(m, name, members, getters, nil)
+    nil
+  end
+
+  private def build_abstract(m : Mod, name : String, type : String, parts : Array(Part)) : Nil
+    slot = m.blocks.size
+    m.blocks << ""
+    common = collect(parts, nil, type)
+    taken = {"typename" => true, "value" => true}
+    members = [Member.new("typename", "__typename", "String", false)]
+    if t = common.slots["__typename"]?
+      common.slots.delete("__typename") if t.field.name == "__typename"
+    end
+    members.concat(members_of(m, name, common, taken))
+    cases = [] of Tuple(String, String)
+    possible(type).sorted.each do |t|
+      found = collect(parts, t, type)
+      next nil unless found.specific
+      made = unique(name + pascal(t), @taken)
+      cases << {t, made}
+      build_member(m, made, t, found)
+      nil
+    end
+    shared_other
+    m.use("Other") unless m.shared?
+    types = cases.map { |c| c[1] }
+    types << "Other"
+    union = types.join(" | ")
+    getters = [Getter.new("value", union, "got_value")]
+    getters.concat(getters_of(m, name, type, common.spreads, taken))
+    m.blocks[slot] = struct_text(m, name, members, getters, cases)
+    nil
+  end
+
+  # An abstract selection's struct for one of its types: every field that type
+  # answers, and the fragments only it has.
+  private def build_member(m : Mod, name : String, type : String, found : Collected) : Nil
+    slot = m.blocks.size
+    m.blocks << ""
+    taken = {} of String => Bool
+    members = members_of(m, name, found, taken)
+    getters = getters_of(m, name, type, found.spreads.select { |s| s.narrowed }, taken)
+    m.blocks[slot] = struct_text(m, name, members, getters, nil)
+    nil
+  end
+
+  private def members_of(m : Mod, name : String, found : Collected, taken : Hash(String, Bool)) : Array(Member)
+    made = [] of Member
+    found.slots.values.each do |slot|
+      method = unique(method_name(slot.key), taken, "_")
+      type = output_type(m, slot.field.type, name + pascal(method), slot)
+      unless slot.always
+        m.use("Maybe")
+        type = "Maybe(#{type})"
+      end
+      made << Member.new(method, slot.key, type, slot.always)
+      nil
+    end
+    made
+  end
+
+  private def output_type(m : Mod, ref : TypeRef, child : String, slot : Slot) : String
+    if ref.non_null?
+      output_core(m, ref.nullable, child, slot)
+    else
+      output_core(m, ref, child, slot) + "?"
+    end
+  end
+
+  private def output_core(m : Mod, ref : TypeRef, child : String, slot : Slot) : String
+    inner = ref.of
+    return "Array(#{output_type(m, inner, child, slot)})" if ref.wrap.list? && inner
+    t = @schema.type?(ref.name)
+    if t.nil?
+      any(m)
+    elsif t.kind == TypeKind::Scalar
+      scalar_type(m, ref.name)
+    elsif t.kind == TypeKind::Enum
+      enum_type(m, ref.name)
+    else
+      made = unique(child, @taken)
+      # With one selection of the field, what is in it is there when the field is.
+      parts = slot.parts.map { |p| Part.new(p.selections, p.on, p.conditional && slot.parts.size > 1) }
+      build(m, made, ref.name, parts)
+      made
+    end
+  end
+
+  private def any(m : Mod) : String
+    m.use("Any")
+    "Any"
+  end
+
+  private def scalar_type(m : Mod, name : String) : String
+    case name
+    when "Int"     then "Int32"
+    when "Float"   then "Float64"
+    when "String"  then "String"
+    when "Boolean" then "Bool"
+    when "ID"
+      m.use("ID")
+      "ID"
+    else
+      mapped = @options.scalars[name]?
+      if mapped
+        use_scalar(m, mapped)
+        mapped
+      else
+        if @options.strict_scalars
+          message = "No --scalar for #{name}, and --strict-scalars is set."
+          @errors << GraphQLError.new(message, "GRAPHQL_VALIDATION_FAILED") unless @errors.any? { |e| e.text == message }
+        end
+        any(m)
+      end
+    end
+  end
+
+  private def use_scalar(m : Mod, mapped : String) : Nil
+    if @options.imports.has_key?(mapped)
+      m.use("scalar:" + mapped)
+    elsif mapped == "Time" || mapped == "UUID" || mapped == "Any" || mapped == "ID"
+      m.use(mapped)
+    end
+    nil
+  end
+
+  # ---- fragments ----
+
+  private def fragment_struct(m : Mod, name : String) : String
+    made = @fragment_structs[name]
+    m.use("shared:" + made) unless m.shared?
+    return made if @shared.has_key?("2" + made)
+    f = @fragments[name]
+    home = Mod.new(@shared_uses, true)
+    @shared["2" + made] = home
+    build(home, made, f.type_condition, [Part.new(f.selections, f.type_condition, false)])
+    made
+  end
+
+  private def getters_of(m : Mod, owner : String, type : String, spreads : Array(Spread), taken : Hash(String, Bool)) : Array(Getter)
+    spreads.map { |s| getter_of(m, owner, type, s, taken) }
+  end
+
+  private def getter_of(m : Mod, owner : String, type : String, s : Spread, taken : Hash(String, Bool)) : Getter
+    deferral = s.deferral
+    fragment = s.fragment
+    written = deferral ? label_argument(deferral) : nil
+    base = fragment ? method_name(fragment) : (written ? method_name(written) : "deferred")
+    method = unique(base, taken, "_")
+    label = deferral ? label_of(s.node, written, owner + "_" + method) : ""
+    if fragment
+      made = fragment_struct(m, fragment)
+    else
+      made = unique(owner + pascal(method), @taken)
+      part = s.inline
+      build(m, made, type, [part]) if part
+    end
+    if deferral
+      m.use("@client")
+      Getter.new(method, made + "?", "GraphqlIyi::Client.deferred(#{made}, v, #{literal(label)})")
+    elsif s.conditional
+      m.use("@client")
+      Getter.new(method, made + "?", "")
+    else
+      Getter.new(method, made, "", made)
+    end
+  end
+
+  private def label_of(node : UInt64, written : String?, default : String) : String
+    found = @labels[node]?
+    return found if found
+    label = written || unique(default, @user_labels, "_")
+    @labels[node] = label
+    label
+  end
+
+  private def shared_other : Nil
+    return if @shared.has_key?("3Other")
+    @shared_uses["Any"] = true
+    home = Mod.new(@shared_uses, true)
+    home.blocks << ["# A type an abstract selection asks nothing of by name.", "pub struct Other", "  getter type_name : String", "  getter raw : Any", "", "  def initialize(@type_name : String, @raw : Any)", "  end", "end"].join("\n")
+    @shared["3Other"] = home
+    nil
+  end
+
+  private def struct_text(m : Mod, name : String, members : Array(Member), getters : Array(Getter), cases : Array(Tuple(String, String))?) : String
+    lines = ["pub struct #{name}"]
+    plain = getters.empty? && !members.empty?
+    lines << "  graphql_data" if plain
+    members.each do |f|
+      m.use("field")
+      m.use("Field")
+      named = camel(f.method) == f.key ? "" : ", name: #{literal(f.key)}"
+      lines << "  field #{f.method} : #{f.type}#{named}"
+      nil
+    end
+    if plain
+      m.use("graphql_data")
+      lines << "end"
+      return lines.join("\n")
+    end
+    m.use("GraphQLError")
+    m.use("Any")
+    getters.each { |g| lines << "  getter #{g.method} : #{g.type}"; nil }
+    params = members.map { |f| "@#{f.method} : #{f.type}" }
+    params.concat(getters.map { |g| "@#{g.method} : #{g.type}" })
+    lines << ""
+    lines << "  def initialize(#{params.join(", ")})"
+    lines << "  end"
+    lines << ""
+    lines << "  def self.gql_input(v : Any?) : #{name} | GraphQLError"
+    lines << "    h = v ? v.as_h? : nil"
+    lines << "    return GraphQLError.new(\"Expected #{name}.\", \"BAD_USER_INPUT\") if v.nil? || h.nil?"
+    passed = [] of String
+    members.each do |f|
+      m.use("Coerce")
+      local = "got_" + f.method
+      passed << local
+      lines << "    #{local} = Coerce.to(#{f.type}, h[#{literal(f.key)}]?)"
+      lines << "    return #{local} if #{local}.is_a?(GraphQLError)"
+      nil
+    end
+    getters.each do |g|
+      local = "got_" + g.method
+      if cases && g.method == "value"
+        passed << local
+        lines << "    #{local} = gql_member(got_typename, v)"
+        lines << "    return #{local} if #{local}.is_a?(GraphQLError)"
+      elsif !g.expr.empty?
+        passed << g.expr
+      elsif need = g.needs
+        m.use("Coerce")
+        passed << local
+        lines << "    #{local} = Coerce.to(#{need}, v)"
+        lines << "    return #{local} if #{local}.is_a?(GraphQLError)"
+      else
+        # Under `@skip` or `@include`: read when its keys are there.
+        m.use("Coerce")
+        type = g.type[0, g.type.size - 1]
+        passed << local
+        lines << "    #{local} = nil.as(#{type}?)"
+        lines << "    if GraphqlIyi::Client.arrived?(#{type}, v)"
+        lines << "      read_#{g.method} = Coerce.to(#{type}, v)"
+        lines << "      return read_#{g.method} if read_#{g.method}.is_a?(GraphQLError)"
+        lines << "      #{local} = read_#{g.method}"
+        lines << "    end"
+      end
+      nil
+    end
+    lines << "    #{name}.new(#{passed.join(", ")})"
+    lines << "  end"
+    member_reader(m, lines, getters, cases)
+    arrival(m, lines, members, getters, cases)
+    lines << "end"
+    lines.join("\n")
+  end
+
+  private def member_reader(m : Mod, lines : Array(String), getters : Array(Getter), cases : Array(Tuple(String, String))?) : Nil
+    return if cases.nil?
+    union = getters[0].type
+    lines << ""
+    lines << "  private def self.gql_member(typename : String, v : Any) : #{union} | GraphQLError"
+    if cases.empty?
+      lines << "    Other.new(typename, v)"
+    else
+      m.use("Coerce")
+      lines << "    case typename"
+      cases.each do |c|
+        lines << "    when #{literal(c[0])}"
+        lines << "      Coerce.to(#{c[1]}, v)"
+        nil
+      end
+      lines << "    else"
+      lines << "      Other.new(typename, v)"
+      lines << "    end"
+    end
+    lines << "  end"
+    nil
+  end
+
+  # `gql_arrived?`, for the structs whose `field`s do not say when they are there:
+  # those that read a fragment from the same object, a type picked by
+  # `__typename`, or nothing of their own.
+  private def arrival(m : Mod, lines : Array(String), members : Array(Member), getters : Array(Getter), cases : Array(Tuple(String, String))?) : Nil
+    spreads = [] of String
+    getters.each do |g|
+      need = g.needs
+      spreads << need if need
+      nil
+    end
+    return if cases.nil? && spreads.empty? && !members.empty?
+    lines << ""
+    lines << "  def self.gql_arrived?(v : Any) : Bool"
+    if members.empty? && spreads.empty?
+      lines << "    !v.as_h?.nil?"
+      lines << "  end"
+      return
+    end
+    lines << "    h = v.as_h?"
+    lines << "    return false if h.nil?"
+    waited = members.select { |f| f.required && f.key != "__typename" }
+    waited.each do |f|
+      m.use("@client")
+      lines << "    got = h[#{literal(f.key)}]?"
+      lines << "    return false unless got && GraphqlIyi::Client.arrived?(#{f.type}, got)"
+      nil
+    end
+    # All optional: nothing tells an early read from a late one, so wait for every one.
+    if waited.empty? && spreads.empty? && cases.nil?
+      members.each do |f|
+        lines << "    return false unless h.has_key?(#{literal(f.key)})"
+        nil
+      end
+    end
+    spreads.each do |s|
+      m.use("@client")
+      lines << "    return false unless GraphqlIyi::Client.arrived?(#{s}, v)"
+      nil
+    end
+    if cases && !cases.empty?
+      lines << "    typename = h[\"__typename\"]?"
+      lines << "    case typename ? typename.as_s? : nil"
+      cases.each do |c|
+        m.use("@client")
+        lines << "    when #{literal(c[0])}"
+        lines << "      GraphqlIyi::Client.arrived?(#{c[1]}, v)"
+        nil
+      end
+      lines << "    else"
+      lines << "      true"
+      lines << "    end"
+    else
+      lines << "    true"
+    end
+    lines << "  end"
+    nil
+  end
+
+  # ---- enums, inputs, variables ----
+
+  private def enum_type(m : Mod, name : String) : String
+    made = @enums[name]?
+    if made.nil?
+      made = unique(type_name(name), @taken)
+      @enums[name] = made
+      enum_block(made, name)
+    end
+    m.use("shared:" + made) unless m.shared?
+    made
+  end
+
+  private def enum_block(made : String, name : String) : Nil
+    t = @schema.type?(name)
+    return if t.nil?
+    @shared_uses["Values"] = true
+    taken = {"Unknown" => true, "Nil" => true, "IsA" => true, "As" => true, "RespondsTo" => true}
+    members = [] of String
+    renamed = [] of String
+    t.values.each do |v|
+      constant = pascal(v.name)
+      constant = constant + "Value" if constant == "Unknown" || constant == "Nil" || constant == "IsA" || constant == "As" || constant == "RespondsTo"
+      constant = unique(constant, taken)
+      members << "  " + constant
+      renamed << "#{literal(constant)} => #{literal(v.name)}" unless Names.screaming(constant) == v.name
+      nil
+    end
+    members << "  Unknown"
+    open = renamed.empty? ? "@[Values(open: true)]" : "@[Values(open: true, names: {#{renamed.join(", ")}})]"
+    home = Mod.new(@shared_uses, true)
+    home.blocks << ([open, "pub enum #{made}"] + members + ["end"]).join("\n")
+    @shared["0" + made] = home
+    nil
+  end
+
+  private def input_type(m : Mod, name : String) : String
+    made = @inputs[name]?
+    if made.nil?
+      made = unique(type_name(name), @taken)
+      @inputs[name] = made
+      input_block(made, name)
+    end
+    m.use("shared:" + made) unless m.shared?
+    made
+  end
+
+  private def input_block(made : String, name : String) : Nil
+    t = @schema.type?(name)
+    return if t.nil?
+    home = Mod.new(@shared_uses, true)
+    @shared["1" + made] = home
+    home.use("graphql_data")
+    home.use("field")
+    home.use("Field")
+    lines = ["pub class #{made}", "  graphql_data"]
+    params = [] of String
+    optional = [] of String
+    taken = {} of String => Bool
+    t.input_fields.each do |f|
+      method = unique(method_name(f.name), taken, "_")
+      nonnull = f.type.non_null?
+      core = input_core(home, f.type.nullable)
+      type = nonnull ? core : core + "?"
+      if nonnull && f.default.nil?
+        params << "@#{method} : #{type}"
+      else
+        home.use("Maybe")
+        type = "Maybe(#{type})"
+        optional << "@#{method} : #{type} = #{type}.new(false, nil)"
+      end
+      named = camel(method) == f.name ? "" : ", name: #{literal(f.name)}"
+      lines << "  field #{method} : #{type}#{named}"
+      nil
+    end
+    params.concat(optional)
+    lines << ""
+    lines << "  def initialize(#{params.join(", ")})"
+    lines << "  end"
+    lines << "end"
+    home.blocks << lines.join("\n")
+    nil
+  end
+
+  private def input_core(m : Mod, ref : TypeRef) : String
+    inner = ref.of
+    if ref.wrap.list? && inner
+      item = input_core(m, inner.nullable)
+      return inner.non_null? ? "Array(#{item})" : "Array(#{item}?)"
+    end
+    input_named(m, ref.name)
+  end
+
+  private def input_named(m : Mod, name : String) : String
+    t = @schema.type?(name)
+    if t.nil?
+      any(m)
+    elsif t.kind == TypeKind::Enum
+      enum_type(m, name)
+    elsif t.kind == TypeKind::InputObject
+      input_type(m, name)
+    else
+      scalar_type(m, name)
+    end
+  end
+
+  # A variable's type without its outer `!`.
+  private def variable_type(m : Mod, t : TypeNode) : String
+    case t
+    when NonNullType
+      variable_type(m, t.of)
+    when ListType
+      of = t.of
+      item = variable_type(m, of)
+      of.is_a?(NonNullType) ? "Array(#{item})" : "Array(#{item}?)"
+    else
+      input_named(m, t.name)
+    end
+  end
+
+  # ---- a module's text ----
+
+  private def module_text(m : Mod, stem : String, shared_stem : String) : String
+    lines = ["# Generated by gqlgen. Do not edit.", "module " + module_name(stem), ""]
+    a = @options.alias_path
+    import_names(lines, m, a + "/dsl", ["graphql_data", "field", "Field", "Coerce", "Encode", "Maybe"])
+    import_names(lines, m, a + "/execution", ["ID", "Values"])
+    import_names(lines, m, a + "/wire", ["GraphQLError", "Request", "Incremental"])
+    import_names(lines, m, a + "/client", ["Client", "Result"])
+    lines << "import #{a}/client" if m.uses.has_key?("@client")
+    import_names(lines, m, "std/json", ["Any"])
+    import_names(lines, m, "std/time", ["Time"])
+    import_names(lines, m, "std/uuid", ["UUID"])
+    @options.imports.keys.sorted.each do |t|
+      lines << "import #{@options.imports[t]}::{#{t}}" if m.uses.has_key?("scalar:" + t)
+      nil
+    end
+    unless m.shared?
+      shared = [] of String
+      m.uses.keys.each do |k|
+        shared << k[7, k.size - 7] if k.starts_with?("shared:")
+        shared << k if k == "Other"
+        nil
+      end
+      lines << "import #{module_name(shared_stem)}::{#{shared.sorted.join(", ")}}" unless shared.empty?
+    end
+    m.blocks.each do |b|
+      lines << ""
+      lines << b
+      nil
+    end
+    lines.join("\n") + "\n"
+  end
+
+  private def import_names(lines : Array(String), m : Mod, path : String, names : Array(String)) : Nil
+    used = names.select { |n| m.uses.has_key?(n) }
+    lines << "import #{path}::{#{used.join(", ")}}" unless used.empty?
+    nil
+  end
+
+  private def module_name(stem : String) : String
+    @options.module_path.empty? ? stem : @options.module_path + "/" + stem
+  end
+
+  # ---- the text of `DOCUMENT` ----
+
+  private def document_text(op : OperationDefinition) : String
+    used = {} of String => Bool
+    reach(op.selections, used)
+    definitions = [] of Definition
+    selections = rewrite(op.selections, root_of(op.kind))
+    definitions << OperationDefinition.new(op.kind, op.name, op.variables, op.directives, selections, op.description, op.loc, op.block_description, op.name_loc, op.selections_loc)
+    used.keys.sorted.each do |name|
+      f = @fragments[name]
+      body = rewrite(f.selections, f.type_condition)
+      body = with_typename(body) if abstract?(f.type_condition)
+      definitions << FragmentDefinition.new(f.name, f.type_condition, f.directives, body, f.description, f.loc, f.block_description, f.name_loc, f.type_condition_loc)
+      nil
+    end
+    Language.print(Document.new(definitions))
+  end
+
+  private def reach(selections : Array(Selection), used : Hash(String, Bool)) : Nil
+    selections.each do |s|
+      case s
+      when Field
+        reach(s.selections, used)
+      when InlineFragment
+        reach(s.selections, used)
+      else
+        unless used.has_key?(s.name)
+          used[s.name] = true
+          reach(@fragments[s.name].selections, used)
+        end
+      end
+      nil
+    end
+  end
+
+  # `__typename` where an abstract struct reads it, and the labels given to `@defer`.
+  private def rewrite(selections : Array(Selection), on : String) : Array(Selection)
+    made = [] of Selection
+    selections.each do |s|
+      case s
+      when Field
+        below = s.selections
+        unless below.empty?
+          found = @schema.field_on(on, s.name)
+          type = found ? found.type.name : on
+          below = rewrite(below, type)
+          below = with_typename(below) if abstract?(type)
+        end
+        made << Field.new(s.name, s.alias_name, s.arguments, s.directives, below, s.loc, s.braces, s.selections_loc)
+      when InlineFragment
+        below = rewrite(s.selections, s.type_condition || on)
+        made << InlineFragment.new(s.type_condition, labelled(s.directives, s.object_id), below, s.loc, s.type_condition_loc)
+      else
+        made << FragmentSpread.new(s.name, labelled(s.directives, s.object_id), s.loc, s.name_loc)
+      end
+      nil
+    end
+    made
+  end
+
+  private def labelled(directives : Array(Directive), node : UInt64) : Array(Directive)
+    label = @labels[node]?
+    return directives if label.nil?
+    directives.map do |d|
+      if d.name == "defer" && label_argument(d).nil?
+        args = d.arguments.select { |a| a.name != "label" }
+        args << Argument.new("label", StringValue.new(label))
+        Directive.new(d.name, args, d.loc)
+      else
+        d
+      end
+    end
+  end
+
+  private def with_typename(selections : Array(Selection)) : Array(Selection)
+    there = selections.any? do |s|
+      s.is_a?(Field) ? (s.name == "__typename" && s.alias_name.nil? && s.directives.empty?) : false
+    end
+    return selections if there
+    made = [] of Selection
+    made << Field.new("__typename")
+    made.concat(selections)
+    made
+  end
+end
+
+# The id of a trusted document: the SHA-256 of its text.
+pub def manifest_id(document : String) : String
+  SHA256.hexdigest(document)
+end

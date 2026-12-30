@@ -1,0 +1,131 @@
+module codegen/names
+
+# GraphQL names as iyi names. Every answer is a function of its input alone.
+
+import std/indexable
+import std/text
+import std/enumerable
+
+# Words that are no name for a method, a getter or a parameter in generated code,
+# and the methods every object already has.
+KEYWORDS = ["abstract", "alias", "annotation", "as", "asm", "begin", "break", "case", "class", "def", "defer", "do", "else", "elsif", "end", "ensure", "enum", "extend", "false", "for", "fun", "group", "if", "impl", "import", "in", "include", "instance_sizeof", "is_a", "lib", "macro", "module", "next", "nil", "of", "offsetof", "out", "pointerof", "private", "protected", "pub", "require", "rescue", "responds_to", "return", "select", "self", "sizeof", "spawn", "struct", "super", "then", "trait", "true", "type", "typeof", "uninitialized", "union", "unless", "unsafe", "until", "verbatim", "when", "while", "with", "yield"]
+
+METHODS = ["clone", "crystal_type_id", "dup", "finalize", "hash", "initialize", "inspect", "itself", "new", "not_nil", "object_id", "pretty_print", "tap", "to_json", "to_s", "try"]
+
+# Types the generated code itself names, so a schema's type of the same name is renamed.
+pub TYPES = ["Access", "Annotation", "Any", "Arg", "Array", "Atomic", "Bool", "Box", "Bytes", "Call", "Channel", "Char", "Check", "Class", "Client", "Coerce", "Comparable", "Context", "Deque", "Dir", "Encode", "Encodes", "Enum", "Enumerable", "Error", "Exception", "Fiber", "Field", "File", "Float", "Float32", "Float64", "GraphQLError", "Guarded", "Hash", "ID", "IO", "Incremental", "Indexable", "Int", "Int16", "Int32", "Int64", "Int8", "Iterable", "Iterator", "JSON", "Later", "List", "Loader", "Math", "Maybe", "Module", "Mutex", "NamedTuple", "Names", "Nil", "Number", "Object", "ObjectType", "Other", "Page", "Path", "Payload", "Pointer", "Proc", "Process", "Program", "Random", "Range", "Reference", "Regex", "Registry", "Request", "Result", "ScalarType", "Self", "Service", "Set", "Shape", "Signal", "Sink", "Slice", "Source", "String", "Struct", "Symbol", "Thread", "Time", "Tuple", "UInt16", "UInt32", "UInt64", "UInt8", "UUID", "Union", "UnionType", "UploadFile", "Value", "Values"]
+
+pub def literal(s : String) : String
+  s.inspect
+end
+
+pub def upper?(c : Char) : Bool
+  c >= 'A' && c <= 'Z'
+end
+
+pub def lower?(c : Char) : Bool
+  c >= 'a' && c <= 'z'
+end
+
+# What dsl calls a method or a parameter of this name: the standard library's
+# `camelcase(lower: true)`.
+pub def camel(s : String) : String
+  parts = [] of String
+  up = false
+  s.each_char do |c|
+    if parts.empty?
+      parts << c.to_s.downcase
+    elsif c == '_'
+      up = true
+    elsif up
+      parts << c.to_s.upcase
+      up = false
+    else
+      parts << c.to_s
+    end
+  end
+  parts.join
+end
+
+# `hasNextPage` is `has_next_page`, `URLPath` is `url_path`.
+pub def snake(s : String) : String
+  chars = s.chars
+  parts = [] of String
+  i = 0
+  while i < chars.size
+    c = chars[i]
+    if upper?(c) && i > 0 && chars[i - 1] != '_'
+      before = chars[i - 1]
+      after_lower = i + 1 < chars.size && lower?(chars[i + 1])
+      parts << "_" if !upper?(before) || after_lower
+    end
+    parts << c.to_s.downcase
+    i += 1
+  end
+  parts.join
+end
+
+# `has_next`, `HAS_NEXT` and `hasNext` are all `HasNext`.
+pub def pascal(s : String) : String
+  made = [] of String
+  s.split('_').each do |part|
+    next nil if part.empty?
+    mixed = false
+    part.each_char { |c| mixed = true if lower?(c) }
+    rest = part[1, part.size - 1]
+    made << part[0, 1].upcase + (mixed ? rest : rest.downcase)
+    nil
+  end
+  r = made.join
+  return "V" if r.empty?
+  upper?(r.chars[0]) ? r : "V" + r
+end
+
+# A GraphQL type's name as an iyi type's: itself where it can be one.
+pub def type_name(s : String) : String
+  r = !s.includes?("_") && upper?(s.chars[0]) ? s : pascal(s)
+  TYPES.includes?(r) ? r + "Type" : r
+end
+
+# *base*, or the first of `base2`, `base_2` and on that *taken* does not hold, which it then does.
+pub def unique(base : String, taken : Hash(String, Bool), joint : String = "") : String
+  name = base
+  n = 2
+  while taken.has_key?(name)
+    name = base + joint + n.to_s
+    n += 1
+  end
+  taken[name] = true
+  name
+end
+
+# The method that reads a field, or a response key, of this name.
+pub def method_name(key : String) : String
+  return "typename" if key == "__typename"
+  s = snake(key)
+  while s.starts_with?("_")
+    s = s[1, s.size - 1]
+  end
+  s = "u_" + s if key.starts_with?("_") || s.empty?
+  s = "x_" + s if s.starts_with?("gql")
+  s = "f_" + s unless lower?(s.chars[0])
+  KEYWORDS.includes?(s) || METHODS.includes?(s) ? s + "_" : s
+end
+
+# The parameter dsl reads as the argument *arg*, or nil when no iyi name does:
+# dsl takes an argument's name from its parameter's, camelCased.
+pub def param_name(arg : String) : String?
+  s = snake(arg)
+  found = param(s, arg)
+  found ? found : param(arg, arg)
+end
+
+def param(name : String, arg : String) : String?
+  return nil if name.starts_with?("gql")
+  c = name.chars[0]
+  return nil unless lower?(c) || c == '_'
+  # `ctx`, `info` and `page` are dsl's own; a trailing underscore is dropped by camelCase.
+  special = name == "ctx" || name == "info" || name == "page"
+  made = special || KEYWORDS.includes?(name) ? name + "_" : name
+  camel(made) == arg ? made : nil
+end
