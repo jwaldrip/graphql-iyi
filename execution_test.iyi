@@ -971,8 +971,8 @@ test "a deferred resolver runs only after the payload before it has left" do
     watch.seen << "payload"
     nil
   }
-  drive(Rig.new(watch: watch), request_of("{ ok ... @defer { me { ok } } }", spy))
-  assert_eq watch.seen, ["Query.ok", "payload", "Query.me", "Query.ok", "payload"]
+  drive(Rig.new(watch: watch), request_of("{ ok ... @defer { found } }", spy))
+  assert_eq watch.seen, ["Query.ok", "payload", "Query.found", "payload"]
 end
 
 # ---- through the engine ----------------------------------------------------
