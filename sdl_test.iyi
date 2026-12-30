@@ -1,0 +1,51 @@
+module sdl_test
+
+import sdl
+import schema::{Schema}
+import ast::{TypeKind}
+import wire::{GraphQLError}
+
+def built(source : String) : Schema
+  schema = GraphqlIyi::Sdl.parse(source)
+  schema.is_a?(Schema) ? schema : raise("not a schema: " + source)
+end
+
+test "definitions and extensions become one schema, roots named by convention" do
+  schema = built("extend type Query { b: [Int!]! @deprecated } type Query implements Node { a(n: Int = 1, \"d\" o: String): String id: ID! } interface Node { id: ID! } type Mutation { c: Int } enum E { X Y @deprecated(reason: \"old\") } union U = Query | Mutation input I @oneOf { a: Int b: String } scalar Date @specifiedBy(url: \"https://e.test/date\") @tag directive @tag on SCALAR")
+  assert_eq "Query Mutation -", "#{schema.query} #{schema.mutation} #{schema.subscription || "-"}"
+  assert_eq "Query Node Mutation E U I Date Int Float String Boolean ID", schema.types.keys.join(" ")
+  assert_eq "tag skip include defer stream deprecated specifiedBy oneOf", schema.directives.keys.join(" ")
+  query = schema.types["Query"]
+  assert_eq "a:String id:ID! b:[Int!]!", query.fields.map { |f| "#{f.name}:#{f.type.to_s}" }.join(" ")
+  assert_eq "Node", query.interfaces.join(" ")
+  assert_eq "n:Int o:String", query.fields[0].args.map { |a| "#{a.name}:#{a.type.to_s}" }.join(" ")
+  assert_eq "d", query.fields[0].args[1].description
+  assert_eq "No longer supported", query.fields[2].deprecated
+  assert query.fields[2].directives.empty?
+  assert_eq "old", schema.types["E"].values[1].deprecated
+  assert_eq "Query Mutation", schema.possible("U").join(" ")
+  assert schema.types["I"].one_of
+  date = schema.types["Date"]
+  assert_eq "https://e.test/date", date.specified_by
+  assert_eq "tag", date.directives.map { |d| d.name }.join(" ")
+  assert_eq TypeKind::Scalar, date.kind
+end
+
+test "a schema definition names the roots and nothing else is a root" do
+  schema = built("\"all of it\" schema { query: Q } extend schema { subscription: S } type Q { a: Int } type Mutation { a: Int } type S { a: Int }")
+  assert_eq "Q - S", "#{schema.query} #{schema.mutation || "-"} #{schema.subscription || "-"}"
+  assert_eq "all of it", schema.description
+end
+
+test "a user's definition of a built-in directive is the one kept" do
+  schema = built("directive @deprecated(why: String) on FIELD_DEFINITION type Query { a: Int }")
+  assert_eq "why", schema.directives["deprecated"].args[0].name
+end
+
+test "a syntax error is the error" do
+  failed = GraphqlIyi::Sdl.parse("type {")
+  assert failed.is_a?(Array(GraphQLError))
+  if failed.is_a?(Array(GraphQLError))
+    assert_eq "Syntax Error: Expected Name, found \"{\".", failed[0].text
+  end
+end

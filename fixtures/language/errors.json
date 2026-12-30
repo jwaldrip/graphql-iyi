@@ -1,0 +1,858 @@
+[
+ {
+  "name": "lexer: .",
+  "parse": "value",
+  "source": ".",
+  "message": "Unexpected character: \".\".",
+  "line": 1,
+  "column": 1
+ },
+ {
+  "name": "lexer: \n\n ~\n",
+  "parse": "value",
+  "source": "\n\n ~\n",
+  "message": "Unexpected character: \"~\".",
+  "line": 3,
+  "column": 2
+ },
+ {
+  "name": "lexer: \"",
+  "parse": "value",
+  "source": "\"",
+  "message": "Unterminated string.",
+  "line": 1,
+  "column": 2
+ },
+ {
+  "name": "lexer: \"\"\"",
+  "parse": "value",
+  "source": "\"\"\"",
+  "message": "Unterminated string.",
+  "line": 1,
+  "column": 4
+ },
+ {
+  "name": "lexer: \"\"\"\"",
+  "parse": "value",
+  "source": "\"\"\"\"",
+  "message": "Unterminated string.",
+  "line": 1,
+  "column": 5
+ },
+ {
+  "name": "lexer: \"no end quote",
+  "parse": "value",
+  "source": "\"no end quote",
+  "message": "Unterminated string.",
+  "line": 1,
+  "column": 14
+ },
+ {
+  "name": "lexer: 'single quotes'",
+  "parse": "value",
+  "source": "'single quotes'",
+  "message": "Unexpected single quote character ('), did you mean to use a double quote (\")?",
+  "line": 1,
+  "column": 1
+ },
+ {
+  "name": "lexer: \"multi\nline\"",
+  "parse": "value",
+  "source": "\"multi\nline\"",
+  "message": "Unterminated string.",
+  "line": 1,
+  "column": 7
+ },
+ {
+  "name": "lexer: \"multi\rline\"",
+  "parse": "value",
+  "source": "\"multi\rline\"",
+  "message": "Unterminated string.",
+  "line": 1,
+  "column": 7
+ },
+ {
+  "name": "lexer: \"bad \\z esc\"",
+  "parse": "value",
+  "source": "\"bad \\z esc\"",
+  "message": "Invalid character escape sequence: \"\\z\".",
+  "line": 1,
+  "column": 6
+ },
+ {
+  "name": "lexer: \"bad \\x esc\"",
+  "parse": "value",
+  "source": "\"bad \\x esc\"",
+  "message": "Invalid character escape sequence: \"\\x\".",
+  "line": 1,
+  "column": 6
+ },
+ {
+  "name": "lexer: \"bad \\u1 esc\"",
+  "parse": "value",
+  "source": "\"bad \\u1 esc\"",
+  "message": "Invalid Unicode escape sequence: \"\\u1 es\".",
+  "line": 1,
+  "column": 6
+ },
+ {
+  "name": "lexer: \"bad \\u0XX1 esc\"",
+  "parse": "value",
+  "source": "\"bad \\u0XX1 esc\"",
+  "message": "Invalid Unicode escape sequence: \"\\u0XX1\".",
+  "line": 1,
+  "column": 6
+ },
+ {
+  "name": "lexer: \"bad \\uXXXX esc\"",
+  "parse": "value",
+  "source": "\"bad \\uXXXX esc\"",
+  "message": "Invalid Unicode escape sequence: \"\\uXXXX\".",
+  "line": 1,
+  "column": 6
+ },
+ {
+  "name": "lexer: \"bad \\uFXXX esc\"",
+  "parse": "value",
+  "source": "\"bad \\uFXXX esc\"",
+  "message": "Invalid Unicode escape sequence: \"\\uFXXX\".",
+  "line": 1,
+  "column": 6
+ },
+ {
+  "name": "lexer: \"bad \\uXXXF esc\"",
+  "parse": "value",
+  "source": "\"bad \\uXXXF esc\"",
+  "message": "Invalid Unicode escape sequence: \"\\uXXXF\".",
+  "line": 1,
+  "column": 6
+ },
+ {
+  "name": "lexer: \"bad \\u{} esc\"",
+  "parse": "value",
+  "source": "\"bad \\u{} esc\"",
+  "message": "Invalid Unicode escape sequence: \"\\u{}\".",
+  "line": 1,
+  "column": 6
+ },
+ {
+  "name": "lexer: \"bad \\u{FXXX} esc\"",
+  "parse": "value",
+  "source": "\"bad \\u{FXXX} esc\"",
+  "message": "Invalid Unicode escape sequence: \"\\u{FX\".",
+  "line": 1,
+  "column": 6
+ },
+ {
+  "name": "lexer: \"bad \\u{FFFF esc\"",
+  "parse": "value",
+  "source": "\"bad \\u{FFFF esc\"",
+  "message": "Invalid Unicode escape sequence: \"\\u{FFFF \".",
+  "line": 1,
+  "column": 6
+ },
+ {
+  "name": "lexer: \"bad \\u{FFFF\"",
+  "parse": "value",
+  "source": "\"bad \\u{FFFF\"",
+  "message": "Invalid Unicode escape sequence: \"\\u{FFFF\"\".",
+  "line": 1,
+  "column": 6
+ },
+ {
+  "name": "lexer: \"too high \\u{110000} esc\"",
+  "parse": "value",
+  "source": "\"too high \\u{110000} esc\"",
+  "message": "Invalid Unicode escape sequence: \"\\u{110000}\".",
+  "line": 1,
+  "column": 11
+ },
+ {
+  "name": "lexer: \"way too high \\u{12345678} esc\"",
+  "parse": "value",
+  "source": "\"way too high \\u{12345678} esc\"",
+  "message": "Invalid Unicode escape sequence: \"\\u{12345678}\".",
+  "line": 1,
+  "column": 15
+ },
+ {
+  "name": "lexer: \"bad \\u{100000041}\"",
+  "parse": "value",
+  "source": "\"bad \\u{100000041}\"",
+  "message": "Invalid Unicode escape sequence: \"\\u{100000041\".",
+  "line": 1,
+  "column": 6
+ },
+ {
+  "name": "lexer: \"bad \\u{00000D800}\"",
+  "parse": "value",
+  "source": "\"bad \\u{00000D800}\"",
+  "message": "Invalid Unicode escape sequence: \"\\u{00000D800\".",
+  "line": 1,
+  "column": 6
+ },
+ {
+  "name": "lexer: \"bad \\u{0000",
+  "parse": "value",
+  "source": "\"bad \\u{0000",
+  "message": "Invalid Unicode escape sequence: \"\\u{0000\".",
+  "line": 1,
+  "column": 6
+ },
+ {
+  "name": "lexer: \"bad surrogate \\uDEAD esc\"",
+  "parse": "value",
+  "source": "\"bad surrogate \\uDEAD esc\"",
+  "message": "Invalid Unicode escape sequence: \"\\uDEAD\".",
+  "line": 1,
+  "column": 16
+ },
+ {
+  "name": "lexer: \"bad surrogate \\u{DEAD} esc\"",
+  "parse": "value",
+  "source": "\"bad surrogate \\u{DEAD} esc\"",
+  "message": "Invalid Unicode escape sequence: \"\\u{DEAD}\".",
+  "line": 1,
+  "column": 16
+ },
+ {
+  "name": "lexer: \"cannot use braces for surrogate pair \\u{D83D}\\u{DE00} esc\"",
+  "parse": "value",
+  "source": "\"cannot use braces for surrogate pair \\u{D83D}\\u{DE00} esc\"",
+  "message": "Invalid Unicode escape sequence: \"\\u{D83D}\".",
+  "line": 1,
+  "column": 39
+ },
+ {
+  "name": "lexer: \"bad high surrogate pair \\uDEAD\\uDEAD esc\"",
+  "parse": "value",
+  "source": "\"bad high surrogate pair \\uDEAD\\uDEAD esc\"",
+  "message": "Invalid Unicode escape sequence: \"\\uDEAD\".",
+  "line": 1,
+  "column": 26
+ },
+ {
+  "name": "lexer: \"bad low surrogate pair \\uD800\\uD800 esc\"",
+  "parse": "value",
+  "source": "\"bad low surrogate pair \\uD800\\uD800 esc\"",
+  "message": "Invalid Unicode escape sequence: \"\\uD800\".",
+  "line": 1,
+  "column": 25
+ },
+ {
+  "name": "lexer: \"bad \\uD83D\\not an escape\"",
+  "parse": "value",
+  "source": "\"bad \\uD83D\\not an escape\"",
+  "message": "Invalid Unicode escape sequence: \"\\uD83D\".",
+  "line": 1,
+  "column": 6
+ },
+ {
+  "name": "lexer: \"\"\"no end quote",
+  "parse": "value",
+  "source": "\"\"\"no end quote",
+  "message": "Unterminated string.",
+  "line": 1,
+  "column": 16
+ },
+ {
+  "name": "lexer: 00",
+  "parse": "value",
+  "source": "00",
+  "message": "Invalid number, unexpected digit after 0: \"0\".",
+  "line": 1,
+  "column": 2
+ },
+ {
+  "name": "lexer: 01",
+  "parse": "value",
+  "source": "01",
+  "message": "Invalid number, unexpected digit after 0: \"1\".",
+  "line": 1,
+  "column": 2
+ },
+ {
+  "name": "lexer: 01.23",
+  "parse": "value",
+  "source": "01.23",
+  "message": "Invalid number, unexpected digit after 0: \"1\".",
+  "line": 1,
+  "column": 2
+ },
+ {
+  "name": "lexer: +1",
+  "parse": "value",
+  "source": "+1",
+  "message": "Unexpected character: \"+\".",
+  "line": 1,
+  "column": 1
+ },
+ {
+  "name": "lexer: 1.",
+  "parse": "value",
+  "source": "1.",
+  "message": "Invalid number, expected digit but got: <EOF>.",
+  "line": 1,
+  "column": 3
+ },
+ {
+  "name": "lexer: 1e",
+  "parse": "value",
+  "source": "1e",
+  "message": "Invalid number, expected digit but got: <EOF>.",
+  "line": 1,
+  "column": 3
+ },
+ {
+  "name": "lexer: 1E",
+  "parse": "value",
+  "source": "1E",
+  "message": "Invalid number, expected digit but got: <EOF>.",
+  "line": 1,
+  "column": 3
+ },
+ {
+  "name": "lexer: 1.e1",
+  "parse": "value",
+  "source": "1.e1",
+  "message": "Invalid number, expected digit but got: \"e\".",
+  "line": 1,
+  "column": 3
+ },
+ {
+  "name": "lexer: 1.A",
+  "parse": "value",
+  "source": "1.A",
+  "message": "Invalid number, expected digit but got: \"A\".",
+  "line": 1,
+  "column": 3
+ },
+ {
+  "name": "lexer: -A",
+  "parse": "value",
+  "source": "-A",
+  "message": "Invalid number, expected digit but got: \"A\".",
+  "line": 1,
+  "column": 2
+ },
+ {
+  "name": "lexer: 1.0e",
+  "parse": "value",
+  "source": "1.0e",
+  "message": "Invalid number, expected digit but got: <EOF>.",
+  "line": 1,
+  "column": 5
+ },
+ {
+  "name": "lexer: 1.0eA",
+  "parse": "value",
+  "source": "1.0eA",
+  "message": "Invalid number, expected digit but got: \"A\".",
+  "line": 1,
+  "column": 5
+ },
+ {
+  "name": "lexer: 1.0e\"",
+  "parse": "value",
+  "source": "1.0e\"",
+  "message": "Invalid number, expected digit but got: '\"'.",
+  "line": 1,
+  "column": 5
+ },
+ {
+  "name": "lexer: 1.2e3e",
+  "parse": "value",
+  "source": "1.2e3e",
+  "message": "Invalid number, expected digit but got: \"e\".",
+  "line": 1,
+  "column": 6
+ },
+ {
+  "name": "lexer: 1.2e3.4",
+  "parse": "value",
+  "source": "1.2e3.4",
+  "message": "Invalid number, expected digit but got: \".\".",
+  "line": 1,
+  "column": 6
+ },
+ {
+  "name": "lexer: 1.23.4",
+  "parse": "value",
+  "source": "1.23.4",
+  "message": "Invalid number, expected digit but got: \".\".",
+  "line": 1,
+  "column": 5
+ },
+ {
+  "name": "lexer: 0xF1",
+  "parse": "value",
+  "source": "0xF1",
+  "message": "Invalid number, expected digit but got: \"x\".",
+  "line": 1,
+  "column": 2
+ },
+ {
+  "name": "lexer: 0b10",
+  "parse": "value",
+  "source": "0b10",
+  "message": "Invalid number, expected digit but got: \"b\".",
+  "line": 1,
+  "column": 2
+ },
+ {
+  "name": "lexer: 123abc",
+  "parse": "value",
+  "source": "123abc",
+  "message": "Invalid number, expected digit but got: \"a\".",
+  "line": 1,
+  "column": 4
+ },
+ {
+  "name": "lexer: 1_234",
+  "parse": "value",
+  "source": "1_234",
+  "message": "Invalid number, expected digit but got: \"_\".",
+  "line": 1,
+  "column": 2
+ },
+ {
+  "name": "lexer: 1.23f",
+  "parse": "value",
+  "source": "1.23f",
+  "message": "Invalid number, expected digit but got: \"f\".",
+  "line": 1,
+  "column": 5
+ },
+ {
+  "name": "lexer: 1.234_5",
+  "parse": "value",
+  "source": "1.234_5",
+  "message": "Invalid number, expected digit but got: \"_\".",
+  "line": 1,
+  "column": 6
+ },
+ {
+  "name": "lexer: .123",
+  "parse": "value",
+  "source": ".123",
+  "message": "Invalid number, expected digit before \".\", did you mean \"0.123\"?",
+  "line": 1,
+  "column": 1
+ },
+ {
+  "name": "lexer: 1\u00df",
+  "parse": "value",
+  "source": "1\u00df",
+  "message": "Unexpected character: U+00DF.",
+  "line": 1,
+  "column": 2
+ },
+ {
+  "name": "lexer: ..",
+  "parse": "value",
+  "source": "..",
+  "message": "Unexpected \"..\", did you mean \"...\"?",
+  "line": 1,
+  "column": 1
+ },
+ {
+  "name": "lexer: unexpected \"~\"",
+  "parse": "value",
+  "source": "~",
+  "message": "Unexpected character: \"~\".",
+  "line": 1,
+  "column": 1
+ },
+ {
+  "name": "lexer: unexpected U+0000",
+  "parse": "value",
+  "source": "\u0000",
+  "message": "Unexpected character: U+0000.",
+  "line": 1,
+  "column": 1
+ },
+ {
+  "name": "lexer: unexpected U+0008",
+  "parse": "value",
+  "source": "\b",
+  "message": "Unexpected character: U+0008.",
+  "line": 1,
+  "column": 1
+ },
+ {
+  "name": "lexer: unexpected U+00AA",
+  "parse": "value",
+  "source": "\u00aa",
+  "message": "Unexpected character: U+00AA.",
+  "line": 1,
+  "column": 1
+ },
+ {
+  "name": "lexer: unexpected U+0AAA",
+  "parse": "value",
+  "source": "\u0aaa",
+  "message": "Unexpected character: U+0AAA.",
+  "line": 1,
+  "column": 1
+ },
+ {
+  "name": "lexer: unexpected U+203B",
+  "parse": "value",
+  "source": "\u203b",
+  "message": "Unexpected character: U+203B.",
+  "line": 1,
+  "column": 1
+ },
+ {
+  "name": "lexer: unexpected U+1F600",
+  "parse": "value",
+  "source": "\ud83d\ude00",
+  "message": "Unexpected character: U+1F600.",
+  "line": 1,
+  "column": 1
+ },
+ {
+  "name": "lexer: unexpected U+10000",
+  "parse": "value",
+  "source": "\ud800\udc00",
+  "message": "Unexpected character: U+10000.",
+  "line": 1,
+  "column": 1
+ },
+ {
+  "name": "lexer: unexpected U+10FFFF",
+  "parse": "value",
+  "source": "\udbff\udfff",
+  "message": "Unexpected character: U+10FFFF.",
+  "line": 1,
+  "column": 1
+ },
+ {
+  "name": "lexer: a-b",
+  "parse": "value",
+  "source": "a-b",
+  "message": "Invalid number, expected digit but got: \"b\".",
+  "line": 1,
+  "column": 3
+ },
+ {
+  "name": "parser: open brace",
+  "parse": "document",
+  "source": "{",
+  "message": "Expected Name, found <EOF>.",
+  "line": 1,
+  "column": 2
+ },
+ {
+  "name": "parser: missing on",
+  "parse": "document",
+  "source": "\n      { ...MissingOn }\n      fragment MissingOn Type\n    ",
+  "message": "Expected \"on\", found Name \"Type\".",
+  "line": 3,
+  "column": 26
+ },
+ {
+  "name": "parser: object as selection",
+  "parse": "document",
+  "source": "{ field: {} }",
+  "message": "Expected Name, found \"{\".",
+  "line": 1,
+  "column": 10
+ },
+ {
+  "name": "parser: not an operation",
+  "parse": "document",
+  "source": "notAnOperation Foo { field }",
+  "message": "Unexpected Name \"notAnOperation\".",
+  "line": 1,
+  "column": 1
+ },
+ {
+  "name": "parser: spread at top",
+  "parse": "document",
+  "source": "...",
+  "message": "Unexpected \"...\".",
+  "line": 1,
+  "column": 1
+ },
+ {
+  "name": "parser: string as field",
+  "parse": "document",
+  "source": "{ \"\"",
+  "message": "Expected Name, found String \"\".",
+  "line": 1,
+  "column": 3
+ },
+ {
+  "name": "parser: query alone",
+  "parse": "document",
+  "source": "query",
+  "message": "Expected \"{\", found <EOF>.",
+  "line": 1,
+  "column": 6
+ },
+ {
+  "name": "parser: variable in default",
+  "parse": "document",
+  "source": "query Foo($x: Complex = { a: { b: [ $var ] } }) { field }",
+  "message": "Unexpected variable \"$var\" in constant value.",
+  "line": 1,
+  "column": 37
+ },
+ {
+  "name": "parser: dollar in default",
+  "parse": "document",
+  "source": "query ($v: Int = $) { a }",
+  "message": "Unexpected \"$\".",
+  "line": 1,
+  "column": 18
+ },
+ {
+  "name": "parser: fragment named on",
+  "parse": "document",
+  "source": "fragment on on on { on }",
+  "message": "Unexpected Name \"on\".",
+  "line": 1,
+  "column": 10
+ },
+ {
+  "name": "parser: spread of on",
+  "parse": "document",
+  "source": "{ ...on }",
+  "message": "Expected Name, found \"}\".",
+  "line": 1,
+  "column": 9
+ },
+ {
+  "name": "parser: enum value true",
+  "parse": "document",
+  "source": "enum Test { VALID, true }",
+  "message": "Name \"true\" is reserved and cannot be used for an enum value.",
+  "line": 1,
+  "column": 20
+ },
+ {
+  "name": "parser: enum value false",
+  "parse": "document",
+  "source": "enum Test { VALID, false }",
+  "message": "Name \"false\" is reserved and cannot be used for an enum value.",
+  "line": 1,
+  "column": 20
+ },
+ {
+  "name": "parser: enum value null",
+  "parse": "document",
+  "source": "enum Test { VALID, null }",
+  "message": "Name \"null\" is reserved and cannot be used for an enum value.",
+  "line": 1,
+  "column": 20
+ },
+ {
+  "name": "parser: fragment variables are not GraphQL",
+  "parse": "document",
+  "source": "fragment a($v: Boolean = false) on t { f(v: $v) }",
+  "message": "Expected \"on\", found \"(\".",
+  "line": 1,
+  "column": 11
+ },
+ {
+  "name": "parser: spread arguments are not GraphQL",
+  "parse": "document",
+  "source": "fragment a on t { ...b(v: $v) }",
+  "message": "Expected Name, found \"(\".",
+  "line": 1,
+  "column": 23
+ },
+ {
+  "name": "parser: description on shorthand",
+  "parse": "document",
+  "source": "\"\"\"Invalid\"\"\"\n        { __typename }",
+  "message": "Unexpected description, descriptions are not supported on shorthand queries.",
+  "line": 1,
+  "column": 1
+ },
+ {
+  "name": "parser: empty document",
+  "parse": "document",
+  "source": "",
+  "message": "Unexpected <EOF>.",
+  "line": 1,
+  "column": 1
+ },
+ {
+  "name": "parser: comment only",
+  "parse": "document",
+  "source": "# nothing\n",
+  "message": "Unexpected <EOF>.",
+  "line": 2,
+  "column": 1
+ },
+ {
+  "name": "schema parser: description then number",
+  "parse": "document",
+  "source": "\"Description\" 1",
+  "message": "Unexpected Int \"1\".",
+  "line": 1,
+  "column": 15
+ },
+ {
+  "name": "schema parser: description before extend type",
+  "parse": "document",
+  "source": "\n      \"Description\"\n      extend type Hello {\n        world: String\n      }\n    ",
+  "message": "Unexpected description, only GraphQL definitions support descriptions.",
+  "line": 2,
+  "column": 7
+ },
+ {
+  "name": "schema parser: description after extend type",
+  "parse": "document",
+  "source": "\n      extend \"Description\" type Hello {\n        world: String\n      }\n    ",
+  "message": "Unexpected String \"Description\".",
+  "line": 2,
+  "column": 14
+ },
+ {
+  "name": "schema parser: description before extend interface",
+  "parse": "document",
+  "source": "\n      \"Description\"\n      extend interface Hello {\n        world: String\n      }\n    ",
+  "message": "Unexpected description, only GraphQL definitions support descriptions.",
+  "line": 2,
+  "column": 7
+ },
+ {
+  "name": "schema parser: description after extend interface",
+  "parse": "document",
+  "source": "\n      extend \"Description\" interface Hello {\n        world: String\n      }\n    ",
+  "message": "Unexpected String \"Description\".",
+  "line": 2,
+  "column": 14
+ },
+ {
+  "name": "schema parser: empty extend scalar Hello",
+  "parse": "document",
+  "source": "extend scalar Hello",
+  "message": "Unexpected <EOF>.",
+  "line": 1,
+  "column": 20
+ },
+ {
+  "name": "schema parser: empty extend type Hello",
+  "parse": "document",
+  "source": "extend type Hello",
+  "message": "Unexpected <EOF>.",
+  "line": 1,
+  "column": 18
+ },
+ {
+  "name": "schema parser: empty extend interface Hello",
+  "parse": "document",
+  "source": "extend interface Hello",
+  "message": "Unexpected <EOF>.",
+  "line": 1,
+  "column": 23
+ },
+ {
+  "name": "schema parser: empty extend union Hello",
+  "parse": "document",
+  "source": "extend union Hello",
+  "message": "Unexpected <EOF>.",
+  "line": 1,
+  "column": 19
+ },
+ {
+  "name": "schema parser: empty extend enum Hello",
+  "parse": "document",
+  "source": "extend enum Hello",
+  "message": "Unexpected <EOF>.",
+  "line": 1,
+  "column": 18
+ },
+ {
+  "name": "schema parser: empty extend input Hello",
+  "parse": "document",
+  "source": "extend input Hello",
+  "message": "Unexpected <EOF>.",
+  "line": 1,
+  "column": 19
+ },
+ {
+  "name": "schema parser: empty extend schema",
+  "parse": "document",
+  "source": "extend schema",
+  "message": "Unexpected <EOF>.",
+  "line": 1,
+  "column": 14
+ },
+ {
+  "name": "schema parser: empty extend directive @foo",
+  "parse": "document",
+  "source": "extend directive @foo",
+  "message": "Unexpected <EOF>.",
+  "line": 1,
+  "column": 22
+ },
+ {
+  "name": "schema parser: unknown operation type",
+  "parse": "document",
+  "source": "extend schema { unknown: SomeType }",
+  "message": "Unexpected Name \"unknown\".",
+  "line": 1,
+  "column": 17
+ },
+ {
+  "name": "schema parser: union without types",
+  "parse": "document",
+  "source": "union Hello = |",
+  "message": "Expected Name, found <EOF>.",
+  "line": 1,
+  "column": 16
+ },
+ {
+  "name": "schema parser: union leading double pipe",
+  "parse": "document",
+  "source": "union Hello = || Wo | Rld",
+  "message": "Expected Name, found \"|\".",
+  "line": 1,
+  "column": 16
+ },
+ {
+  "name": "schema parser: union double pipe",
+  "parse": "document",
+  "source": "union Hello = Wo || Rld",
+  "message": "Expected Name, found \"|\".",
+  "line": 1,
+  "column": 19
+ },
+ {
+  "name": "schema parser: union trailing pipe",
+  "parse": "document",
+  "source": "union Hello = | Wo | Rld |",
+  "message": "Expected Name, found <EOF>.",
+  "line": 1,
+  "column": 27
+ },
+ {
+  "name": "schema parser: input field with arguments",
+  "parse": "document",
+  "source": "\n      input Hello {\n        world(foo: Int): String\n      }\n    ",
+  "message": "Expected \":\", found \"(\".",
+  "line": 3,
+  "column": 14
+ },
+ {
+  "name": "schema parser: unknown directive location",
+  "parse": "document",
+  "source": "directive @foo on FIELD | INCORRECT_LOCATION",
+  "message": "Unexpected Name \"INCORRECT_LOCATION\".",
+  "line": 1,
+  "column": 27
+ },
+ {
+  "name": "schema parser: empty field list",
+  "parse": "document",
+  "source": "type Hello { }",
+  "message": "Expected Name, found \"}\".",
+  "line": 1,
+  "column": 14
+ }
+]

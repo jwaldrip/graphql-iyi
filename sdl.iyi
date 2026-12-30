@@ -1,17 +1,164 @@
 module sdl
 
 import std/json::{Any}
-import ast::{Document}
+import language
+import ast::{Document, Directive, TypeDefinition, DirectiveDefinition, SchemaDefinition, TypeKind}
+import ast::{TypeNode, NamedType, ListType, InputValueDefinition, FieldDefinition, EnumValueDefinition, StringValue}
 import wire::{GraphQLError}
-import schema::{Schema}
+import schema::{Schema, TypeDef, TypeRef, FieldDef, InputValueDef, EnumValueDef, DirectiveDef}
 
 # A Schema from type definitions and extensions, checked by `Validation.check_schema`.
+# Nothing is checked yet: a later definition of a name replaces an earlier one,
+# an extension of a type that is not there is dropped, and operations and
+# fragments are ignored. Without a `schema` definition the roots are the types
+# named `Query`, `Mutation` and `Subscription`.
 pub def build(document : Document) : Schema | Array(GraphQLError)
-  Schema.new("Query")
+  schema = Schema.new("Query")
+  directives = [] of DirectiveDef
+  declared = false
+  document.definitions.each do |definition|
+    case definition
+    when TypeDefinition
+      schema.types[definition.name] = TypeDef.new(definition.kind, definition.name, definition.description) unless definition.extension
+    when DirectiveDefinition
+      directives << directive_def(definition) unless definition.extension
+    when SchemaDefinition
+      declared = true unless definition.extension
+    end
+    nil
+  end
+  # Definitions first, so that an extension may come before what it extends.
+  document.definitions.each do |definition|
+    if definition.is_a?(TypeDefinition) && !definition.extension
+      fill(schema, definition)
+    end
+    nil
+  end
+  if !declared
+    schema.mutation = "Mutation" if schema.types.has_key?("Mutation")
+    schema.subscription = "Subscription" if schema.types.has_key?("Subscription")
+  end
+  document.definitions.each do |definition|
+    case definition
+    when TypeDefinition
+      fill(schema, definition) if definition.extension
+    when SchemaDefinition
+      roots(schema, definition)
+    end
+    nil
+  end
+  directives.each do |d|
+    schema.add_directive(d)
+  end
+  schema.add_builtins
+  # Again: a schema may declare its own `@deprecated`.
+  directives.each do |d|
+    schema.add_directive(d)
+  end
+  schema
 end
 
+# Reads SDL text and builds it. A syntax error is the only error.
 pub def parse(source : String) : Schema | Array(GraphQLError)
-  Schema.new("Query")
+  document = Language.parse(source)
+  return [document.to_error] if document.is_a?(Language::SyntaxError)
+  build(document)
+end
+
+def roots(schema : Schema, definition : SchemaDefinition) : Nil
+  if description = definition.description
+    schema.description = description
+  end
+  if query = definition.query
+    schema.query = query
+  end
+  if mutation = definition.mutation
+    schema.mutation = mutation
+  end
+  if subscription = definition.subscription
+    schema.subscription = subscription
+  end
+  nil
+end
+
+# What a definition or an extension holds, added to its type.
+def fill(schema : Schema, definition : TypeDefinition) : Nil
+  type = schema.types[definition.name]?
+  return nil if type.nil?
+  definition.interfaces.each do |i|
+    type.interfaces << i.name
+    nil
+  end
+  definition.fields.each do |f|
+    type.fields << field_def(f)
+    nil
+  end
+  definition.input_fields.each do |f|
+    type.input_fields << input_def(f)
+    nil
+  end
+  definition.members.each do |m|
+    type.members << m.name
+    nil
+  end
+  definition.values.each do |v|
+    type.values << value_def(v)
+    nil
+  end
+  definition.directives.each do |d|
+    case d.name
+    when "specifiedBy" then type.specified_by = text_argument(d, "url")
+    when "oneOf"       then type.one_of = true
+    else                    type.directives << d
+    end
+    nil
+  end
+  nil
+end
+
+def field_def(field : FieldDefinition) : FieldDef
+  args = field.arguments.map { |a| input_def(a) }
+  FieldDef.new(field.name, type_ref(field.type), args, field.description, deprecation(field.directives), others(field.directives))
+end
+
+def input_def(input : InputValueDefinition) : InputValueDef
+  InputValueDef.new(input.name, type_ref(input.type), input.default, input.description, deprecation(input.directives), others(input.directives))
+end
+
+def value_def(value : EnumValueDefinition) : EnumValueDef
+  EnumValueDef.new(value.name, value.description, deprecation(value.directives), others(value.directives))
+end
+
+def directive_def(definition : DirectiveDefinition) : DirectiveDef
+  args = definition.arguments.map { |a| input_def(a) }
+  DirectiveDef.new(definition.name, args, definition.locations, definition.repeatable, definition.description, deprecation(definition.directives))
+end
+
+def type_ref(node : TypeNode) : TypeRef
+  case node
+  when NamedType then TypeRef.named(node.name)
+  when ListType  then type_ref(node.of).list
+  else                type_ref(node.of).non_null
+  end
+end
+
+# The reason `@deprecated` gives, its default when it gives none.
+def deprecation(directives : Array(Directive)) : String?
+  found = directives.find { |d| d.name == "deprecated" }
+  return nil if found.nil?
+  text_argument(found, "reason") || "No longer supported"
+end
+
+# The directives the schema model keeps as they are, not as a field of its own.
+def others(directives : Array(Directive)) : Array(Directive)
+  directives.reject { |d| d.name == "deprecated" }
+end
+
+def text_argument(directive : Directive, name : String) : String?
+  argument = directive.arguments.find { |a| a.name == name }
+  return nil if argument.nil?
+  given = argument.value
+  given.is_a?(StringValue) ? given.value : nil
 end
 
 # Definition order, or by name when *sorted*. Built-in scalars and directives are left out.
