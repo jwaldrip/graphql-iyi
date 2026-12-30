@@ -415,6 +415,8 @@ pub class Work
   property failed : Bool
   property started : Bool
   property sent : Bool
+  # When it finished, against the operation's other work.
+  property done_at : Int32
   getter fragments : Array(Fragment)
   # Where its data goes: the path of the object (or list) it adds to.
   property path : Array(Any)
@@ -430,6 +432,7 @@ pub class Work
     @failed = false
     @started = false
     @sent = false
+    @done_at = 0
     @fragments = [] of Fragment
     @path = [] of Any
     @within = [] of DeferUsage
@@ -479,6 +482,17 @@ pub class Fragment
     return @works.all? { |w| w.done? } unless @stream
     w = @works.first?
     w ? w.done? : @ended
+  end
+
+  # When what it has to say became known.
+  def done_at : Int32
+    return (w = @works.first?) ? w.done_at : 0 if @stream
+    if bad = @works.find { |w| w.failed }
+      return bad.done_at
+    end
+    at = 0
+    @works.each { |w| at = w.done_at if w.done_at > at }
+    at
   end
 end
 
@@ -655,9 +669,11 @@ pub class Exec
     @hooks = hooks || @request.context.hooks
     @stack = [] of Frame
     @fresh = [] of Frame
+    @queued = [] of Work
     @waiting = [] of Waiting
     @consumers = [] of Consumer
     @after = nil
+    @clock = 0
     @feed = nil
     @fragment_defs = nil
     @inline = false
@@ -728,10 +744,16 @@ pub class Exec
       if a = w.after
         report(a)
       end
-      w.slot.work.open -= 1
+      release(w.slot.work)
       n += 1
     end
     n
+  end
+
+  # One thing less to wait for in *w*.
+  private def release(w : Work) : Nil
+    w.open -= 1
+    w.done_at = (@clock += 1) if w.open == 0
   end
 
   # --- the stack ---
@@ -742,7 +764,7 @@ pub class Exec
 
   private def pop(f : Frame) : Nil
     @stack.pop
-    f.slot.work.open -= 1
+    release(f.slot.work)
   end
 
   # Runs every field that can run now, in document order.
@@ -752,9 +774,18 @@ pub class Exec
       while f = @fresh.pop?
         @stack << f
       end
-      f = @stack.last?
-      break if f.nil?
-      advance(f)
+      if f = @stack.last?
+        advance(f)
+      elsif @queued.empty?
+        break
+      else
+        # Deferred fields and streamed items run once what queued them is done.
+        w = @queued.shift
+        if s = w.start
+          s.call(w)
+        end
+        release(w)
+      end
     end
   end
 
@@ -821,9 +852,9 @@ pub class Exec
         d = @schema.field_on(root.gql_type, picks.node.name)
         next if d.nil?
         map[key] = Any.new(nil)
-        deliver.call(self, Slot.new(top, key, d.type, work, hash: map, owner: root.gql_type))
+          deliver.call(self, Slot.new(top, key, d.type, work, hash: map, owner: root.gql_type))
       end
-      work.open -= 1
+      release(work)
       finish(work)
       stopped? ? false : emit(sink, Payload.new(box["data"], true, work.errors))
     end
@@ -891,7 +922,7 @@ pub class Exec
     collect(root.gql_type, op.selections, nil, c)
     limit_defers(c)
     fill_object(top, root, c, [] of DeferUsage, op.kind.mutation?)
-    work.open -= 1
+    release(work)
     finish(work)
     return false if stopped?
     work.sent = true
@@ -917,7 +948,7 @@ pub class Exec
         return
       end
       q = Payload.new
-      @fragments.each { |f| deliver(f, q) if f.announced && !f.finished }
+      deliver_ready(q, true)
       # A `@defer` this delivery announces runs at once and goes in the same
       # payload. A stream's later items go in the next.
       while true
@@ -925,7 +956,7 @@ pub class Exec
         announce(q)
         drain
         break if q.pending.size == told || stopped?
-        @fragments.each { |f| deliver(f, q) if f.announced && !f.finished && !f.stream }
+        deliver_ready(q, false)
       end
       more = pending?
       q.has_next = more
@@ -936,6 +967,21 @@ pub class Exec
 
   private def ready? : Bool
     @fragments.any? { |f| f.announced && !f.finished && f.ready? }
+  end
+
+  # Delivers in the order the results became known.
+  private def deliver_ready(q : Payload, streams : Bool) : Nil
+    now = [] of Fragment
+    @fragments.each do |f|
+      next unless f.announced && !f.finished && f.ready? && (streams || !f.stream)
+      at = f.done_at
+      i = now.size
+      while i > 0 && now[i - 1].done_at > at
+        i -= 1
+      end
+      now.insert(i, f)
+    end
+    now.each { |f| deliver(f, q) unless f.finished }
   end
 
   private def abandon(sink : Sink) : Nil
@@ -1018,10 +1064,7 @@ pub class Exec
   private def start(w : Work) : Nil
     return if w.started
     w.started = true
-    if s = w.start
-      s.call(w)
-    end
-    w.open -= 1
+    @queued << w
   end
 
   private def deliver(f : Fragment, p : Payload) : Nil
@@ -1240,6 +1283,11 @@ pub class Exec
         end
       end
     end
+    unless c.whole.empty?
+      list = found || [] of Fragment
+      c.whole.each { |t| defer_whole(slot, v, t[0], t[1], list) }
+      found = list unless list.empty?
+    end
     frame = Frame.new(slot, v, map: map, groups: now, serial: serial)
     push(frame)
     frame.floor = slot.work.open
@@ -1247,7 +1295,6 @@ pub class Exec
     if sets = later
       sets.each { |t| defer_fields(slot, v, t[0], t[1]) }
     end
-    c.whole.each { |t| defer_whole(slot, v, t[0], t[1]) }
   end
 
   private def new_fragment(slot : Slot, u : DeferUsage) : Fragment
@@ -1277,12 +1324,17 @@ pub class Exec
     start(w) if w.fragments.any? { |f| f.announced }
   end
 
-  # Legacy: the fragment runs whole, duplicates and all.
-  private def defer_whole(slot : Slot, v : ObjectType, usage : DeferUsage, sels : Array(Selection)) : Nil
-    f = new_fragment(slot, usage)
-    @fragments << f
+  # Legacy: the fragment runs whole, duplicates and all. One with no field of its
+  # own is left out, and the fragments it defers take its place.
+  private def defer_whole(slot : Slot, v : ObjectType, usage : DeferUsage, sels : Array(Selection), found : Array(Fragment)) : Nil
     c = Collected.new
     collect(v.gql_type, sels, nil, c)
+    if c.groups.empty?
+      c.whole.each { |t| defer_whole(slot, v, t[0], t[1], found) }
+      return
+    end
+    f = new_fragment(slot, usage)
+    found << f
     w = Work.new
     w.path = slot.path
     w.start = ->(x : Work) {
@@ -1605,10 +1657,20 @@ pub class Exec
     return if stream.nil? || first == v.size || slot.dead?
     f = Fragment.new(slot, slot.path, stream[1], nil, true)
     f.start = first
+    later = undeferred(picks)
     (first...v.size).each do |n|
-      f.works << stream_work(slot, picks, n, v[n])
+      f.works << stream_work(slot, later, n, v[n])
     end
     @fragments << f
+  end
+
+  # A streamed item arrives on its own, so the defers around the list do not
+  # apply to what it selects.
+  private def undeferred(picks : FieldGroup) : FieldGroup
+    return picks unless picks.details.any? { |d| !d.usage.nil? }
+    g = FieldGroup.new
+    picks.details.each { |d| g.details << FieldDetails.new(d.node, nil) }
+    g
   end
 
   def complete(slot : Slot, picks : FieldGroup, v : List(T)) : Nil forall T
@@ -1741,11 +1803,11 @@ pub class Exec
       complete(Slot.new(slot, i, slot.type.item, slot.work, list: s.items), s.picks, x)
       if s.count == s.want
         s.holding = false
-        slot.work.open -= 1
+        release(slot.work)
         @fragments << s.fragment
       end
     else
-      w = stream_work(slot, s.picks, i, x)
+      w = stream_work(slot, undeferred(s.picks), i, x)
       s.fragment.works << w
       start(w) if s.fragment.announced
     end
@@ -1757,7 +1819,7 @@ pub class Exec
       # Fewer items than `initialCount`: the list is whole and nothing streams.
       s.holding = false
       fail(s.slot, s.picks, failure) if failure
-      s.slot.work.open -= 1
+      release(s.slot.work)
     elsif failure
       w = Work.new
       w.started = true
@@ -1802,7 +1864,7 @@ pub class Exec
       return emit(sink, Payload.new(errors: [sealed(GraphQLError.new("Subscription must select exactly one top level field.", "GRAPHQL_VALIDATION_FAILED"))]))
     end
     fill_object(top, root, c, [] of DeferUsage)
-    work.open -= 1
+    release(work)
     finish(work)
     return false if stopped?
     feed = @feed
@@ -1848,6 +1910,6 @@ pub class Exec
     if a = w.after
       report(a)
     end
-    w.slot.work.open -= 1
+    release(w.slot.work)
   end
 end

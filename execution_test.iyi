@@ -373,8 +373,9 @@ def run_case(schema_text : String, c : Any) : String?
   end
   # How async values are grouped into payloads depends on the order they
   # finish in, so those cases compare the response a client ends up with.
-  if (root = h["root"]?) && root.to_json.includes?("\"$later\"")
+  if (root = h["root"]?) && timed?(root.to_json)
     return nil if matches?(fold(decoded(expected, incremental)), fold(decoded(actual, incremental)))
+    return nil if incremental.legacy? && entries(expected) == entries(actual)
     return "folded from " + Any.new(actual).to_json
   end
   return "got " + Any.new(actual).to_json unless matches?(Any.new(expected), Any.new(actual))
@@ -384,6 +385,40 @@ def run_case(schema_text : String, c : Any) : String?
     return "key order " + got unless got == order
   end
   nil
+end
+
+def timed?(root : String) : Bool
+  root.includes?("\"$later\"") || root.includes?("\"$source\"")
+end
+
+# Legacy repeats a stream inside a deferred fragment, so its items cannot be
+# folded in an order that is not timing. What it delivers is compared instead:
+# the first data, and each item and fragment, without their grouping.
+def entries(list : Array(Any)) : Array(String)
+  r = [] of String
+  list.each_with_index do |p, i|
+    h = p.as_h? || {} of String => Any
+    if i == 0
+      d = h["data"]?
+      r << "data " + (d ? d.to_json : "none")
+    end
+    ((x = h["incremental"]?) ? x.as_a? || [] of Any : [] of Any).each do |e|
+      eh = e.as_h? || {} of String => Any
+      path = (p2 = eh["path"]?) ? p2.as_a? || [] of Any : [] of Any
+      items = (l = eh["items"]?) ? l.as_a? : nil
+      if items
+        start = path.empty? ? 0_i64 : (path[path.size - 1].as_i? || 0_i64)
+        items.each_with_index do |item, k|
+          r << path[0, path.size - 1].map { |s| s.to_s }.join(".") + "." + (start + k).to_s + " item " + item.to_json
+        end
+      else
+        d = eh["data"]?
+        r << path.map { |s| s.to_s }.join(".") + " data " + (d ? d.to_json : "none")
+      end
+      nil
+    end
+  end
+  r.sorted
 end
 
 def decoded(list : Array(Any), format : Incremental) : Array(Payload)
