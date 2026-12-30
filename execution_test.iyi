@@ -663,7 +663,7 @@ class Watch
 end
 
 RIG_SDL = "scalar Int64 scalar JSON " +
-          "type Query { ok: String boom: String lateBoom: String big: Int64 list: [Int!] any: JSON deep: JSON found: String lost: String slow: String xs: [String!] fed: [String!] rows: [[Query]] } " +
+          "type Query { ok: String boom: String lateBoom: String big: Int64 list: [Int!] any: JSON deep: JSON found: String lost: String slow: String xs: [String!] fed: [String!] rows: [[Query]] grid: [[String]] } " +
           "type Mutation { ok: String } type Subscription { tick: String heard: String }"
 
 def blow(text : String) : String
@@ -683,6 +683,13 @@ def open_source(watch : Watch) : Source(String)
   c.send("a")
   c.send("b")
   Source(String).new(c) { watch.closed += 1 }
+end
+
+def closed_source(items : Array(String)) : Source(String)
+  c = Channel(String).new(items.size + 1)
+  items.each { |x| c.send(x); nil }
+  c.close
+  Source(String).new(c) { }
 end
 
 def deep_value(levels : Int32) : Any
@@ -730,6 +737,7 @@ impl ObjectType for Rig
     when "tick"     then call.complete(open_source(watch))
     when "heard"    then call.complete(@bus.subscribe("t"))
     when "fed"      then call.complete(Source(String).new(@feed) { watch.closed += 1 })
+    when "grid"     then call.complete([closed_source(["apple", "apple"]), closed_source(["banana"])])
     when "rows"     then call.complete([[self]])
     else                 call.complete(nil)
     end
@@ -973,6 +981,13 @@ test "a deferred resolver runs only after the payload before it has left" do
   }
   drive(Rig.new(watch: watch), request_of("{ ok ... @defer { found } }", spy))
   assert_eq watch.seen, ["Query.ok", "payload", "Query.found", "payload"]
+end
+
+# graphql-js "Can stream multi-dimensional lists from async iterable".
+test "a streamed list of rows that are themselves sources" do
+  payloads = drive(Rig.new, request_of("{ grid @stream(initialCount: 1) }"))
+  assert_eq malformed(payloads, false), nil
+  assert_eq fold(payloads).to_json, %({"data":{"grid":[["apple","apple"],["banana"]]}})
 end
 
 # ---- through the engine ----------------------------------------------------
