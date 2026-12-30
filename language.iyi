@@ -12,7 +12,8 @@ import ast::{InputValueDefinition, FieldDefinition, EnumValueDefinition}
 import wire::{GraphQLError, Location}
 
 # The deepest nesting `parse` reads, whatever `max_depth` asks for. The parser
-# and the printer recurse once per level, and a fiber's stack is 256 KiB.
+# needs no stack for nesting, but what walks the tree recurses once per level
+# and a fiber's stack is 256 KiB.
 pub MAX_DEPTH = 200
 
 # Why a document could not be read, and where.
@@ -112,9 +113,9 @@ end
 # A type reference, such as `[ID!]!`.
 pub def print_type(type : TypeNode) : String
   case type
-  when NamedType   then type.name
-  when ListType    then "[" + print_type(type.of) + "]"
-  else                  print_type(type.of) + "!"
+  when NamedType then type.name
+  when ListType  then "[" + print_type(type.of) + "]"
+  else                print_type(type.of) + "!"
   end
 end
 
@@ -122,8 +123,88 @@ end
 # line after the first is indented by two spaces for each.
 pub def print_selections(selections : Array(Selection), indent : Int32 = 0) : String
   return "{}" if selections.empty?
-  printed = block(selections.map { |s| print_selection(s) })
-  indent > 0 ? printed.gsub("\n", "\n" + "  " * indent) : printed
+  text = [123_u8]
+  open = [Cursor.new(selections)]
+  while !open.empty?
+    cursor = open[open.size - 1]
+    selection = cursor.advance
+    if selection.nil?
+      open.pop
+      start_line(text, indent + open.size)
+      text << 125_u8
+    else
+      level = indent + open.size
+      start_line(text, level)
+      write(text, selection_head(selection), level)
+      if inner = inner_set(selection)
+        if inner.empty?
+          write(text, " {}", level)
+        else
+          write(text, " {", level)
+          open << Cursor.new(inner)
+        end
+      end
+    end
+  end
+  String.new(text)
+end
+
+# How far the printing of one selection set has got.
+class Cursor
+  def initialize(@selections : Array(Selection))
+    @at = 0
+  end
+
+  def advance : Selection?
+    return nil if @at >= @selections.size
+    selection = @selections[@at]
+    @at += 1
+    selection
+  end
+end
+
+def start_line(text : Array(UInt8), level : Int32) : Nil
+  text << 10_u8
+  pad(text, level)
+end
+
+def pad(text : Array(UInt8), level : Int32) : Nil
+  spaces = level * 2
+  while spaces > 0
+    text << 32_u8
+    spaces -= 1
+  end
+  nil
+end
+
+# *part* onto the end, its later lines indented to *level*.
+def write(text : Array(UInt8), part : String, level : Int32) : Nil
+  index = 0
+  while index < part.bytesize
+    byte = part.byte_at(index)
+    text << byte
+    pad(text, level) if byte == 10_u8
+    index += 1
+  end
+  nil
+end
+
+# A selection without its selection set.
+def selection_head(selection : Selection) : String
+  case selection
+  when Field          then field_head(selection)
+  when FragmentSpread then "..." + selection.name + wrap(" ", print_directives(selection.directives))
+  else                     inline_head(selection)
+  end
+end
+
+# The selection set a selection prints, if it has one.
+def inner_set(selection : Selection) : Array(Selection)?
+  case selection
+  when Field          then selection.braces || !selection.selections.empty? ? selection.selections : nil
+  when FragmentSpread then nil
+  else                     selection.selections
+  end
 end
 
 # Whether *value* reads back unchanged from a block string.
@@ -340,21 +421,6 @@ def print_directives(directives : Array(Directive)) : String
   join(directives.map { |d| print_directive(d) }, " ")
 end
 
-def print_selection(selection : Selection) : String
-  case selection
-  when Field          then print_field(selection)
-  when FragmentSpread then print_spread(selection)
-  else                     print_inline(selection)
-  end
-end
-
-def print_field(field : Field) : String
-  head = field_head(field)
-  return head unless field.braces || !field.selections.empty?
-  head + " " + print_selections(field.selections)
-end
-
-# Everything before the selection set.
 def field_head(field : Field) : String
   name = field.name
   if short = field.alias_name
@@ -363,23 +429,19 @@ def field_head(field : Field) : String
   with_arguments(name, field.arguments) + wrap(" ", print_directives(field.directives))
 end
 
-def print_spread(spread : FragmentSpread) : String
-  "..." + spread.name + wrap(" ", print_directives(spread.directives))
-end
-
-def print_inline(fragment : InlineFragment) : String
+def inline_head(fragment : InlineFragment) : String
   head = "..."
   if condition = fragment.type_condition
     head += " on " + condition
   end
-  head + wrap(" ", print_directives(fragment.directives)) + " " + print_selections(fragment.selections)
+  head + wrap(" ", print_directives(fragment.directives))
 end
 
 def print_operation(operation : OperationDefinition) : String
   keyword = case operation.kind
-            when OperationKind::Query        then "query"
-            when OperationKind::Mutation     then "mutation"
-            else                                  "subscription"
+            when OperationKind::Query    then "query"
+            when OperationKind::Mutation then "mutation"
+            else                              "subscription"
             end
   variables = operation.variables.map { |v| print_variable(v) }
   defined = lines?(variables) ? wrap("(\n", join(variables, "\n"), "\n)") : wrap("(", join(variables, ", "), ")")
@@ -408,21 +470,21 @@ end
 
 def print_operation_type(operation : OperationTypeDefinition) : String
   keyword = case operation.kind
-            when OperationKind::Query        then "query"
-            when OperationKind::Mutation     then "mutation"
-            else                                  "subscription"
+            when OperationKind::Query    then "query"
+            when OperationKind::Mutation then "mutation"
+            else                              "subscription"
             end
   keyword + ": " + operation.type.name
 end
 
 def print_type_definition(definition : TypeDefinition) : String
   keyword = case definition.kind
-            when TypeKind::Scalar      then "scalar"
-            when TypeKind::Object      then "type"
-            when TypeKind::Interface   then "interface"
-            when TypeKind::Union       then "union"
-            when TypeKind::Enum        then "enum"
-            else                            "input"
+            when TypeKind::Scalar    then "scalar"
+            when TypeKind::Object    then "type"
+            when TypeKind::Interface then "interface"
+            when TypeKind::Union     then "union"
+            when TypeKind::Enum      then "enum"
+            else                          "input"
             end
   keyword = "extend " + keyword if definition.extension
   body = case definition.kind
@@ -486,9 +548,55 @@ struct Mark
   end
 end
 
-# A recursive descent parser with one token of lookahead; `advance` is the lexer.
-# The methods that call each other once per level of nesting stay small, so that
-# `MAX_DEPTH` levels fit a fiber's stack.
+# A `name` or `name(...)` whose selection set is still open.
+class OpenField
+  getter from : Mark
+  getter siblings : Array(Selection)
+
+  def initialize(@from : Mark, @siblings : Array(Selection), @head : Tuple(String?, String, Array(Argument), Array(Directive)))
+  end
+
+  def close(selections : Array(Selection), loc : Loc) : Selection
+    Field.new(@head[1], @head[0], @head[2], @head[3], selections, loc, true)
+  end
+end
+
+# A `... on Type` whose selection set is still open.
+class OpenInline
+  getter from : Mark
+  getter siblings : Array(Selection)
+
+  def initialize(@from : Mark, @siblings : Array(Selection), @condition : String?, @condition_loc : Loc, @applied : Array(Directive))
+  end
+
+  def close(selections : Array(Selection), loc : Loc) : Selection
+    InlineFragment.new(@condition, @applied, selections, loc, @condition_loc)
+  end
+end
+
+# A list or object value still open: what it holds so far.
+class OpenValue
+  getter from : Mark
+  getter list : Bool
+  getter items : Array(Value)
+  getter fields : Array(Argument)
+  property key : String
+  property key_from : Mark
+
+  def initialize(@from : Mark, @list : Bool)
+    @items = [] of Value
+    @fields = [] of Argument
+    @key = ""
+    @key_from = @from
+  end
+
+  def close(loc : Loc) : Value
+    @list ? ListValue.new(@items, loc) : ObjectValue.new(@fields, loc)
+  end
+end
+
+# A parser with one token of lookahead; `advance` is the lexer. Nothing in it
+# recurses on the input, so it needs the same stack for any document.
 class Parser
   @kind : Kind
   @text : String
@@ -679,6 +787,8 @@ class Parser
       return "\"" + byte.to_i32.unsafe_chr.to_s + "\""
     end
     count = width
+    # A surrogate is not UTF-8, but it has a code point to name.
+    count = 3 if count == 0 && byte == 0xED_u8 && continuation?(1) && continuation?(2)
     return "byte 0x" + hexadecimal(byte.to_i32, 2) if count == 0
     "U+" + hexadecimal(code_point(count), 4)
   end
@@ -1064,16 +1174,16 @@ class Parser
     plain = described_by[0].nil?
     if @kind == Kind::Name
       case @text
-      when "query", "mutation", "subscription"           then return operation(from, described_by)
-      when "fragment"                                    then return fragment_definition(from, described_by)
-      when "schema"                                      then return schema_definition(from, described_by, false)
-      when "scalar"                                      then return type_definition(from, described_by, TypeKind::Scalar, false)
-      when "type"                                        then return type_definition(from, described_by, TypeKind::Object, false)
-      when "interface"                                   then return type_definition(from, described_by, TypeKind::Interface, false)
-      when "union"                                       then return type_definition(from, described_by, TypeKind::Union, false)
-      when "enum"                                        then return type_definition(from, described_by, TypeKind::Enum, false)
-      when "input"                                       then return type_definition(from, described_by, TypeKind::InputObject, false)
-      when "directive"                                   then return directive_definition(from, described_by)
+      when "query", "mutation", "subscription" then return operation(from, described_by)
+      when "fragment"                          then return fragment_definition(from, described_by)
+      when "schema"                            then return schema_definition(from, described_by, false)
+      when "scalar"                            then return type_definition(from, described_by, TypeKind::Scalar, false)
+      when "type"                              then return type_definition(from, described_by, TypeKind::Object, false)
+      when "interface"                         then return type_definition(from, described_by, TypeKind::Interface, false)
+      when "union"                             then return type_definition(from, described_by, TypeKind::Union, false)
+      when "enum"                              then return type_definition(from, described_by, TypeKind::Enum, false)
+      when "input"                             then return type_definition(from, described_by, TypeKind::InputObject, false)
+      when "directive"                         then return directive_definition(from, described_by)
       end
       return refuse_at(from, "Unexpected description, only GraphQL definitions support descriptions.") unless plain
       return extension(from) if @text == "extend"
@@ -1131,7 +1241,7 @@ class Parser
       variables = variable_definitions!
       applied = directives(false, 1)!
     end
-    selections = selection_set(1)!
+    selections = selection_set!
     OperationDefinition.new(kind, operation_name, variables, applied, selections, described_by[0], since(from), described_by[1], name_loc)
   end
 
@@ -1169,33 +1279,46 @@ class Parser
     condition_loc = here
     condition = name!
     applied = directives(false, 1)!
-    selections = selection_set(1)!
+    selections = selection_set!
     FragmentDefinition.new(fragment_name, condition, applied, selections, described_by[0], since(from), described_by[1], name_loc, condition_loc)
   end
 
-  private def selection_set(depth : Int32) : Array(Selection) | SyntaxError
-    nested(depth)!
+  # The set here and every set inside it, on a list of its own instead of the
+  # stack: a hostile document costs no stack however deep it goes.
+  private def selection_set : Array(Selection) | SyntaxError
+    nested(1)!
     expect("{")!
+    open = [] of OpenField | OpenInline
     selections = [] of Selection
-    while !skip?("}")!
-      if punct?("...")
-        selections << fragment(depth)!
+    while true
+      if skip?("}")!
+        return selections if open.empty?
+        outer = open.pop
+        closed = outer.close(selections, since(outer.from))
+        selections = outer.siblings
+        selections << closed
+      elsif punct?("...")
+        from = mark
+        advance!
+        if @kind == Kind::Name && @text != "on"
+          selections << spread(from, open.size + 1)!
+        else
+          open << inline_fragment(from, selections, open.size + 1)!
+          selections = [] of Selection
+        end
       else
-        selections << field(depth)!
+        from = mark
+        head = field_head(open.size + 1)!
+        if punct?("{")
+          nested(open.size + 2)!
+          advance!
+          open << OpenField.new(from, selections, head)
+          selections = [] of Selection
+        else
+          selections << Field.new(head[1], head[0], head[2], head[3], [] of Selection, since(from))
+        end
       end
     end
-    selections
-  end
-
-  # The head is read in methods of its own, which keeps this frame, one per
-  # level of nesting, small.
-  private def field(depth : Int32) : Field | SyntaxError
-    from = mark
-    head = field_head(depth)!
-    braces = punct?("{")
-    selections = [] of Selection
-    selections = selection_set(depth + 1)! if braces
-    Field.new(head[1], head[0], head[2], head[3], selections, since(from), braces)
   end
 
   # Alias, name, arguments and directives.
@@ -1211,11 +1334,8 @@ class Parser
     {alias_name, field_name, given_args, applied}
   end
 
-  # A fragment spread or an inline fragment, from its `...`.
-  private def fragment(depth : Int32) : Selection | SyntaxError
-    from = mark
-    advance!
-    return spread(from, depth) if @kind == Kind::Name && @text != "on"
+  # What follows `...` when it is an inline fragment, its `{` included.
+  private def inline_fragment(from : Mark, siblings : Array(Selection), depth : Int32) : OpenInline | SyntaxError
     condition : String? = nil
     condition_loc = Loc.new
     if skip_word?("on")!
@@ -1223,8 +1343,9 @@ class Parser
       condition = name!
     end
     applied = directives(false, depth)!
-    selections = selection_set(depth + 1)!
-    InlineFragment.new(condition, applied, selections, since(from), condition_loc)
+    nested(depth + 1)!
+    expect("{")!
+    OpenInline.new(from, siblings, condition, condition_loc, applied)
   end
 
   private def spread(from : Mark, depth : Int32) : Selection | SyntaxError
@@ -1266,34 +1387,49 @@ class Parser
     applied
   end
 
+  # A literal or variable. Lists and objects are read on a list of their own,
+  # for the same reason as selection sets.
   def value(constant : Bool, depth : Int32) : Value | SyntaxError
-    return list_value(constant, depth) if punct?("[")
-    return object_value(constant, depth) if punct?("{")
-    leaf(constant)
+    return leaf(constant) unless punct?("[") || punct?("{")
+    open = [open_value(depth + 1)!]
+    while true
+      inside = open[open.size - 1]
+      made : Value? = nil
+      if skip?(inside.list ? "]" : "}")!
+        open.pop
+        made = inside.close(since(inside.from))
+      else
+        member_key(inside)! unless inside.list
+        if punct?("[") || punct?("{")
+          open << open_value(depth + open.size + 1)!
+        else
+          made = leaf(constant)!
+        end
+      end
+      if done = made
+        return done if open.empty?
+        outer = open[open.size - 1]
+        if outer.list
+          outer.items << done
+        else
+          outer.fields << Argument.new(outer.key, done, since(outer.key_from))
+        end
+      end
+    end
   end
 
-  # Lists and objects have methods of their own: each level of nesting costs a
-  # stack frame, and a fiber's stack is small.
-  private def list_value(constant : Bool, depth : Int32) : Value | SyntaxError
-    nested(depth + 1)!
-    from = mark
+  # A `[` or `{`, *depth* levels deep.
+  private def open_value(depth : Int32) : OpenValue | SyntaxError
+    nested(depth)!
+    opened = OpenValue.new(mark, punct?("["))
     advance!
-    items = [] of Value
-    while !skip?("]")!
-      items << value(constant, depth + 1)!
-    end
-    ListValue.new(items, since(from))
+    opened
   end
 
-  private def object_value(constant : Bool, depth : Int32) : Value | SyntaxError
-    nested(depth + 1)!
-    from = mark
-    advance!
-    fields = [] of Argument
-    while !skip?("}")!
-      fields << argument(constant, depth + 1)!
-    end
-    ObjectValue.new(fields, since(from))
+  private def member_key(inside : OpenValue) : Nil | SyntaxError
+    inside.key_from = mark
+    inside.key = name!
+    expect(":")
   end
 
   private def leaf(constant : Bool) : Value | SyntaxError
@@ -1332,18 +1468,25 @@ class Parser
   end
 
   def type_node(depth : Int32) : TypeNode | SyntaxError
-    nested(depth)!
-    from = mark
-    if skip?("[")!
-      of = type_node(depth + 1)!
-      expect("]")!
-      list = ListType.new(of, since(from))
-      return NonNullType.new(list, since(from)) if skip?("!")!
-      return list
+    lists = [] of Mark
+    while punct?("[")
+      nested(depth + lists.size)!
+      lists << mark
+      advance!
     end
+    nested(depth + lists.size)!
+    from = mark
     named = named_type!
-    return NonNullType.new(named, since(from)) if skip?("!")!
-    named
+    node : NamedType | ListType | NonNullType = named
+    node = NonNullType.new(named, since(from)) if skip?("!")!
+    while !lists.empty?
+      from = lists.pop
+      expect("]")!
+      list = ListType.new(node, since(from))
+      node = list
+      node = NonNullType.new(list, since(from)) if skip?("!")!
+    end
+    node
   end
 
   private def named_type : NamedType | SyntaxError

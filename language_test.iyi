@@ -1,79 +1,457 @@
 module language_test
 
+import std/json::{JSON, Any}
 import language
 import language::{SyntaxError}
-import ast::{OperationDefinition, OperationKind, Field, Variable, StringValue, IntValue, FloatValue, BooleanValue, NullValue, ListValue, ObjectValue, NonNullType}
+import ast::*
 
-def failure(source : String) : String
+# Cases under fixtures/language/ are ported from graphql-js v17.2.0; see its NOTICE.
+def fixture(name : String) : String
+  File.read("fixtures/language/" + name)
+end
+
+def cases(name : String) : Array(Any)
+  (JSON.parse?(fixture(name)) || raise("bad fixture " + name)).as_a
+end
+
+def report(error : SyntaxError) : String
+  "#{error.location.line}:#{error.location.column} #{error.text}"
+end
+
+def failure(source : String, max_tokens : Int32 = 0, max_depth : Int32 = 200) : String
+  parsed = GraphqlIyi::Language.parse(source, max_tokens, max_depth)
+  parsed.is_a?(SyntaxError) ? report(parsed) : "parsed"
+end
+
+def value_failure(source : String) : String
+  parsed = GraphqlIyi::Language.parse_value(source)
+  parsed.is_a?(SyntaxError) ? report(parsed) : "parsed"
+end
+
+def type_failure(source : String) : String
+  parsed = GraphqlIyi::Language.parse_type(source)
+  parsed.is_a?(SyntaxError) ? report(parsed) : "parsed"
+end
+
+def document(source : String) : Document
   parsed = GraphqlIyi::Language.parse(source)
-  parsed.is_a?(SyntaxError) ? "#{parsed.location.line}:#{parsed.location.column} #{parsed.text}" : "parsed"
+  parsed.is_a?(SyntaxError) ? raise("#{report(parsed)} in #{source}") : parsed
 end
 
-test "a query with variables, aliases, arguments and nested selections" do
-  parsed = GraphqlIyi::Language.parse(%(# people\nquery People($first: Int! = 2) {\n  all: people(first: $first, names: ["a", "b"], where: {age: 3, on: true, not: null, score: -1.5e2}) { name, friend { id } }\n}))
-  assert parsed.is_a?(GraphqlIyi::Ast::Document)
-  if parsed.is_a?(GraphqlIyi::Ast::Document)
-    op = parsed.definitions[0]
-    assert op.is_a?(OperationDefinition)
-    if op.is_a?(OperationDefinition)
-      assert_eq "People", op.name
-      assert_eq OperationKind::Query, op.kind
-      assert_eq "first", op.variables[0].name
-      assert op.variables[0].type.is_a?(NonNullType)
-      people = op.selections[0]
-      assert people.is_a?(Field)
-      if people.is_a?(Field)
-        assert_eq "all", people.alias_name
-        assert_eq "people", people.name
-        assert_eq 3, people.loc.line
-        assert_eq 3, people.loc.column
-        assert people.arguments[0].value.is_a?(Variable)
-        assert people.arguments[1].value.is_a?(ListValue)
-        object = people.arguments[2].value
-        assert object.is_a?(ObjectValue)
-        if object.is_a?(ObjectValue)
-          assert object.fields[0].value.is_a?(IntValue)
-          assert object.fields[1].value.is_a?(BooleanValue)
-          assert object.fields[2].value.is_a?(NullValue)
-          assert object.fields[3].value.is_a?(FloatValue)
-        end
-        assert_eq 2, people.selections.size
-      end
+def value(source : String) : Value
+  parsed = GraphqlIyi::Language.parse_value(source)
+  parsed.is_a?(SyntaxError) ? raise("#{report(parsed)} in #{source}") : parsed
+end
+
+def printed(source : String) : String
+  GraphqlIyi::Language.print(document(source))
+end
+
+def string_value(source : String) : StringValue
+  read = value(source)
+  read.is_a?(StringValue) ? read : raise("not a string: " + source)
+end
+
+def bytes(values : Array(Int32)) : String
+  String.new(values.map { |v| v.to_u8 })
+end
+
+# --- a tree as text, everything but the positions ----------------------------
+
+def tree(document : Document) : String
+  list(document.definitions.map { |d| definition_tree(d) })
+end
+
+def list(parts : Array(String)) : String
+  "[" + parts.join(", ") + "]"
+end
+
+def maybe(text : String?) : String
+  text ? "\"" + text + "\"" : "-"
+end
+
+def definition_tree(definition : Definition) : String
+  case definition
+  when OperationDefinition
+    "operation #{definition.kind} #{maybe(definition.name)} #{maybe(definition.description)} #{definition.block_description} " +
+      list(definition.variables.map { |v| "#{v.name}:#{type_tree(v.type)}=#{default_tree(v.default)}#{directive_tree(v.directives)}#{maybe(v.description)}#{v.block_description}" }) +
+      directive_tree(definition.directives) + selection_tree(definition.selections)
+  when FragmentDefinition
+    "fragment #{definition.name} on #{definition.type_condition} #{maybe(definition.description)} #{definition.block_description}" +
+      directive_tree(definition.directives) + selection_tree(definition.selections)
+  when TypeDefinition
+    "type #{definition.kind} #{definition.name} #{definition.extension} #{maybe(definition.description)} #{definition.block_description}" +
+      directive_tree(definition.directives) +
+      list(definition.interfaces.map { |i| i.name }) +
+      list(definition.fields.map { |f| "#{f.name}#{list(f.arguments.map { |a| input_tree(a) })}:#{type_tree(f.type)}#{maybe(f.description)}#{f.block_description}#{directive_tree(f.directives)}" }) +
+      list(definition.input_fields.map { |a| input_tree(a) }) +
+      list(definition.members.map { |m| m.name }) +
+      list(definition.values.map { |v| "#{v.name}#{maybe(v.description)}#{v.block_description}#{directive_tree(v.directives)}" })
+  when DirectiveDefinition
+    "directive #{definition.name} #{definition.repeatable} #{definition.extension} #{maybe(definition.description)} #{definition.block_description}" +
+      list(definition.arguments.map { |a| input_tree(a) }) + list(definition.locations) + directive_tree(definition.directives)
+  else
+    "schema #{definition.extension} #{maybe(definition.query)} #{maybe(definition.mutation)} #{maybe(definition.subscription)} #{maybe(definition.description)} #{definition.block_description}" +
+      list(definition.operation_types.map { |o| "#{o.kind}:#{o.type.name}" }) + directive_tree(definition.directives)
+  end
+end
+
+def input_tree(input : InputValueDefinition) : String
+  "#{input.name}:#{type_tree(input.type)}=#{default_tree(input.default)}#{maybe(input.description)}#{input.block_description}#{directive_tree(input.directives)}"
+end
+
+def type_tree(type : TypeNode) : String
+  case type
+  when NamedType then type.name
+  when ListType  then "[" + type_tree(type.of) + "]"
+  else                type_tree(type.of) + "!"
+  end
+end
+
+def default_tree(given : Value?) : String
+  given ? value_tree(given) : "-"
+end
+
+def value_tree(given : Value) : String
+  case given
+  when Variable     then "var #{given.name}"
+  when IntValue     then "int #{given.raw}"
+  when FloatValue   then "float #{given.raw}"
+  when StringValue  then "string #{maybe(given.value)} #{given.block}"
+  when BooleanValue then "bool #{given.value}"
+  when NullValue    then "null"
+  when EnumValue    then "enum #{given.name}"
+  when ListValue    then list(given.items.map { |v| value_tree(v) })
+  else                   "object " + argument_tree(given.fields)
+  end
+end
+
+def argument_tree(arguments : Array(Argument)) : String
+  list(arguments.map { |a| "#{a.name}=#{value_tree(a.value)}" })
+end
+
+def directive_tree(directives : Array(Directive)) : String
+  list(directives.map { |d| "@#{d.name}#{argument_tree(d.arguments)}" })
+end
+
+def selection_tree(selections : Array(Selection)) : String
+  list(selections.map do |selection|
+    case selection
+    when Field
+      "#{maybe(selection.alias_name)}:#{selection.name}#{argument_tree(selection.arguments)}#{directive_tree(selection.directives)}#{selection.braces}#{selection_tree(selection.selections)}"
+    when FragmentSpread
+      "...#{selection.name}#{directive_tree(selection.directives)}"
+    else
+      "... #{maybe(selection.type_condition)}#{directive_tree(selection.directives)}#{selection_tree(selection.selections)}"
     end
+  end)
+end
+
+# --- graphql-js cases --------------------------------------------------------
+
+test "kitchen sinks print as graphql-js prints them, and reparse to the same tree" do
+  ["kitchen_sink", "schema_kitchen_sink"].each do |name|
+    original = document(fixture(name + ".graphql"))
+    text = GraphqlIyi::Language.print(original)
+    assert_eq fixture(name + ".printed.graphql"), text + "\n"
+    again = document(text)
+    assert_eq tree(original), tree(again)
+    assert_eq text, GraphqlIyi::Language.print(again)
+    nil
   end
 end
 
-test "string escapes decode, surrogate pairs included" do
-  value = GraphqlIyi::Language.parse_value(%("a\\"\\\\\\n\\u00e9\\uD83D\\uDE00\\u{1F600} é"))
-  assert value.is_a?(StringValue)
-  if value.is_a?(StringValue)
-    assert_eq "a\"\\\n\u00e9\u{1F600}\u{1F600} é", value.value
+test "printer cases" do
+  cases("print.json").each do |c|
+    source = c["source"].as_s
+    text = printed(source)
+    assert_eq c["printed"].as_s, text
+    assert_eq tree(document(source)), tree(document(text))
+    assert_eq text, printed(text)
+    nil
   end
 end
 
-test "errors carry line, column and graphql-js wording" do
-  assert_eq "1:7 Expected Name, found \"}\".", failure("{ a { } }")
-  assert_eq "2:3 Expected Name, found <EOF>.", failure("{\n  ")
-  assert_eq "1:1 Unexpected <EOF>.", failure("")
-  assert_eq "1:12 Unterminated string.", failure("{ a(b: \"abc")
-  assert_eq "1:9 Invalid number, expected digit but got: \"1\".", failure("{ a(b: 01) }")
-  assert_eq "1:3 Unexpected character: \"?\".", failure("{ ? }")
+test "syntax errors read as graphql-js writes them" do
+  cases("errors.json").each do |c|
+    source = c["source"].as_s
+    got = case c["parse"].as_s
+          when "value" then value_failure(source)
+          else              failure(source)
+          end
+    assert_eq "#{c["name"].as_s} -> #{c["line"].as_i}:#{c["column"].as_i} #{c["message"].as_s}", "#{c["name"].as_s} -> #{got}"
+    nil
+  end
 end
 
-test "what is not built yet is refused, not skipped" do
-  assert_eq "1:5 Expected Name, found \"@\".", failure("{ a @skip(if: true) }")
-  assert_eq "1:3 Expected Name, found \"...\".", failure("{ ...f }")
-  assert_eq "1:1 Unexpected Name \"fragment\".", failure("fragment f on Query { a }")
-  assert_eq "1:8 Unexpected Name \"RED\".", failure("{ a(b: RED) }")
-  assert_eq "1:8 Unexpected block string.", failure(%({ a(b: """x""") }))
+test "strings lex to their values and print back to them" do
+  cases("strings.json").each do |c|
+    read = string_value(c["source"].as_s)
+    assert_eq c["value"].as_s, read.value
+    assert_eq c["block"].as_bool, read.block
+    again = string_value(GraphqlIyi::Language.print_value(read))
+    assert_eq read.value, again.value
+    assert_eq read.block, again.block
+    nil
+  end
 end
 
-test "nesting and token limits stop hostile input" do
-  assert_eq "1:401 Document nests deeper than 200 levels.", failure("{a" * 100_000)
-  many = GraphqlIyi::Language.parse("{ a a a a a }", max_tokens: 3)
-  assert many.is_a?(SyntaxError)
-  lists = GraphqlIyi::Language.parse_value("[" * 100_000)
-  assert lists.is_a?(SyntaxError)
-  objects = GraphqlIyi::Language.parse_value("{a:" * 100_000)
-  assert objects.is_a?(SyntaxError)
+test "numbers keep their text" do
+  cases("numbers.json").each do |c|
+    source = c["source"].as_s
+    read = value(source)
+    case read
+    when IntValue
+      assert_eq "IntValue #{source}", "#{c["kind"].as_s} #{read.raw}"
+    when FloatValue
+      assert_eq "FloatValue #{source}", "#{c["kind"].as_s} #{read.raw}"
+    else
+      assert_eq "a number", source
+    end
+    nil
+  end
+end
+
+test "lines, columns and ignored characters" do
+  [{"foo", 1, 1, 0}, {"\nfoo", 2, 1, 1}, {"\rfoo", 2, 1, 1}, {"\r\nfoo", 2, 1, 2}, {"\n\rfoo", 3, 1, 2},
+   {"\r\r\n\nfoo", 4, 1, 4}, {"\n\n\r\rfoo", 5, 1, 4}, {"\n \r\n \r  foo\n", 4, 3, 8}, {"\t\tfoo\t\t", 1, 3, 2},
+   {",,,foo,,,", 1, 4, 3}, {"\n    #comment\n    foo#comment\n", 3, 5, 18},
+   {bytes([0xEF, 0xBB, 0xBF, 32, 102, 111, 111]), 1, 3, 4}].each do |c|
+    read = value(c[0])
+    assert read.is_a?(EnumValue)
+    if read.is_a?(EnumValue)
+      assert_eq "foo #{c[1]}:#{c[2]} #{c[3]}", "#{read.name} #{read.loc.line}:#{read.loc.column} #{read.loc.start}"
+    end
+    nil
+  end
+  after = document("{ a(b: \"\"\"\n\nx\n\n\"\"\") c }")
+  assert_eq 5, (after.definitions[0].as(OperationDefinition).selections[1].as(Field)).loc.line
+end
+
+test "nodes carry their positions" do
+  source = "{\n  node(id: 4) {\n    id,\n    name\n  }\n}"
+  operation = document(source).definitions[0].as(OperationDefinition)
+  node = operation.selections[0].as(Field)
+  assert_eq "4-38 9-14 13-14", "#{node.loc.start}-#{node.loc.stop} #{node.arguments[0].loc.start}-#{node.arguments[0].loc.stop} #{node.arguments[0].value.as(IntValue).loc.start}-#{node.arguments[0].value.as(IntValue).loc.stop}"
+  assert_eq "22-24 30-34", "#{node.selections[0].as(Field).loc.start}-#{node.selections[0].as(Field).loc.stop} #{node.selections[1].as(Field).loc.start}-#{node.selections[1].as(Field).loc.stop}"
+
+  named = document("\"d\" query Q($v: Int) { ... on T { a } }\nfragment F on U { a }")
+  query = named.definitions[0].as(OperationDefinition)
+  assert_eq "1 0 11 31", "#{query.loc.column} #{query.loc.start} #{query.name_loc.column} #{query.selections[0].as(InlineFragment).type_condition_loc.column}"
+  fragment = named.definitions[1].as(FragmentDefinition)
+  assert_eq "2:10 2:15", "#{fragment.name_loc.line}:#{fragment.name_loc.column} #{fragment.type_condition_loc.line}:#{fragment.type_condition_loc.column}"
+  definitions = document("type A { a: Int }\ndirective @d on FIELD\nschema { query: A query: B }")
+  assert_eq 6, definitions.definitions[0].as(TypeDefinition).name_loc.column
+  assert_eq 12, definitions.definitions[1].as(DirectiveDefinition).name_loc.column
+  schema = definitions.definitions[2].as(SchemaDefinition)
+  assert_eq "B 2 19", "#{schema.query} #{schema.operation_types.size} #{schema.operation_types[1].loc.column}"
+end
+
+test "keywords are names, and descriptions reach variables" do
+  ["on", "fragment", "query", "mutation", "subscription", "true", "false"].each do |word|
+    spread = word == "on" ? "a" : word
+    document("query #{word} { ... #{spread} ... on #{word} { field } } fragment #{spread} on Type { #{word}(#{word}: $#{word}) @#{word}(#{word}: #{word}) }")
+    nil
+  end
+  operation = document("\"Operation\"\nquery Q(\"a\" $a: Int, \"\"\"b\nmore\"\"\" $b: String = \"x\" @dir) { f(a: $a) }").definitions[0].as(OperationDefinition)
+  assert_eq "Operation", operation.description
+  assert_eq "a b\nmore", "#{operation.variables[0].description} #{operation.variables[1].description}"
+  assert operation.variables[1].block_description
+  assert_eq 1, operation.variables[1].directives.size
+end
+
+test "types, constant directives and lone values" do
+  ["String", "[MyType]", "MyType!", "[MyType!]", "[[Int!]!]!"].each do |source|
+    read = GraphqlIyi::Language.parse_type(source)
+    assert read.is_a?(TypeNode)
+    if read.is_a?(TypeNode)
+      assert_eq source, GraphqlIyi::Language.print_type(read)
+    end
+    nil
+  end
+  assert_eq "1:5 Expected \"]\", found <EOF>.", type_failure("[Int")
+  assert_eq "1:5 Expected <EOF>, found \"!\".", type_failure("Int!!")
+  directives = GraphqlIyi::Language.parse_directives(%(@cacheControl(maxAge: 60) @tag(name: "x")))
+  assert directives.is_a?(Array(Directive))
+  if directives.is_a?(Array(Directive))
+    assert_eq "cacheControl tag", directives.map { |d| d.name }.join(" ")
+  end
+  assert GraphqlIyi::Language.parse_directives("@a(b: $c)").is_a?(SyntaxError)
+  assert GraphqlIyi::Language.parse_directives("a").is_a?(SyntaxError)
+  assert_eq "{ a: [1, $b], c: {  } }", GraphqlIyi::Language.print_value(value("{a: [1 $b], c: {}}"))
+  assert_eq "1:1 Unexpected \":\".", value_failure(":")
+  assert_eq "1:2 Expected Name, found <EOF>.", value_failure("$")
+end
+
+test "selections print at a depth" do
+  operation = document("{ a { b(x: 1) } }").definitions[0].as(OperationDefinition)
+  assert_eq "{\n    a {\n      b(x: 1)\n    }\n  }", GraphqlIyi::Language.print_selections(operation.selections, 1)
+  assert_eq "{}", GraphqlIyi::Language.print_selections([] of Selection)
+end
+
+test "block string lines lose their common indentation" do
+  [{[""], [] of String}, {["  a"], ["  a"]}, {[" a", "  b"], [" a", "b"]}, {["", " a", "  b"], ["a", " b"]},
+   {["", "  a", " b", "c"], ["  a", " b", "c"]}, {["", "\ta", "          b"], ["a", "         b"]},
+   {["", " \t a", "          b"], ["a", "       b"]}, {["a", " ", "  b"], ["a", "", "b"]},
+   {["  ", "        ", "    Hello,", "      World!", "", "    Yours,", "      GraphQL.", "        ", "  "], ["Hello,", "  World!", "", "Yours,", "  GraphQL."]},
+   {["    Hello,", "      World!", "", "    Yours,", "      GraphQL."], ["    Hello,", "  World!", "", "Yours,", "  GraphQL."]},
+   {["               ", "    Hello,     ", "      World!   ", "               ", "    Yours,     "], ["Hello,     ", "  World!   ", "           ", "Yours,     "]}].each do |c|
+    assert_eq c[1].join("|"), GraphqlIyi::Language.dedent_block_lines(c[0]).join("|")
+    nil
+  end
+end
+
+test "which strings can be block strings" do
+  ["", " a", "\t\"\n\""].each do |text|
+    assert GraphqlIyi::Language.block_printable?(text)
+    nil
+  end
+  ["\t\"\n \n\t\"", " ", "\t", "\t ", " \t", bytes([0]), bytes([97, 0, 98]), "\n", "\n\n", " \n  \n", "\t\n\t\t\n",
+   "\r", "\n\r", "\r\n", "a\rb", "\na", " \na", "\t\na", "a\n", "a\n ", "a\n\t", "a\n\n"].each do |text|
+    assert !GraphqlIyi::Language.block_printable?(text)
+    nil
+  end
+end
+
+test "block strings print as graphql-js prints them and read back" do
+  # Control characters are written as they are. This one does not read back:
+  # its second line is blank.
+  raw = bytes([34, 32, 92, 32, 47, 32, 8, 32, 12, 32, 10, 32, 13, 32, 9])
+  assert_eq "\"\"\"\n" + raw + "\n\"\"\"", GraphqlIyi::Language.print_block_string(raw)
+  [{"one liner", "\"\"\"one liner\"\"\""},
+   {"triple quotation \"\"\"", "\"\"\"\ntriple quotation \\\"\"\"\n\"\"\""}, {"    space-led string", "\"\"\"    space-led string\"\"\""},
+   {"    space-led value \"quoted string\"", "\"\"\"    space-led value \"quoted string\"\n\"\"\""},
+   {"backslash \\", "\"\"\"\nbackslash \\\n\"\"\""}, {"no indent\n with indent", "\"\"\"\nno indent\n with indent\n\"\"\""},
+   {"    first  \n  line     \nindentation\n     string", "\"\"\"\n    first  \n  line     \nindentation\n     string\n\"\"\""}].each do |c|
+    text = GraphqlIyi::Language.print_block_string(c[0])
+    assert_eq c[1], text
+    assert_eq c[0], string_value(text).value
+    nil
+  end
+end
+
+test "quoted strings escape quotes, backslashes and control characters" do
+  control = [] of Int32
+  code = 0
+  while code < 32
+    control << code
+    code += 1
+  end
+  control << 127
+  code = 128
+  while code < 160
+    control << 0xC2
+    control << code
+    code += 1
+  end
+  all = bytes(control)
+  text = GraphqlIyi::Language.print_value(StringValue.new(all))
+  assert text.starts_with?("\"\\u0000\\u0001\\u0002\\u0003\\u0004\\u0005\\u0006\\u0007\\b\\t\\n\\u000B\\f\\r\\u000E\\u000F\\u0010")
+  assert text.ends_with?("\\u001F\\u007F\\u0080\\u0081\\u0082\\u0083\\u0084\\u0085\\u0086\\u0087\\u0088\\u0089\\u008A\\u008B\\u008C\\u008D\\u008E\\u008F\\u0090\\u0091\\u0092\\u0093\\u0094\\u0095\\u0096\\u0097\\u0098\\u0099\\u009A\\u009B\\u009C\\u009D\\u009E\\u009F\"")
+  assert_eq all, string_value(text).value
+  assert_eq "\"\\\"hello\\\" \\\\ who's \u21BB \u{1F600}\"", GraphqlIyi::Language.print_value(StringValue.new("\"hello\" \\ who's \u21BB \u{1F600}"))
+end
+
+# --- hostile input -----------------------------------------------------------
+
+test "bytes that are not UTF-8 are refused wherever they are" do
+  assert_eq "1:2 Invalid character within String: byte 0xFF.", value_failure(bytes([34, 0xFF, 34]))
+  assert_eq "1:2 Invalid character within String: byte 0xC0.", value_failure(bytes([34, 0xC0, 0x80, 34]))
+  assert_eq "1:2 Invalid character within String: byte 0xE0.", value_failure(bytes([34, 0xE0, 0x80, 0x80, 34]))
+  assert_eq "1:2 Invalid character within String: byte 0xF4.", value_failure(bytes([34, 0xF4, 0x90, 0x80, 0x80, 34]))
+  assert_eq "1:2 Invalid character within String: byte 0xE2.", value_failure(bytes([34, 0xE2, 0x82]))
+  assert_eq "1:4 Invalid character within String: byte 0xFF.", value_failure(bytes([34, 34, 34, 0xFF, 34, 34, 34]))
+  assert_eq "1:3 Invalid character: byte 0xFF.", failure(bytes([123, 32, 0xFF, 125]))
+  assert_eq "1:4 Invalid character: byte 0x80.", failure(bytes([123, 32, 35, 0x80, 10, 125]))
+  assert_eq "1:1 Invalid character: byte 0xC3.", failure(bytes([0xC3]))
+  # Surrogates, named as graphql-js names them.
+  assert_eq "1:16 Invalid character within String: U+DEAD.", value_failure("\"bad surrogate " + bytes([0xED, 0xBA, 0xAD]) + "\"")
+  assert_eq "1:28 Invalid character within String: U+D83D.", value_failure("\"cannot escape half a pair " + bytes([0xED, 0xA0, 0xBD]) + "\\uDE00 esc\"")
+  assert_eq "1:28 Invalid Unicode escape sequence: \"\\uD83D\".", value_failure("\"cannot escape half a pair \\uD83D" + bytes([0xED, 0xB8, 0x80]) + " esc\"")
+  assert_eq "1:31 Invalid character within String: U+DEAD.", value_failure("\"\"\"contains invalid surrogate " + bytes([0xED, 0xBA, 0xAD]) + "\"\"\"")
+  assert_eq "1:1 Invalid character: U+DEAD.", value_failure(bytes([0xED, 0xBA, 0xAD]))
+end
+
+test "token limits count every token" do
+  assert_eq "parsed", failure("{ foo }", 3)
+  assert_eq "1:7 Document contains more than 2 tokens. Parsing aborted.", failure("{ foo }", 2)
+  assert_eq "parsed", failure(%({ foo(bar: "baz") }), 8)
+  assert_eq "1:19 Document contains more than 7 tokens. Parsing aborted.", failure(%({ foo(bar: "baz") }), 7)
+  assert failure("{ " + "a " * 100_000 + "}", 1000).includes?("more than 1000 tokens")
+end
+
+# Every test runs in a fiber, on its 256 KiB stack.
+test "a megabyte of hostile input is a SyntaxError, never a crash" do
+  assert_eq "1:2 Expected Name, found \"{\".", failure("{" * 1_048_576)
+  assert_eq "1:401 Document nests deeper than 200 levels.", failure("{a" * 524_288)
+  assert failure("{..." * 262_144).includes?("deeper than 200")
+  assert failure("{a(b:" + "[" * 1_048_576).includes?("deeper than 200")
+  assert failure("{a(b:" + "{c:" * 349_525).includes?("deeper than 200")
+  assert failure("query($v:" + "[" * 1_048_576).includes?("deeper than 200")
+  assert failure("{a @d(e:" + "[" * 1_048_576).includes?("deeper than 200")
+  assert failure("type T { f(a: I = " + "{c:" * 349_525).includes?("deeper than 200")
+  assert value_failure("[" * 1_048_576).includes?("deeper than 200")
+  assert type_failure("[" * 1_048_576).includes?("deeper than 200")
+  assert value_failure("\"" + "a" * 1_048_576).includes?("Unterminated string.")
+  assert value_failure("\"\"\"" + "\n a" * 100_000).includes?("Unterminated string.")
+  assert failure("{ a }" * 50_000) == "parsed"
+end
+
+def nest(open : String, inside : String, close : String, levels : Int32) : String
+  open * levels + inside + close * levels
+end
+
+test "the deepest document parses and prints on a fiber's stack, one more is refused" do
+  [{"{a", "", "}", 200}, {"{...", "{a}", "}", 199}, {"{... on T @d(a: 1) ", "{a}", "}", 199}].each do |c|
+    source = nest(c[0], c[1], c[2], c[3])
+    assert_eq tree(document(source)).size, tree(document(printed(source))).size
+    assert failure("{a" + source + "}").includes?("deeper than 200")
+    nil
+  end
+  ["{a(b:" + nest("[", "1", "]", 199) + ")}", "{a(b:" + nest("{c:", "1", "}", 199) + ")}",
+   "query($v:" + nest("[", "Int!", "]!", 199) + "){a}", "type T{f(a: I = " + nest("{c:", "1", "}", 199) + "): Int}"].each do |source|
+    text = printed(source)
+    assert_eq text, printed(text)
+    nil
+  end
+  assert failure("{a(b:" + nest("[", "1", "]", 200) + ")}").includes?("deeper than 200")
+end
+
+test "max_depth lowers the limit and cannot raise it past MAX_DEPTH" do
+  assert_eq "parsed", failure("{ a { b } }", 0, 2)
+  assert_eq "1:9 Document nests deeper than 2 levels.", failure("{ a { b { c } } }", 0, 2)
+  assert failure(nest("{a", "", "}", 201), 0, 100_000).includes?("deeper than 200")
+  assert failure(nest("{a", "", "}", 201), 0, 0).includes?("deeper than 200")
+end
+
+test "every prefix and one-byte mutation of the kitchen sinks is answered" do
+  ["kitchen_sink.graphql", "schema_kitchen_sink.graphql"].each do |name|
+    source = fixture(name)
+    original = [] of UInt8
+    source.each_byte do |byte|
+      original << byte
+      nil
+    end
+    length = 0
+    while length < original.size
+      GraphqlIyi::Language.parse(String.new(original, 0, length))
+      length += 1
+    end
+    at = 0
+    while at < original.size
+      [0_u8, 34_u8, 92_u8, 123_u8, 0xC3_u8, 0xFF_u8].each do |byte|
+        mutated = original.dup
+        mutated[at] = byte
+        parsed = GraphqlIyi::Language.parse(String.new(mutated))
+        # Whatever still parses prints text that reads as the same tree.
+        if parsed.is_a?(Document)
+          text = GraphqlIyi::Language.print(parsed)
+          assert_eq tree(parsed), tree(document(text))
+        end
+        nil
+      end
+      at += 1
+    end
+    nil
+  end
 end

@@ -1,0 +1,66 @@
+[
+ {
+  "kind": "IntValue",
+  "source": "4"
+ },
+ {
+  "kind": "IntValue",
+  "source": "-4"
+ },
+ {
+  "kind": "IntValue",
+  "source": "9"
+ },
+ {
+  "kind": "IntValue",
+  "source": "0"
+ },
+ {
+  "kind": "FloatValue",
+  "source": "4.123"
+ },
+ {
+  "kind": "FloatValue",
+  "source": "-4.123"
+ },
+ {
+  "kind": "FloatValue",
+  "source": "0.123"
+ },
+ {
+  "kind": "FloatValue",
+  "source": "123e4"
+ },
+ {
+  "kind": "FloatValue",
+  "source": "123E4"
+ },
+ {
+  "kind": "FloatValue",
+  "source": "123e-4"
+ },
+ {
+  "kind": "FloatValue",
+  "source": "123e+4"
+ },
+ {
+  "kind": "FloatValue",
+  "source": "-1.123e4"
+ },
+ {
+  "kind": "FloatValue",
+  "source": "-1.123E4"
+ },
+ {
+  "kind": "FloatValue",
+  "source": "-1.123e-4"
+ },
+ {
+  "kind": "FloatValue",
+  "source": "-1.123e+4"
+ },
+ {
+  "kind": "FloatValue",
+  "source": "-1.123e4567"
+ }
+]
