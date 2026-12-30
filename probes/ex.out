@@ -2,7 +2,7 @@
 {"data":{"person":{"id":1,"name":"p1","friends":[{"name":"p2"},{"name":"p3"},{"name":"p4"}]}}}
 batches [4]
 ## null bubbling and a panic
-{"errors":[{"message":"boom","locations":[{"line":0,"column":0}],"path":["person","self","bad"]},{"message":"panic: index 7 out of range for 1 elements","locations":[{"line":0,"column":0}],"path":["person","boom"],"extensions":{"code":"INTERNAL_SERVER_ERROR"}}],"data":{"person":{"id":1,"boom":null,"self":null,"friends":[{"id":2},{"id":3},{"id":4}]}}}
+{"errors":[{"message":"boom","locations":[{"line":0,"column":0}],"path":["person","self","bad"]},{"message":"Internal server error.","locations":[{"line":0,"column":0}],"path":["person","boom"],"extensions":{"code":"INTERNAL_SERVER_ERROR"}}],"data":{"person":{"id":1,"boom":null,"self":null,"friends":[{"id":2},{"id":3},{"id":4}]}}}
 batches []
 ## bubble through a list
 {"errors":[{"message":"boom","locations":[{"line":0,"column":0}],"path":["person","friends",0,"bad"]}],"data":{"person":null}}

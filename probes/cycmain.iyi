@@ -21,5 +21,5 @@ end
 d = Document.new([OperationDefinition.new(OperationKind::Query, nil, [] of VariableDefinition, [] of Directive, [fd("me", [fd("posts", [fd("title"), fd("author", [fd("name")])])])])] of Definition)
 e = GraphqlIyi::Engine.build(query: Query.new)
 ({"q" => d}).each { |k, v| e.remember(k, v); nil }
-e.schema.types.each { |k, t| puts "#{k} #{t.fields.map { |f| f.name + ": " + f.type.to_s }}" }
+e.schema.types.each { |k, t| puts "#{k} #{t.fields.map { |f| f.name + ": " + f.type.to_s }}" unless k.starts_with?("__") }
 stream(e, Request.new("q")) { |p| puts p.to_any.to_json; true }

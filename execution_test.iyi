@@ -1,0 +1,901 @@
+module execution_test
+
+# Runs `fixtures/execution/*.json`, the cases ported from graphql-js v17.2.0
+# (fixtures/execution/NOTICE), then the behaviour those cases do not reach.
+
+import ast::*
+import language
+import coercion
+import encoding::{Encoder, Decoder}
+import schema::{Schema, TypeRef, TypeDef, FieldDef, InputValueDef, EnumValueDef}
+import execution::{Exec, Call, ObjectType, Later, Source, Loader, ID}
+import wire::{Request, Payload, Sink, BlockSink, GraphQLError, Incremental, Context, Hooks}
+import std/json::{JSON, Any}
+import std/file
+import std/time::{Time}
+import std/list::{List}
+
+# ---- a schema from SDL -------------------------------------------------------
+
+def type_ref(node : TypeNode) : TypeRef
+  if node.is_a?(NamedType)
+    TypeRef.named(node.name)
+  elsif node.is_a?(ListType)
+    type_ref(node.of).list
+  else
+    type_ref(node.of).non_null
+  end
+end
+
+def schema_of(sdl : String) : Schema
+  doc = Language.parse(sdl)
+  raise "bad SDL: " + doc.message if doc.is_a?(Language::SyntaxError)
+  s = Schema.new("Query")
+  s.add_builtins
+  doc.definitions.each do |d|
+    if d.is_a?(TypeDefinition)
+      t = TypeDef.new(d.kind, d.name)
+      d.interfaces.each { |i| t.interfaces << i.name; nil }
+      d.members.each { |m| t.members << m.name; nil }
+      d.values.each { |v| t.values << EnumValueDef.new(v.name); nil }
+      d.fields.each do |f|
+        args = [] of InputValueDef
+        f.arguments.each { |a| args << InputValueDef.new(a.name, type_ref(a.type), a.default); nil }
+        t.fields << FieldDef.new(f.name, type_ref(f.type), args)
+        nil
+      end
+      s.types[d.name] = t
+      s.mutation = d.name if d.name == "Mutation"
+      s.subscription = d.name if d.name == "Subscription"
+    elsif d.is_a?(SchemaDefinition)
+      if q = d.query
+        s.query = q
+      end
+      if m = d.mutation
+        s.mutation = m
+      end
+      if sub = d.subscription
+        s.subscription = sub
+      end
+    end
+    nil
+  end
+  s
+end
+
+# ---- values from JSON --------------------------------------------------------
+
+alias Val = Nil | Bool | Int32 | Float64 | String | Obj | GraphQLError | Array(Val) | Later(Val)
+
+# What a source carries: a channel cannot hold the recursive `Val`.
+alias Item = Nil | Bool | Int32 | Float64 | String | Obj | GraphQLError | Array(String)
+
+# What the values of one case are read against: `{"$ref": "name"}` is the
+# named object in the fixture's `refs`, so data can hold itself.
+class World
+  getter schema : Schema
+  getter refs : Hash(String, Any)
+
+  def initialize(@schema : Schema, @refs : Hash(String, Any))
+  end
+end
+
+# An object whose fields answer from a JSON map.
+class Obj
+  getter data : Hash(String, Any)
+
+  def initialize(@type : String, @data : Hash(String, Any), @world : World)
+  end
+end
+
+impl ObjectType for Obj
+  def gql_type : String
+    @type
+  end
+
+  def gql_resolve(call : Call) : Nil
+    v = @data[call.name]?
+    if (h = marker(v, "$source")) && (items = h.as_a?)
+      call.complete(source_of(call, items, call.field.type.item, @world))
+    elsif h = marker(v, "$forever")
+      items = h.as_a? || [] of Any
+      call.complete(endless(call, items, call.field.type.item, @world))
+    else
+      call.complete(value_of(call, v, call.field.type, @world))
+    end
+  end
+end
+
+def marker(v : Any?, key : String) : Any?
+  h = v ? v.as_h? : nil
+  h ? h[key]? : nil
+end
+
+def value_of(call : Call, v : Any?, type : TypeRef, world : World) : Val
+  return nil if v.nil?
+  if h = v.as_h?
+    if m = h["$ref"]?
+      return value_of(call, world.refs[m.as_s? || ""]?, type, world)
+    end
+    if m = h["$error"]?
+      return GraphQLError.new(m.as_s? || "error")
+    end
+    if m = h["$panic"]?
+      raise(m.as_s? || "panic")
+    end
+    if x = h["$later"]?
+      ms = ((n = h["ms"]?) ? n.as_i? : nil) || 0_i64
+      return call.async do
+        sleep(ms.to_i32) if ms > 0
+        value_of(call, x, type, world).as(Val)
+      end
+    end
+    if f = h["$float"]?
+      return (f.as_s? == "NaN") ? 0.0 / 0.0 : 1.0 / 0.0
+    end
+    name = ((n = h["__typename"]?) ? n.as_s? : nil) || type.name
+    return Obj.new(name, h, world)
+  end
+  if a = v.as_a?
+    item = type.item
+    r = [] of Val
+    a.each { |x| r << value_of(call, x, item, world); nil }
+    return r
+  end
+  raw = v.raw
+  case raw
+  when Int64
+    case type.name
+    when "Float"        then raw.to_f64
+    when "ID", "String" then raw.to_s
+    else                     raw.to_i32
+    end
+  when Bool    then raw
+  when Float64 then raw
+  when String  then raw
+  else              nil
+  end
+end
+
+def item_of(v : Any, type : TypeRef, world : World) : Item
+  if h = v.as_h?
+    if m = h["$error"]?
+      return GraphQLError.new(m.as_s? || "error")
+    end
+    name = ((n = h["__typename"]?) ? n.as_s? : nil) || type.name
+    return Obj.new(name, h, world)
+  end
+  if a = v.as_a?
+    return a.map { |x| x.as_s? || "" }
+  end
+  raw = v.raw
+  case raw
+  when Int64
+    type.name == "Int" ? raw.to_i32 : raw.to_s
+  when Bool    then raw
+  when Float64 then raw
+  when String  then raw
+  else              nil
+  end
+end
+
+# A source already holding every item, closed. *item* is what a list of them
+# holds, or the field's own type for a subscription's events.
+def source_of(call : Call, items : Array(Any), item : TypeRef, world : World) : Source(Item)
+  c = Channel(Item).new(items.size + 1)
+  items.each { |x| c.send(item_of(x, item, world)); nil }
+  c.close
+  Source(Item).new(c) { }
+end
+
+# A source that holds its items and then never ends.
+def endless(call : Call, items : Array(Any), item : TypeRef, world : World) : Source(Item)
+  c = Channel(Item).new(items.size + 1)
+  items.each { |x| c.send(item_of(x, item, world)); nil }
+  Source(Item).new(c) { }
+end
+
+# ---- running one operation ---------------------------------------------------
+
+class Run
+  getter payloads : Array(Payload)
+
+  def initialize
+    @payloads = [] of Payload
+  end
+end
+
+def operation(doc : Document, name : String?) : OperationDefinition
+  doc.definitions.each do |d|
+    return d if d.is_a?(OperationDefinition) && (name.nil? || d.name == name)
+    nil
+  end
+  raise "no operation"
+end
+
+def parsed(query : String) : Document
+  doc = Language.parse(query)
+  raise "bad query: " + doc.message + " in " + query if doc.is_a?(Language::SyntaxError)
+  doc
+end
+
+def execute(schema : Schema, query : String, root : Any?, incremental : Incremental, variables : Hash(String, Any) = {} of String => Any, name : String? = nil, context : Context? = nil, stop_after : Int32 = 0, refs : Hash(String, Any) = {} of String => Any) : Array(Payload)
+  doc = parsed(query)
+  op = operation(doc, name)
+  root_type = case op.kind
+              when OperationKind::Query    then schema.query
+              when OperationKind::Mutation then schema.mutation || "Mutation"
+              else                              schema.subscription || "Subscription"
+              end
+  data = (root ? root.as_h? : nil) || {} of String => Any
+  request = Request.new(query, variables, incremental: incremental)
+  if context
+    request.context = context
+  end
+  coerced = Coercion.variables(schema, op, variables)
+  raise "variables refused" if coerced.is_a?(Array(GraphQLError))
+  run = Run.new
+  sink = BlockSink.new(->(p : Payload) {
+    run.payloads << p
+    stop_after == 0 || run.payloads.size < stop_after
+  })
+  exec = Exec.new(schema, doc, request, coerced)
+  o = Obj.new(root_type, data, World.new(schema, refs))
+  op.kind.subscription? ? exec.subscribe(o, op, sink) : exec.run(o, op, sink)
+  run.payloads
+end
+
+# ---- invariants of any response ------------------------------------------------
+
+# nil when the stream is well formed: `hasNext` only true before the last
+# payload, every announced id completed exactly once, nothing about an id that
+# is not open.
+def malformed(payloads : Array(Payload), subscription : Bool) : String?
+  return "no payload" if payloads.empty?
+  if subscription
+    payloads.each { |p| return "event with hasNext" unless p.has_next.nil? }
+    return nil
+  end
+  open = [] of String
+  payloads.each_with_index do |p, i|
+    last = i == payloads.size - 1
+    n = p.has_next
+    if last
+      return "last payload says hasNext" if n == true
+    else
+      return "payload #{i} does not say hasNext" unless n == true
+    end
+    p.pending.each { |e| open << e.id; nil }
+    p.incremental.each do |e|
+      return "incremental for #{e.id}, which is not open" unless open.includes?(e.id)
+    end
+    p.completed.each do |c|
+      return "completed #{c.id}, which is not open" unless open.includes?(c.id)
+      open.delete(c.id)
+    end
+  end
+  open.empty? ? nil : "never completed: #{open.join(",")}"
+end
+
+# ---- comparing with the fixtures ---------------------------------------------
+
+# Whether *actual* is *expected*. An error in the fixture may leave out
+# `locations` and `extensions`; nothing else may differ. Object key order is
+# compared by `order` cases only.
+def matches?(expected : Any, actual : Any) : Bool
+  if e = expected.as_h?
+    a = actual.as_h?
+    return false if a.nil?
+    a.each do |k, _|
+      next if e.has_key?(k)
+      return false unless (k == "locations" || k == "extensions") && a.has_key?("message")
+    end
+    e.each do |k, v|
+      x = a[k]?
+      return false if x.nil? || !matches?(v, x)
+    end
+    return true
+  end
+  if e = expected.as_a?
+    a = actual.as_a?
+    return false unless a && a.size == e.size
+    e.size.times { |i| return false unless matches?(e[i], a[i]) }
+    return true
+  end
+  expected == actual
+end
+
+# The whole response as one result: how a client would end up, whatever the
+# order the pieces arrived in.
+def fold(payloads : Array(Payload)) : Any
+  data = Any.new(nil)
+  errors = [] of Any
+  places = {} of String => Array(Any)
+  payloads.each do |p|
+    data = copy(p.data || Any.new(nil)) if p.has_data
+    p.errors.each { |x| errors << x.to_any; nil }
+    p.pending.each { |e| places[e.id] = e.path; nil }
+    p.incremental.each do |e|
+      at = place(data, (places[e.id]? || [] of Any) + e.sub_path)
+      if items = e.items
+        if list = at.as_a?
+          items.each { |x| list << copy(x); nil }
+        end
+      elsif (h = at.as_h?) && (d = e.data) && (dh = d.as_h?)
+        dh.each { |k, v| h[k] = copy(v); nil }
+      end
+      e.errors.each { |x| errors << x.to_any; nil }
+    end
+    p.completed.each do |c|
+      c.errors.each { |x| errors << x.to_any; nil }
+    end
+  end
+  h = {"data" => data}
+  h["errors"] = Any.new(errors) unless errors.empty?
+  Any.new(h)
+end
+
+def copy(v : Any) : Any
+  if h = v.as_h?
+    r = {} of String => Any
+    h.each { |k, x| r[k] = copy(x); nil }
+    return Any.new(r)
+  end
+  if a = v.as_a?
+    return Any.new(a.map { |x| copy(x) })
+  end
+  v
+end
+
+def place(data : Any, path : Array(Any)) : Any
+  at = data
+  path.each do |k|
+    if (s = k.as_s?) && (h = at.as_h?)
+      at = h[s]? || Any.new(nil)
+    elsif (i = k.as_i?) && (a = at.as_a?)
+      at = a[i.to_i32]? || Any.new(nil)
+    end
+    nil
+  end
+  at
+end
+
+# ---- the fixture runner ------------------------------------------------------
+
+def text(v : Any?) : String?
+  v ? v.as_s? : nil
+end
+
+def run_case(schema_text : String, refs : Hash(String, Any), c : Any) : String?
+  h = c.as_h?
+  return "not an object" if h.nil?
+  schema = schema_of(text(h["schema"]?) || schema_text)
+  mode = text(h["incremental"]?) || "v2"
+  incremental = case mode
+                when "off"    then Incremental::Off
+                when "legacy" then Incremental::Legacy
+                else               Incremental::V2
+                end
+  variables = ((v = h["variables"]?) ? v.as_h? : nil) || {} of String => Any
+  query = text(h["query"]?) || ""
+  root = h["root"]?
+  if root && (name = marker(root, "$ref"))
+    root = refs[name.as_s? || ""]?
+  end
+  payloads = execute(schema, query, root, incremental, variables, text(h["operation"]?), refs: refs)
+  subscription = operation(parsed(query), text(h["operation"]?)).kind.subscription?
+  if bad = malformed(payloads, subscription)
+    return bad + ": " + shown(payloads)
+  end
+  if x = h["fold"]?
+    got = fold(payloads)
+    return matches?(sorted_errors(x), sorted_errors(got)) ? nil : "folded to " + got.to_json
+  end
+  expected = ((e = h["expect"]?) ? e.as_a? : nil) || [] of Any
+  actual = [] of Any
+  if incremental.legacy?
+    encoder = Encoder.new(Incremental::Legacy)
+    payloads.each { |p| encoder.encode(p).each { |a| actual << a; nil } }
+  else
+    payloads.each { |p| actual << p.to_any; nil }
+  end
+  # How async values are grouped into payloads depends on the order they
+  # finish in, so those cases compare the response a client ends up with.
+  if (given = h["root"]?) && timed?(given.to_json)
+    return nil if matches?(fold(decoded(expected, incremental)), fold(decoded(actual, incremental)))
+    return nil if incremental.legacy? && entries(expected) == entries(actual)
+    return "folded from " + Any.new(actual).to_json
+  end
+  return "got " + Any.new(actual).to_json unless matches?(Any.new(expected), Any.new(actual))
+  if order = text(h["order"]?)
+    data = payloads[0].data
+    got = data ? data.to_json : "null"
+    return "key order " + got unless got == order
+  end
+  nil
+end
+
+def timed?(root : String) : Bool
+  root.includes?("\"$later\"") || root.includes?("\"$source\"")
+end
+
+# Legacy repeats a stream inside a deferred fragment, so its items cannot be
+# folded in an order that is not timing. What it delivers is compared instead:
+# the first data, and each item and fragment, without their grouping.
+def entries(list : Array(Any)) : Array(String)
+  r = [] of String
+  list.each_with_index do |p, i|
+    h = p.as_h? || {} of String => Any
+    if i == 0
+      d = h["data"]?
+      r << "data " + (d ? d.to_json : "none")
+    end
+    ((x = h["incremental"]?) ? x.as_a? || [] of Any : [] of Any).each do |e|
+      eh = e.as_h? || {} of String => Any
+      path = (p2 = eh["path"]?) ? p2.as_a? || [] of Any : [] of Any
+      items = (l = eh["items"]?) ? l.as_a? : nil
+      if items
+        start = path.empty? ? 0_i64 : (path[path.size - 1].as_i? || 0_i64)
+        items.each_with_index do |item, k|
+          r << path[0, path.size - 1].map { |s| s.to_s }.join(".") + "." + (start + k).to_s + " item " + item.to_json
+        end
+      else
+        d = eh["data"]?
+        r << path.map { |s| s.to_s }.join(".") + " data " + (d ? d.to_json : "none")
+      end
+      nil
+    end
+  end
+  r.sorted
+end
+
+# The order errors land in follows which value finished first.
+def sorted_errors(result : Any) : Any
+  h = result.as_h?
+  return result if h.nil?
+  list = (e = h["errors"]?) ? e.as_a? : nil
+  return result if list.nil?
+  r = {} of String => Any
+  h.each { |k, v| r[k] = v; nil }
+  keyed = {} of String => Any
+  list.each do |x|
+    path = (p = x["path"]?) ? p.to_json : ""
+    message = (m = x["message"]?) ? m.to_json : ""
+    keyed[path + message] = x
+    nil
+  end
+  ordered = [] of Any
+  keyed.keys.sorted.each { |k| ordered << keyed[k]; nil }
+  r["errors"] = Any.new(ordered)
+  Any.new(r)
+end
+
+def decoded(list : Array(Any), format : Incremental) : Array(Payload)
+  decoder = Decoder.new(format.legacy? ? Incremental::Legacy : Incremental::V2)
+  r = [] of Payload
+  list.each do |x|
+    p = decoder.decode(x)
+    r << p if p.is_a?(Payload)
+    nil
+  end
+  r
+end
+
+def shown(payloads : Array(Payload)) : String
+  Any.new(payloads.map { |p| p.to_any }).to_json
+end
+
+# The failures of one fixture file, and how many cases it holds.
+def fixture(name : String) : Tuple(Array(String), Int32)
+  source = File.read?("fixtures/execution/" + name + ".json")
+  raise "no fixture " + name unless source.is_a?(String)
+  json = JSON.parse?(source)
+  raise "bad JSON in " + name if json.nil?
+  schema_text = text(json["schema"]?) || ""
+  refs = ((r = json["refs"]?) ? r.as_h? : nil) || {} of String => Any
+  cases = json["cases"]?
+  list = (cases ? cases.as_a? : nil) || [] of Any
+  failures = [] of String
+  list.each do |c|
+    if why = run_case(schema_text, refs, c)
+      failures << (text(c["name"]?) || "?") + ": " + why
+    end
+    nil
+  end
+  {failures, list.size}
+end
+
+def check(name : String) : Nil
+  failures, count = fixture(name)
+  failures.each { |f| puts "  " + name + " " + f; nil }
+  puts "  #{name}: #{count - failures.size} of #{count} cases"
+  assert_eq failures.size, 0
+end
+
+test "executor" do
+  check "executor"
+end
+
+test "nonnull" do
+  check "nonnull"
+end
+
+test "lists" do
+  check "lists"
+end
+
+test "abstract" do
+  check "abstract"
+end
+
+test "union-interface" do
+  check "union-interface"
+end
+
+test "mutations" do
+  check "mutations"
+end
+
+test "directives" do
+  check "directives"
+end
+
+test "subscribe" do
+  check "subscribe"
+end
+
+test "defer" do
+  check "defer"
+end
+
+test "stream" do
+  check "stream"
+end
+
+test "legacy defer" do
+  check "legacy-defer"
+end
+
+test "legacy stream" do
+  check "legacy-stream"
+end
+
+# ---- behaviour the fixtures do not reach ------------------------------------
+
+# What a run left behind: whether its tasks finished and its sources closed.
+class Watch
+  property closed : Int32
+  property ran : Bool
+  getter panics : Array(String)
+  getter seen : Array(String)
+
+  def initialize
+    @closed = 0
+    @ran = false
+    @panics = [] of String
+    @seen = [] of String
+  end
+end
+
+RIG_SDL = "scalar Int64 scalar JSON " +
+          "type Query { ok: String boom: String lateBoom: String big: Int64 list: [Int!] any: JSON deep: JSON found: String lost: String slow: String xs: [String!] fed: [String!] rows: [[Query]] } " +
+          "type Mutation { ok: String } type Subscription { tick: String }"
+
+def blow(text : String) : String
+  raise text
+end
+
+# Sleeps past every test. A cancelled sleep answers `Cancelled` at once.
+def never(watch : Watch) : String
+  slept = sleep(2000)
+  watch.ran = true unless slept.is_a?(Cancelled)
+  "late"
+end
+
+# A source that holds "a" and "b" and then never ends.
+def open_source(watch : Watch) : Source(String)
+  c = Channel(String).new(4)
+  c.send("a")
+  c.send("b")
+  Source(String).new(c) { watch.closed += 1 }
+end
+
+def deep_value(levels : Int32) : Any
+  v = Any.new(1_i64)
+  levels.times do
+    v = Any.new([v])
+  end
+  v
+end
+
+class Rig
+  getter type : String
+  getter watch : Watch
+  getter feed : Channel(String)
+  getter found : Loader(String, String)
+  getter lost : Loader(String, String)
+
+  def initialize(@type : String = "Query", @watch : Watch = Watch.new)
+    @feed = Channel(String).new(4)
+    @found = Loader(String, String).new { |keys| keys.to_h { |k| {k, "value of " + k} } }
+    @lost = Loader(String, String).new { |keys| GraphQLError.new("no such user", "NOT_FOUND") }
+  end
+end
+
+impl ObjectType for Rig
+  def gql_type : String
+    @type
+  end
+
+  def gql_resolve(call : Call) : Nil
+    watch = @watch
+    case call.name
+    when "ok"       then call.complete("ok")
+    when "boom"     then call.complete(blow("secret boom"))
+    when "lateBoom" then call.complete(call.async { blow("secret late") })
+    when "big"      then call.complete(9007199254740993_i64)
+    when "list"     then call.complete(List(Int32).new([1, 2]))
+    when "any"      then call.complete(Any.new([Any.new(1_i64), Any.new(nil)]))
+    when "deep"     then call.complete(deep_value(300))
+    when "found"    then call.complete(@found.load("1"))
+    when "lost"     then call.complete(@lost.load("1"))
+    when "slow"     then call.complete(call.async { never(watch) })
+    when "xs"       then call.complete(open_source(watch))
+    when "tick"     then call.complete(open_source(watch))
+    when "fed"      then call.complete(Source(String).new(@feed) { watch.closed += 1 })
+    when "rows"     then call.complete([[self]])
+    else                 call.complete(nil)
+    end
+  end
+end
+
+# Records what the hooks are told, refuses `big` when asked to, and can act on a
+# payload as it leaves.
+class Spy
+  property refuse : Bool
+  property react : Proc(Payload, Nil)?
+
+  def initialize(@watch : Watch)
+    @refuse = false
+    @react = nil
+  end
+end
+
+impl Hooks for Spy
+  def before_field(parent : String, field : String, path : Array(Any)) : GraphQLError?
+    @refuse && field == "big" ? GraphQLError.new("not for you", "FORBIDDEN") : nil
+  end
+
+  def after_field(parent : String, field : String, path : Array(Any), error : GraphQLError?) : Nil
+    @watch.seen << parent + "." + field + (error ? " " + error.text : "")
+    nil
+  end
+
+  def on_error(error : GraphQLError) : GraphQLError
+    if x = error.extensions
+      if p = x["panic"]?
+        @watch.panics << (p.as_s? || "")
+      end
+    end
+    error
+  end
+
+  def on_payload(payload : Payload) : Nil
+    if react = @react
+      react.call(payload)
+    end
+  end
+end
+
+class SpyContext
+  def initialize(@spy : Spy)
+  end
+end
+
+impl Context for SpyContext
+  def hooks : Array(Hooks)
+    [@spy] of Hooks
+  end
+end
+
+def request_of(query : String, spy : Spy? = nil) : Request
+  request = Request.new(query, incremental: Incremental::V2)
+  request.context = SpyContext.new(spy) if spy
+  request
+end
+
+# Runs *request* on *rig*; the sink leaves after *stop_after* payloads (0: never).
+def drive(rig : Rig, request : Request, stop_after : Int32 = 0) : Array(Payload)
+  query = request.query || ""
+  doc = parsed(query)
+  op = operation(doc, nil)
+  run = Run.new
+  sink = BlockSink.new(->(p : Payload) {
+    run.payloads << p
+    stop_after == 0 || run.payloads.size < stop_after
+  })
+  exec = Exec.new(schema_of(RIG_SDL), doc, request, {} of String => Any)
+  op.kind.subscription? ? exec.subscribe(rig, op, sink) : exec.run(rig, op, sink)
+  run.payloads
+end
+
+test "a panic ends the request with an error and keeps its text from the client" do
+  watch = Watch.new
+  got = shown(drive(Rig.new(watch: watch), request_of("{ ok boom }", Spy.new(watch))))
+  assert_eq got, %([{"errors":[{"message":"Internal server error.","extensions":{"code":"INTERNAL_SERVER_ERROR"}}],"data":null}])
+  assert_eq watch.panics.size, 1
+  assert watch.panics[0].includes?("secret boom")
+end
+
+test "a panic in an async resolver nulls its field" do
+  watch = Watch.new
+  got = shown(drive(Rig.new(watch: watch), request_of("{ ok lateBoom }", Spy.new(watch))))
+  assert got.includes?(%("data":{"ok":"ok","lateBoom":null}))
+  assert got.includes?("Internal server error.")
+  assert !got.includes?("secret")
+  assert watch.panics[0].includes?("secret late")
+end
+
+test "a panic after the first payload closes what is pending" do
+  payloads = drive(Rig.new, request_of("{ ok ... @defer { boom } }"))
+  assert_eq payloads.size, 2
+  assert_eq malformed(payloads, false), nil
+  got = shown(payloads)
+  assert got.includes?("Internal server error.")
+  assert !got.includes?("secret")
+end
+
+test "scalars, lists and loaders" do
+  got = shown(drive(Rig.new, request_of("{ big list any found lost }")))
+  assert got.includes?(%("big":"9007199254740993","list":[1,2],"any":[1,null],"found":"value of 1","lost":null))
+  assert got.includes?(%("message":"no such user"))
+  assert got.includes?(%("code":"NOT_FOUND"))
+end
+
+test "a JSON value nested too deeply is an error" do
+  got = shown(drive(Rig.new, request_of("{ deep }")))
+  assert got.includes?("may not nest deeper than 200 levels")
+end
+
+test "a query nested far too deeply is refused, not a crash" do
+  # Within the parser's 200 levels, but each level adds two lists to the data.
+  query = "{ " + "rows { " * 120 + "ok" + " }" * 120 + " }"
+  payloads = drive(Rig.new, request_of(query))
+  assert_eq payloads.size, 1
+  assert_eq payloads[0].errors.size, 1
+  assert payloads[0].errors[0].text.includes?("may not nest deeper")
+end
+
+test "hooks see every field and may refuse one" do
+  watch = Watch.new
+  spy = Spy.new(watch)
+  spy.refuse = true
+  got = shown(drive(Rig.new(watch: watch), request_of("{ ok big found lost }", spy)))
+  assert got.includes?(%("message":"not for you"))
+  assert_eq watch.seen.sorted, ["Query.big not for you", "Query.found", "Query.lost no such user", "Query.ok"]
+end
+
+test "a source streams each item as it arrives" do
+  rig = Rig.new
+  rig.feed.send("a")
+  spy = Spy.new(rig.watch)
+  feed = rig.feed
+  sent = Run.new
+  # The next item is only there once the payload holding the last one has left.
+  spy.react = ->(p : Payload) {
+    sent.payloads << p
+    case sent.payloads.size
+    when 1 then feed.send("b")
+    when 2 then feed.close
+    end
+    nil
+  }
+  payloads = drive(rig, request_of("{ fed @stream(initialCount: 1) }", spy))
+  assert_eq malformed(payloads, false), nil
+  assert_eq fold(payloads).to_json, %({"data":{"fed":["a","b"]}})
+  assert payloads.size >= 2
+  assert_eq rig.watch.closed, 1
+end
+
+test "a reader that leaves stops sources and tasks" do
+  watch = Watch.new
+  got = drive(Rig.new(watch: watch), request_of("{ xs @stream(initialCount: 1) }"), 1)
+  assert_eq got.size, 1
+  assert_eq watch.closed, 1
+  got = drive(Rig.new(watch: watch), request_of("{ ok ... @defer { slow xs } }"), 1)
+  assert_eq got.size, 1
+  got = drive(Rig.new("Subscription", watch), request_of("subscription { tick }"), 2)
+  assert_eq got.size, 2
+  assert_eq watch.closed, 2
+  assert !watch.ran
+end
+
+test "cancel stops the operation" do
+  watch = Watch.new
+  request = request_of("{ ok }")
+  request.cancel.cancel
+  assert_eq drive(Rig.new(watch: watch), request).size, 0
+  ["{ slow }", "{ xs }", "{ ok ... @defer { slow } }"].each do |query|
+    waiting = request_of(query)
+    group do |g|
+      g.spawn do
+        sleep(20)
+        waiting.cancel.cancel
+      end
+      drive(Rig.new(watch: watch), waiting)
+    end
+  end
+  assert_eq watch.closed, 1
+  spy = Spy.new(watch)
+  subscription = request_of("subscription { tick }", spy)
+  spy.react = ->(p : Payload) { subscription.cancel.cancel }
+  assert_eq drive(Rig.new("Subscription", watch), subscription).size, 1
+  assert_eq watch.closed, 2
+  assert !watch.ran
+end
+
+test "@defer in a mutation answers and ends" do
+  payloads = drive(Rig.new("Mutation"), request_of("mutation { ok ... @defer { again: ok } }"))
+  assert_eq malformed(payloads, false), nil
+  assert_eq fold(payloads).to_json, %({"data":{"ok":"ok","again":"ok"}})
+end
+
+STREAM_SDL = "type Query { hero: Hero list: [Item] strict: [Item!] } " +
+             "type Hero { name: String slow: String bad: String! friends: [Hero] } " +
+             "type Item { id: Int name: String! }"
+
+# Operations that end in every way a stream can: fragments that wait, overlap,
+# fail or fail their parent, and lists that fail part way.
+ENDINGS = [
+  "{ hero { ... @defer { slow friends @stream(initialCount: 1) { name ... @defer { slow } } } } }",
+  "{ list @stream { id name } }",
+  "{ strict @stream(initialCount: 1) { id name } }",
+  "{ hero { ... @defer { bad } name ... @defer { slow } } }",
+  "{ ... @defer { hero { slow ... @defer { name } } } }",
+  "{ hero { ... @defer { bad slow } ... @defer { slow name } } }",
+  "{ hero { friends @stream { bad ... @defer { slow } } } }",
+  "{ hero { ... @defer { friends @stream { name slow } } bad } }",
+]
+
+# A root whose values arrive after *ms*, some of them in another order.
+def ending_root(ms : Int32) : Any
+  a = ms.to_s
+  b = (3 - ms).to_s
+  text = %({"hero":{"name":"Ada","bad":null,"slow":{"$later":"s","ms":) + a + %(},) +
+         %("friends":[{"name":{"$later":"B","ms":) + b + %(},"bad":"ok","slow":"x"},) +
+         %({"name":"C","bad":{"$later":null,"ms":) + a + %(},"slow":{"$later":{"$error":"late"},"ms":) + b + %(}}]},) +
+         %("list":{"$source":[{"id":1,"name":"one"},{"id":2,"name":null},{"$error":"item"},{"id":4,"name":"four"}]},) +
+         %("strict":[{"id":{"$later":1,"ms":) + a + %(},"name":"one"},{"id":2,"name":{"$later":"two","ms":) + b + %(}},{"id":3,"name":null},{"id":4,"name":"four"}]})
+  JSON.parse(text)
+end
+
+test "every stream ends" do
+  schema = schema_of(STREAM_SDL)
+  first = {} of String => String
+  100.times do |round|
+    ENDINGS.each do |query|
+      [Incremental::V2, Incremental::Legacy].each do |mode|
+        payloads = execute(schema, query, ending_root(round % 4), mode)
+        assert_eq malformed(payloads, false), nil
+        # Timing changes how it is cut into payloads, never what it says.
+        result = sorted_errors(fold(payloads)).to_json
+        key = query + mode.to_s
+        assert_eq result, (first[key] ||= result)
+        leaving = 1 + round % 3
+        assert execute(schema, query, ending_root(round % 4), mode, stop_after: leaving).size <= leaving
+      end
+    end
+  end
+end
+
+test "every stream ends after a panic" do
+  schema = schema_of(STREAM_SDL)
+  root = JSON.parse(%({"hero":{"name":"Ada","slow":{"$panic":"boom"},"friends":{"$source":[{"name":"B"}]}}}))
+  5.times do
+    ["{ hero { name ... @defer { slow friends @stream { name } } } }", "{ hero { friends @stream { name } ... @defer { slow } } }"].each do |query|
+      payloads = execute(schema, query, root, Incremental::V2)
+      assert_eq malformed(payloads, false), nil
+      assert shown(payloads).includes?("Internal server error.")
+    end
+  end
+end

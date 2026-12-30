@@ -139,7 +139,7 @@ end
 
 OPTIONS = HTTPOptions.new(origins: ["https://app.example"])
 engine = GraphqlIyi::Engine.build(query: Query.new, subscription: Subscription.new(PubSub(PostAdded).new), limits: Limits.new(max_depth: 12, max_complexity: 1000))
-engine.schema.types.each { |n, t| puts "#{n} #{t.fields.map { |f| "#{f.name}(#{f.args.map { |a| a.name }.join(",")}): #{f.type}" }}"; nil }
+engine.schema.types.each { |n, t| puts "#{n} #{t.fields.map { |f| "#{f.name}(#{f.args.map { |a| a.name }.join(",")}): #{f.type}" }}" unless n.starts_with?("__"); nil }
 if Program.args.size > 0
   Server.serve(IyiSocket.listen("0.0.0.0", 4000)) do |request|
     case request.path
