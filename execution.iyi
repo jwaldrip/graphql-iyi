@@ -855,7 +855,7 @@ pub class Exec
         d = @schema.field_on(root.gql_type, picks.node.name)
         next if d.nil?
         map[key] = Any.new(nil)
-          deliver.call(self, Slot.new(top, key, d.type, work, hash: map, owner: root.gql_type))
+        deliver.call(self, Slot.new(top, key, d.type, work, hash: map, owner: root.gql_type))
       end
       release(work)
       finish(work)
