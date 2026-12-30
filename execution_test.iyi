@@ -1,0 +1,476 @@
+module execution_test
+
+# Runs `fixtures/execution/*.json`, the cases ported from graphql-js v17.2.0
+# (fixtures/execution/NOTICE), then the behaviour those cases do not reach.
+
+import ast::*
+import language
+import coercion
+import encoding::{Encoder, Decoder}
+import schema::{Schema, TypeRef, TypeDef, FieldDef, InputValueDef, EnumValueDef}
+import execution::{Exec, Call, ObjectType, Later, Source, Loader, ID}
+import wire::{Request, Payload, Sink, BlockSink, GraphQLError, Incremental, Context, Hooks}
+import std/json::{JSON, Any}
+import std/file
+import std/time::{Time}
+import std/list::{List}
+
+# ---- a schema from SDL -------------------------------------------------------
+
+def type_ref(node : TypeNode) : TypeRef
+  if node.is_a?(NamedType)
+    TypeRef.named(node.name)
+  elsif node.is_a?(ListType)
+    type_ref(node.of).list
+  else
+    type_ref(node.of).non_null
+  end
+end
+
+def schema_of(sdl : String) : Schema
+  doc = Language.parse(sdl)
+  raise "bad SDL: " + doc.message if doc.is_a?(Language::SyntaxError)
+  s = Schema.new("Query")
+  s.add_builtins
+  doc.definitions.each do |d|
+    if d.is_a?(TypeDefinition)
+      t = TypeDef.new(d.kind, d.name)
+      d.interfaces.each { |i| t.interfaces << i.name; nil }
+      d.members.each { |m| t.members << m.name; nil }
+      d.values.each { |v| t.values << EnumValueDef.new(v.name); nil }
+      d.fields.each do |f|
+        args = [] of InputValueDef
+        f.arguments.each { |a| args << InputValueDef.new(a.name, type_ref(a.type), a.default); nil }
+        t.fields << FieldDef.new(f.name, type_ref(f.type), args)
+        nil
+      end
+      s.types[d.name] = t
+      s.mutation = d.name if d.name == "Mutation"
+      s.subscription = d.name if d.name == "Subscription"
+    end
+    nil
+  end
+  s
+end
+
+# ---- values from JSON --------------------------------------------------------
+
+alias Val = Nil | Bool | Int32 | Float64 | String | Obj | GraphQLError | Array(Val) | Later(Val)
+
+# What a source carries: a channel cannot hold the recursive `Val`.
+alias Item = Nil | Bool | Int32 | Float64 | String | Obj | GraphQLError | Array(String)
+
+# An object whose fields answer from a JSON map.
+class Obj
+  getter data : Hash(String, Any)
+
+  def initialize(@type : String, @data : Hash(String, Any), @schema : Schema)
+  end
+end
+
+impl ObjectType for Obj
+  def gql_type : String
+    @type
+  end
+
+  def gql_resolve(call : Call) : Nil
+    v = @data[call.name]?
+    if (h = marker(v, "$source")) && (items = h.as_a?)
+      call.complete(source_of(call, items, call.field.type.item))
+    elsif h = marker(v, "$forever")
+      items = h.as_a? || [] of Any
+      call.complete(endless(call, items, call.field.type.item))
+    else
+      call.complete(value_of(call, v, call.field.type, @schema))
+    end
+  end
+end
+
+def marker(v : Any?, key : String) : Any?
+  h = v ? v.as_h? : nil
+  h ? h[key]? : nil
+end
+
+def value_of(call : Call, v : Any?, type : TypeRef, schema : Schema) : Val
+  return nil if v.nil?
+  if h = v.as_h?
+    if m = h["$error"]?
+      return GraphQLError.new(m.as_s? || "error")
+    end
+    if m = h["$panic"]?
+      raise(m.as_s? || "panic")
+    end
+    if x = h["$later"]?
+      ms = ((n = h["ms"]?) ? n.as_i? : nil) || 0_i64
+      return call.async do
+        sleep(ms.to_i32) if ms > 0
+        value_of(call, x, type, schema).as(Val)
+      end
+    end
+    if f = h["$float"]?
+      return (f.as_s? == "NaN") ? 0.0 / 0.0 : 1.0 / 0.0
+    end
+    name = ((n = h["__typename"]?) ? n.as_s? : nil) || type.name
+    return Obj.new(name, h, schema)
+  end
+  if a = v.as_a?
+    item = type.item
+    r = [] of Val
+    a.each { |x| r << value_of(call, x, item, schema); nil }
+    return r
+  end
+  raw = v.raw
+  case raw
+  when Int64
+    case type.name
+    when "Float"        then raw.to_f64
+    when "ID", "String" then raw.to_s
+    else                     raw.to_i32
+    end
+  when Bool    then raw
+  when Float64 then raw
+  when String  then raw
+  else              nil
+  end
+end
+
+def item_of(v : Any, type : TypeRef, schema : Schema) : Item
+  if h = v.as_h?
+    if m = h["$error"]?
+      return GraphQLError.new(m.as_s? || "error")
+    end
+    name = ((n = h["__typename"]?) ? n.as_s? : nil) || type.name
+    return Obj.new(name, h, schema)
+  end
+  if a = v.as_a?
+    return a.map { |x| x.as_s? || "" }
+  end
+  raw = v.raw
+  case raw
+  when Int64
+    type.name == "Int" ? raw.to_i32 : raw.to_s
+  when Bool    then raw
+  when Float64 then raw
+  when String  then raw
+  else              nil
+  end
+end
+
+# A source already holding every item, closed.
+def source_of(call : Call, items : Array(Any), item : TypeRef) : Source(Item)
+  c = Channel(Item).new(items.size + 1)
+  items.each { |x| c.send(item_of(x, item, call.exec.schema)); nil }
+  c.close
+  Source(Item).new(c) { }
+end
+
+# A source that holds its items and then never ends.
+def endless(call : Call, items : Array(Any), item : TypeRef) : Source(Item)
+  c = Channel(Item).new(items.size + 1)
+  items.each { |x| c.send(item_of(x, item, call.exec.schema)); nil }
+  Source(Item).new(c) { }
+end
+
+# ---- running one operation ---------------------------------------------------
+
+class Run
+  getter payloads : Array(Payload)
+
+  def initialize
+    @payloads = [] of Payload
+  end
+end
+
+def operation(doc : Document, name : String?) : OperationDefinition
+  doc.definitions.each do |d|
+    return d if d.is_a?(OperationDefinition) && (name.nil? || d.name == name)
+    nil
+  end
+  raise "no operation"
+end
+
+def parsed(query : String) : Document
+  doc = Language.parse(query)
+  raise "bad query: " + doc.message + " in " + query if doc.is_a?(Language::SyntaxError)
+  doc
+end
+
+def execute(schema : Schema, query : String, root : Any?, incremental : Incremental, variables : Hash(String, Any) = {} of String => Any, name : String? = nil, context : Context? = nil, stop_after : Int32 = 0) : Array(Payload)
+  doc = parsed(query)
+  op = operation(doc, name)
+  root_type = case op.kind
+              when OperationKind::Query    then schema.query
+              when OperationKind::Mutation then schema.mutation || "Mutation"
+              else                              schema.subscription || "Subscription"
+              end
+  data = (root ? root.as_h? : nil) || {} of String => Any
+  request = Request.new(query, variables, incremental: incremental)
+  if context
+    request.context = context
+  end
+  coerced = Coercion.variables(schema, op, variables)
+  raise "variables refused" if coerced.is_a?(Array(GraphQLError))
+  run = Run.new
+  sink = BlockSink.new(->(p : Payload) {
+    run.payloads << p
+    stop_after == 0 || run.payloads.size < stop_after
+  })
+  exec = Exec.new(schema, doc, request, coerced)
+  o = Obj.new(root_type, data, schema)
+  op.kind.subscription? ? exec.subscribe(o, op, sink) : exec.run(o, op, sink)
+  run.payloads
+end
+
+# ---- invariants of any response ------------------------------------------------
+
+# nil when the stream is well formed: `hasNext` only true before the last
+# payload, every announced id completed exactly once, nothing about an id that
+# is not open.
+def malformed(payloads : Array(Payload), subscription : Bool) : String?
+  return "no payload" if payloads.empty?
+  if subscription
+    payloads.each { |p| return "event with hasNext" unless p.has_next.nil? }
+    return nil
+  end
+  open = [] of String
+  payloads.each_with_index do |p, i|
+    last = i == payloads.size - 1
+    n = p.has_next
+    if last
+      return "last payload says hasNext" if n == true
+    else
+      return "payload #{i} does not say hasNext" unless n == true
+    end
+    p.pending.each { |e| open << e.id; nil }
+    p.incremental.each do |e|
+      return "incremental for #{e.id}, which is not open" unless open.includes?(e.id)
+    end
+    p.completed.each do |c|
+      return "completed #{c.id}, which is not open" unless open.includes?(c.id)
+      open.delete(c.id)
+    end
+  end
+  open.empty? ? nil : "never completed: #{open.join(",")}"
+end
+
+# ---- comparing with the fixtures ---------------------------------------------
+
+# Whether *actual* is *expected*. An error in the fixture may leave out
+# `locations` and `extensions`; nothing else may differ. Object key order is
+# compared by `order` cases only.
+def matches?(expected : Any, actual : Any) : Bool
+  if e = expected.as_h?
+    a = actual.as_h?
+    return false if a.nil?
+    a.each do |k, _|
+      next if e.has_key?(k)
+      return false unless (k == "locations" || k == "extensions") && a.has_key?("message")
+    end
+    e.each do |k, v|
+      x = a[k]?
+      return false if x.nil? || !matches?(v, x)
+    end
+    return true
+  end
+  if e = expected.as_a?
+    a = actual.as_a?
+    return false unless a && a.size == e.size
+    e.size.times { |i| return false unless matches?(e[i], a[i]) }
+    return true
+  end
+  expected == actual
+end
+
+# The whole response as one result: how a client would end up, whatever the
+# order the pieces arrived in.
+def fold(payloads : Array(Payload)) : Any
+  data = Any.new(nil)
+  errors = [] of Any
+  places = {} of String => Array(Any)
+  payloads.each do |p|
+    data = copy(p.data || Any.new(nil)) if p.has_data
+    p.errors.each { |x| errors << x.to_any; nil }
+    p.pending.each { |e| places[e.id] = e.path; nil }
+    p.incremental.each do |e|
+      at = place(data, (places[e.id]? || [] of Any) + e.sub_path)
+      if items = e.items
+        if list = at.as_a?
+          items.each { |x| list << copy(x); nil }
+        end
+      elsif (h = at.as_h?) && (d = e.data) && (dh = d.as_h?)
+        dh.each { |k, v| h[k] = copy(v); nil }
+      end
+      e.errors.each { |x| errors << x.to_any; nil }
+    end
+    p.completed.each do |c|
+      c.errors.each { |x| errors << x.to_any; nil }
+    end
+  end
+  h = {"data" => data}
+  h["errors"] = Any.new(errors) unless errors.empty?
+  Any.new(h)
+end
+
+def copy(v : Any) : Any
+  if h = v.as_h?
+    r = {} of String => Any
+    h.each { |k, x| r[k] = copy(x); nil }
+    return Any.new(r)
+  end
+  if a = v.as_a?
+    return Any.new(a.map { |x| copy(x) })
+  end
+  v
+end
+
+def place(data : Any, path : Array(Any)) : Any
+  at = data
+  path.each do |k|
+    if (s = k.as_s?) && (h = at.as_h?)
+      at = h[s]? || Any.new(nil)
+    elsif (i = k.as_i?) && (a = at.as_a?)
+      at = a[i.to_i32]? || Any.new(nil)
+    end
+    nil
+  end
+  at
+end
+
+# ---- the fixture runner ------------------------------------------------------
+
+def text(v : Any?) : String?
+  v ? v.as_s? : nil
+end
+
+def run_case(schema_text : String, c : Any) : String?
+  h = c.as_h?
+  return "not an object" if h.nil?
+  schema = schema_of(text(h["schema"]?) || schema_text)
+  mode = text(h["incremental"]?) || "v2"
+  incremental = case mode
+                when "off"    then Incremental::Off
+                when "legacy" then Incremental::Legacy
+                else               Incremental::V2
+                end
+  variables = ((v = h["variables"]?) ? v.as_h? : nil) || {} of String => Any
+  query = text(h["query"]?) || ""
+  payloads = execute(schema, query, h["root"]?, incremental, variables, text(h["operation"]?))
+  subscription = operation(parsed(query), text(h["operation"]?)).kind.subscription?
+  if bad = malformed(payloads, subscription)
+    return bad + ": " + shown(payloads)
+  end
+  if x = h["fold"]?
+    got = fold(payloads)
+    return matches?(x, got) ? nil : "folded to " + got.to_json
+  end
+  expected = ((e = h["expect"]?) ? e.as_a? : nil) || [] of Any
+  actual = [] of Any
+  if incremental.legacy?
+    encoder = Encoder.new(Incremental::Legacy)
+    payloads.each { |p| encoder.encode(p).each { |a| actual << a; nil } }
+  else
+    payloads.each { |p| actual << p.to_any; nil }
+  end
+  # How async values are grouped into payloads depends on the order they
+  # finish in, so those cases compare the response a client ends up with.
+  if (root = h["root"]?) && root.to_json.includes?("\"$later\"")
+    return nil if matches?(fold(decoded(expected, incremental)), fold(decoded(actual, incremental)))
+    return "folded from " + Any.new(actual).to_json
+  end
+  return "got " + Any.new(actual).to_json unless matches?(Any.new(expected), Any.new(actual))
+  if order = text(h["order"]?)
+    data = payloads[0].data
+    got = data ? data.to_json : "null"
+    return "key order " + got unless got == order
+  end
+  nil
+end
+
+def decoded(list : Array(Any), format : Incremental) : Array(Payload)
+  decoder = Decoder.new(format.legacy? ? Incremental::Legacy : Incremental::V2)
+  r = [] of Payload
+  list.each do |x|
+    p = decoder.decode(x)
+    r << p if p.is_a?(Payload)
+    nil
+  end
+  r
+end
+
+def shown(payloads : Array(Payload)) : String
+  Any.new(payloads.map { |p| p.to_any }).to_json
+end
+
+# The failures of one fixture file, and how many cases it holds.
+def fixture(name : String) : Tuple(Array(String), Int32)
+  source = File.read?("fixtures/execution/" + name + ".json")
+  raise "no fixture " + name unless source.is_a?(String)
+  json = JSON.parse?(source)
+  raise "bad JSON in " + name if json.nil?
+  schema_text = text(json["schema"]?) || ""
+  cases = json["cases"]?
+  list = (cases ? cases.as_a? : nil) || [] of Any
+  failures = [] of String
+  list.each do |c|
+    if why = run_case(schema_text, c)
+      failures << (text(c["name"]?) || "?") + ": " + why
+    end
+    nil
+  end
+  {failures, list.size}
+end
+
+def check(name : String) : Nil
+  failures, count = fixture(name)
+  failures.each { |f| puts "  " + name + " " + f; nil }
+  puts "  #{name}: #{count - failures.size} of #{count} cases"
+  assert_eq failures.size, 0
+end
+
+test "executor" do
+  check "executor"
+end
+
+test "nonnull" do
+  check "nonnull"
+end
+
+test "lists" do
+  check "lists"
+end
+
+test "abstract" do
+  check "abstract"
+end
+
+test "union-interface" do
+  check "union-interface"
+end
+
+test "mutations" do
+  check "mutations"
+end
+
+test "directives" do
+  check "directives"
+end
+
+test "subscribe" do
+  check "subscribe"
+end
+
+test "defer" do
+  check "defer"
+end
+
+test "stream" do
+  check "stream"
+end
+
+test "legacy defer" do
+  check "legacy-defer"
+end
+
+test "legacy stream" do
+  check "legacy-stream"
+end

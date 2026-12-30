@@ -36,5 +36,6 @@ Object Subscription [] [] []
 {"data":{"ticks":{"title":"t0"}}}
 {"data":{"ticks":{"title":"t1"}}}
 {"data":{"ticks":{"title":"t2"}}}
+closed
 {"errors":[{"message":"Not allowed to read nickName.","locations":[{"line":0,"column":0}],"path":["me","nickName"],"extensions":{"code":"FORBIDDEN"}},{"message":"Not allowed to read role.","locations":[{"line":0,"column":0}],"path":["me","role"],"extensions":{"code":"FORBIDDEN"}}],"data":null}
 Events

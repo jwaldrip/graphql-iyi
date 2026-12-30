@@ -30,9 +30,15 @@ pub class Prepared
 end
 
 def incremental?(selections : Array(Selection)) : Bool
-  selections.any? do |s|
-    s.directives.any? { |d| d.name == "defer" || d.name == "stream" } || (s.is_a?(FragmentSpread) ? false : incremental?(s.selections))
+  todo = [selections]
+  while sels = todo.pop?
+    sels.each do |s|
+      return true if s.directives.any? { |d| d.name == "defer" || d.name == "stream" }
+      todo << s.selections unless s.is_a?(FragmentSpread)
+      nil
+    end
   end
+  false
 end
 
 @[Share]
@@ -67,6 +73,10 @@ pub class Engine(Q, M, S)
     sink.push(Payload.new(errors: errors))
     nil
   end
+
+  private def unconfigured(sink : Sink, kind : String) : Nil
+    refuse(sink, [GraphQLError.new("Schema is not configured to execute #{kind} operation.", "OPERATION_RESOLUTION_FAILURE")])
+  end
 end
 
 impl Service for Engine(Q, M, S) forall Q, M, S
@@ -93,7 +103,14 @@ impl Service for Engine(Q, M, S) forall Q, M, S
     name = request.operation_name
     op = ops.find { |d| d.is_a?(OperationDefinition) && (name.nil? || d.name == name) }
     unless op.is_a?(OperationDefinition) && (name || ops.size == 1)
-      return refuse(sink, [GraphQLError.new(name ? "Unknown operation named \"#{name}\"." : "Must provide operation name if query contains multiple operations.", "OPERATION_RESOLUTION_FAILURE")])
+      text = if name
+               "Unknown operation named \"#{name}\"."
+             elsif ops.empty?
+               "Must provide an operation."
+             else
+               "Must provide operation name if query contains multiple operations."
+             end
+      return refuse(sink, [GraphQLError.new(text, "OPERATION_RESOLUTION_FAILURE")])
     end
     if request.read_only && !op.kind.query?
       return refuse(sink, [GraphQLError.new("Only queries may run over GET.", "METHOD_NOT_ALLOWED")])
@@ -107,16 +124,20 @@ impl Service for Engine(Q, M, S) forall Q, M, S
         return refuse(sink, [no])
       end
     end
-    e = Exec.new(@schema, p.document, request, vars, @added, Introspection.root(@schema))
+    e = Exec.new(@schema, p.document, request, vars, @added, Introspection.root(@schema), hooks)
     case op.kind
     when OperationKind::Query then e.run(@query, op, sink)
     when OperationKind::Mutation
       if r = @mutation
         e.run(r, op, sink)
+      else
+        unconfigured(sink, "mutation")
       end
     when OperationKind::Subscription
       if r = @subscription
         e.subscribe(r, op, sink)
+      else
+        unconfigured(sink, "subscription")
       end
     end
   end
