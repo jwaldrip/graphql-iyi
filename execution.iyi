@@ -813,7 +813,7 @@ pub class Exec
       end
       d = @schema.field_on(type, name)
       if d.nil?
-        fail(Slot.new(slot, key, TypeRef.named("String"), slot.work, hash: map), g, GraphQLError.new("Cannot query field #{name} on type #{type}."))
+        fail(Slot.new(slot, key, TypeRef.named("String"), slot.work, hash: map), g, GraphQLError.new("Cannot query field \"#{name}\" on type \"#{type}\"."))
         next
       end
       child = Slot.new(slot, key, d.type, slot.work, hash: map)

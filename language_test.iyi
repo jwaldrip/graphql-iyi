@@ -1,0 +1,79 @@
+module language_test
+
+import language
+import language::{SyntaxError}
+import ast::{OperationDefinition, OperationKind, Field, Variable, StringValue, IntValue, FloatValue, BooleanValue, NullValue, ListValue, ObjectValue, NonNullType}
+
+def failure(source : String) : String
+  parsed = GraphqlIyi::Language.parse(source)
+  parsed.is_a?(SyntaxError) ? "#{parsed.location.line}:#{parsed.location.column} #{parsed.text}" : "parsed"
+end
+
+test "a query with variables, aliases, arguments and nested selections" do
+  parsed = GraphqlIyi::Language.parse(%(# people\nquery People($first: Int! = 2) {\n  all: people(first: $first, names: ["a", "b"], where: {age: 3, on: true, not: null, score: -1.5e2}) { name, friend { id } }\n}))
+  assert parsed.is_a?(GraphqlIyi::Ast::Document)
+  if parsed.is_a?(GraphqlIyi::Ast::Document)
+    op = parsed.definitions[0]
+    assert op.is_a?(OperationDefinition)
+    if op.is_a?(OperationDefinition)
+      assert_eq "People", op.name
+      assert_eq OperationKind::Query, op.kind
+      assert_eq "first", op.variables[0].name
+      assert op.variables[0].type.is_a?(NonNullType)
+      people = op.selections[0]
+      assert people.is_a?(Field)
+      if people.is_a?(Field)
+        assert_eq "all", people.alias_name
+        assert_eq "people", people.name
+        assert_eq 3, people.loc.line
+        assert_eq 3, people.loc.column
+        assert people.arguments[0].value.is_a?(Variable)
+        assert people.arguments[1].value.is_a?(ListValue)
+        object = people.arguments[2].value
+        assert object.is_a?(ObjectValue)
+        if object.is_a?(ObjectValue)
+          assert object.fields[0].value.is_a?(IntValue)
+          assert object.fields[1].value.is_a?(BooleanValue)
+          assert object.fields[2].value.is_a?(NullValue)
+          assert object.fields[3].value.is_a?(FloatValue)
+        end
+        assert_eq 2, people.selections.size
+      end
+    end
+  end
+end
+
+test "string escapes decode, surrogate pairs included" do
+  value = GraphqlIyi::Language.parse_value(%("a\\"\\\\\\n\\u00e9\\uD83D\\uDE00\\u{1F600} é"))
+  assert value.is_a?(StringValue)
+  if value.is_a?(StringValue)
+    assert_eq "a\"\\\n\u00e9\u{1F600}\u{1F600} é", value.value
+  end
+end
+
+test "errors carry line, column and graphql-js wording" do
+  assert_eq "1:7 Expected Name, found \"}\".", failure("{ a { } }")
+  assert_eq "2:3 Expected Name, found <EOF>.", failure("{\n  ")
+  assert_eq "1:1 Unexpected <EOF>.", failure("")
+  assert_eq "1:12 Unterminated string.", failure("{ a(b: \"abc")
+  assert_eq "1:9 Invalid number, expected digit but got: \"1\".", failure("{ a(b: 01) }")
+  assert_eq "1:3 Unexpected character: \"?\".", failure("{ ? }")
+end
+
+test "what is not built yet is refused, not skipped" do
+  assert_eq "1:5 Expected Name, found \"@\".", failure("{ a @skip(if: true) }")
+  assert_eq "1:3 Expected Name, found \"...\".", failure("{ ...f }")
+  assert_eq "1:1 Unexpected Name \"fragment\".", failure("fragment f on Query { a }")
+  assert_eq "1:8 Unexpected Name \"RED\".", failure("{ a(b: RED) }")
+  assert_eq "1:8 Unexpected block string.", failure(%({ a(b: """x""") }))
+end
+
+test "nesting and token limits stop hostile input" do
+  assert_eq "1:401 Document nests deeper than 200 levels.", failure("{a" * 100_000)
+  many = GraphqlIyi::Language.parse("{ a a a a a }", max_tokens: 3)
+  assert many.is_a?(SyntaxError)
+  lists = GraphqlIyi::Language.parse_value("[" * 100_000)
+  assert lists.is_a?(SyntaxError)
+  objects = GraphqlIyi::Language.parse_value("{a:" * 100_000)
+  assert objects.is_a?(SyntaxError)
+end

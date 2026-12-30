@@ -14,5 +14,7 @@ end
 
 test "a type described in the pack's own tests" do
   e = Engine.build(query: Query.new)
-  assert_eq Testing.run(e, "{ hi }").errors.size, 1
+  r = Testing.run(e, "{ hi }")
+  assert_eq 0, r.errors.size
+  assert_eq %({"data":{"hi":"x"}}), r.json
 end
