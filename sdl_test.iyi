@@ -205,6 +205,12 @@ test "the SDL of probes/doc.iyi's engine is the reviewed file, and parses back t
   assert_eq printed, GraphqlIyi::Sdl.print(built(printed))
 end
 
+test "defer and stream are declared when asked for, and the text parses back" do
+  printed = GraphqlIyi::Sdl.print(built("type Query { a: Int }"), incremental: true)
+  assert_eq "directive @defer(if: Boolean! = true, label: String) on FRAGMENT_SPREAD | INLINE_FRAGMENT\n\ndirective @stream(if: Boolean! = true, label: String, initialCount: Int! = 0) on FIELD\n\ntype Query {\n  a: Int\n}", printed
+  assert_eq printed, GraphqlIyi::Sdl.print(built(printed), incremental: true)
+end
+
 test "schemas SDL cannot write are refused too" do
   schema = built("type Query { a: Int } enum E { A }")
   schema.add_directive(DirectiveDef.new("bad-name", [] of InputValueDef, [] of String))
