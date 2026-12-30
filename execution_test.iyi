@@ -1068,6 +1068,14 @@ test "a subscription with variables of the wrong type answers errors only" do
   assert got[0].errors[0].text.includes?("Int cannot represent non-integer value: \"meow\"")
 end
 
+# graphql-js "subscribe function returns errors with @defer" and "... @stream":
+# validation refuses them here before anything subscribes.
+test "a subscription with @defer or @stream is refused" do
+  e = Engine.build(query: GatedQuery.new, subscription: Ticker.new)
+  assert_eq "Defer directive not supported on subscription operations. Disable `@defer` by setting the `if` argument to `false`.", texts(e, Request.new("subscription { ... on Subscription { ... @defer { tick } } }", context: GateCtx.new(true))).split("; ").last
+  assert texts(e, Request.new("subscription { tick @stream }", context: GateCtx.new(true))).includes?("Stream directive not supported on subscription operations.")
+end
+
 test "a root authorize does not cover introspection" do
   e = Engine.build(query: GatedQuery.new)
   asked = Testing.run(e, "{ __typename __schema { queryType { name } } __type(name: \"Query\") { name } open secret }", context: GateCtx.new(false))

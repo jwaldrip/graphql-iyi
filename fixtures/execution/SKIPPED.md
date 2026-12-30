@@ -153,12 +153,9 @@ Needs a resolver to return a value of the wrong kind (not a list, not a string),
 
 - throws an error if subscribe does not return an iterator
 
-graphql-js refuses `@defer` on a subscription when it executes. Spec section 9 leaves that to validation, which does not refuse it yet: the executor runs it inline:
+graphql-js refuses these when it executes. Here validation refuses them first, tested by `a subscription with @defer or @stream is refused` in `execution_test.iyi`; an executor handed an unvalidated document runs them inline:
 
 - subscribe function returns errors with @defer
-
-As above, for `@stream`:
-
 - subscribe function returns errors with @stream
 
 ## incremental/defer
