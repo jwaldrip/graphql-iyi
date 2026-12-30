@@ -559,3 +559,343 @@ end
 test "legacy stream" do
   check "legacy-stream"
 end
+
+# ---- behaviour the fixtures do not reach ------------------------------------
+
+# What a run left behind: whether its tasks finished and its sources closed.
+class Watch
+  property closed : Int32
+  property ran : Bool
+  getter panics : Array(String)
+  getter seen : Array(String)
+
+  def initialize
+    @closed = 0
+    @ran = false
+    @panics = [] of String
+    @seen = [] of String
+  end
+end
+
+RIG_SDL = "scalar Int64 scalar JSON " +
+          "type Query { ok: String boom: String lateBoom: String big: Int64 list: [Int!] any: JSON deep: JSON found: String lost: String slow: String xs: [String!] fed: [String!] rows: [[Query]] } " +
+          "type Mutation { ok: String } type Subscription { tick: String }"
+
+def blow(text : String) : String
+  raise text
+end
+
+# Sleeps past every test. A cancelled sleep answers `Cancelled` at once.
+def never(watch : Watch) : String
+  slept = sleep(2000)
+  watch.ran = true unless slept.is_a?(Cancelled)
+  "late"
+end
+
+# A source that holds "a" and "b" and then never ends.
+def open_source(watch : Watch) : Source(String)
+  c = Channel(String).new(4)
+  c.send("a")
+  c.send("b")
+  Source(String).new(c) { watch.closed += 1 }
+end
+
+def deep_value(levels : Int32) : Any
+  v = Any.new(1_i64)
+  levels.times do
+    v = Any.new([v])
+  end
+  v
+end
+
+class Rig
+  getter type : String
+  getter watch : Watch
+  getter feed : Channel(String)
+  getter found : Loader(String, String)
+  getter lost : Loader(String, String)
+
+  def initialize(@type : String = "Query", @watch : Watch = Watch.new)
+    @feed = Channel(String).new(4)
+    @found = Loader(String, String).new { |keys| keys.to_h { |k| {k, "value of " + k} } }
+    @lost = Loader(String, String).new { |keys| GraphQLError.new("no such user", "NOT_FOUND") }
+  end
+end
+
+impl ObjectType for Rig
+  def gql_type : String
+    @type
+  end
+
+  def gql_resolve(call : Call) : Nil
+    watch = @watch
+    case call.name
+    when "ok"       then call.complete("ok")
+    when "boom"     then call.complete(blow("secret boom"))
+    when "lateBoom" then call.complete(call.async { blow("secret late") })
+    when "big"      then call.complete(9007199254740993_i64)
+    when "list"     then call.complete(List(Int32).new([1, 2]))
+    when "any"      then call.complete(Any.new([Any.new(1_i64), Any.new(nil)]))
+    when "deep"     then call.complete(deep_value(300))
+    when "found"    then call.complete(@found.load("1"))
+    when "lost"     then call.complete(@lost.load("1"))
+    when "slow"     then call.complete(call.async { never(watch) })
+    when "xs"       then call.complete(open_source(watch))
+    when "tick"     then call.complete(open_source(watch))
+    when "fed"      then call.complete(Source(String).new(@feed) { watch.closed += 1 })
+    when "rows"     then call.complete([[self]])
+    else                 call.complete(nil)
+    end
+  end
+end
+
+# Records what the hooks are told, refuses `big` when asked to, and can act on a
+# payload as it leaves.
+class Spy
+  property refuse : Bool
+  property react : Proc(Payload, Nil)?
+
+  def initialize(@watch : Watch)
+    @refuse = false
+    @react = nil
+  end
+end
+
+impl Hooks for Spy
+  def before_field(parent : String, field : String, path : Array(Any)) : GraphQLError?
+    @refuse && field == "big" ? GraphQLError.new("not for you", "FORBIDDEN") : nil
+  end
+
+  def after_field(parent : String, field : String, path : Array(Any), error : GraphQLError?) : Nil
+    @watch.seen << parent + "." + field + (error ? " " + error.text : "")
+    nil
+  end
+
+  def on_error(error : GraphQLError) : GraphQLError
+    if x = error.extensions
+      if p = x["panic"]?
+        @watch.panics << (p.as_s? || "")
+      end
+    end
+    error
+  end
+
+  def on_payload(payload : Payload) : Nil
+    if react = @react
+      react.call(payload)
+    end
+  end
+end
+
+class SpyContext
+  def initialize(@spy : Spy)
+  end
+end
+
+impl Context for SpyContext
+  def hooks : Array(Hooks)
+    [@spy] of Hooks
+  end
+end
+
+def request_of(query : String, spy : Spy? = nil) : Request
+  request = Request.new(query, incremental: Incremental::V2)
+  request.context = SpyContext.new(spy) if spy
+  request
+end
+
+# Runs *request* on *rig*; the sink leaves after *stop_after* payloads (0: never).
+def drive(rig : Rig, request : Request, stop_after : Int32 = 0) : Array(Payload)
+  query = request.query || ""
+  doc = parsed(query)
+  op = operation(doc, nil)
+  run = Run.new
+  sink = BlockSink.new(->(p : Payload) {
+    run.payloads << p
+    stop_after == 0 || run.payloads.size < stop_after
+  })
+  exec = Exec.new(schema_of(RIG_SDL), doc, request, {} of String => Any)
+  op.kind.subscription? ? exec.subscribe(rig, op, sink) : exec.run(rig, op, sink)
+  run.payloads
+end
+
+test "a panic ends the request with an error and keeps its text from the client" do
+  watch = Watch.new
+  got = shown(drive(Rig.new(watch: watch), request_of("{ ok boom }", Spy.new(watch))))
+  assert_eq got, %([{"errors":[{"message":"Internal server error.","extensions":{"code":"INTERNAL_SERVER_ERROR"}}],"data":null}])
+  assert_eq watch.panics.size, 1
+  assert watch.panics[0].includes?("secret boom")
+end
+
+test "a panic in an async resolver nulls its field" do
+  watch = Watch.new
+  got = shown(drive(Rig.new(watch: watch), request_of("{ ok lateBoom }", Spy.new(watch))))
+  assert got.includes?(%("data":{"ok":"ok","lateBoom":null}))
+  assert got.includes?("Internal server error.")
+  assert !got.includes?("secret")
+  assert watch.panics[0].includes?("secret late")
+end
+
+test "a panic after the first payload closes what is pending" do
+  payloads = drive(Rig.new, request_of("{ ok ... @defer { boom } }"))
+  assert_eq payloads.size, 2
+  assert_eq malformed(payloads, false), nil
+  got = shown(payloads)
+  assert got.includes?("Internal server error.")
+  assert !got.includes?("secret")
+end
+
+test "scalars, lists and loaders" do
+  got = shown(drive(Rig.new, request_of("{ big list any found lost }")))
+  assert got.includes?(%("big":"9007199254740993","list":[1,2],"any":[1,null],"found":"value of 1","lost":null))
+  assert got.includes?(%("message":"no such user"))
+  assert got.includes?(%("code":"NOT_FOUND"))
+end
+
+test "a JSON value nested too deeply is an error" do
+  got = shown(drive(Rig.new, request_of("{ deep }")))
+  assert got.includes?("may not nest deeper than 200 levels")
+end
+
+test "a query nested far too deeply is refused, not a crash" do
+  # Within the parser's 200 levels, but each level adds two lists to the data.
+  query = "{ " + "rows { " * 120 + "ok" + " }" * 120 + " }"
+  payloads = drive(Rig.new, request_of(query))
+  assert_eq payloads.size, 1
+  assert_eq payloads[0].errors.size, 1
+  assert payloads[0].errors[0].text.includes?("may not nest deeper")
+end
+
+test "hooks see every field and may refuse one" do
+  watch = Watch.new
+  spy = Spy.new(watch)
+  spy.refuse = true
+  got = shown(drive(Rig.new(watch: watch), request_of("{ ok big found lost }", spy)))
+  assert got.includes?(%("message":"not for you"))
+  assert_eq watch.seen.sorted, ["Query.big not for you", "Query.found", "Query.lost no such user", "Query.ok"]
+end
+
+test "a source streams each item as it arrives" do
+  rig = Rig.new
+  rig.feed.send("a")
+  spy = Spy.new(rig.watch)
+  feed = rig.feed
+  sent = Run.new
+  # The next item is only there once the payload holding the last one has left.
+  spy.react = ->(p : Payload) {
+    sent.payloads << p
+    case sent.payloads.size
+    when 1 then feed.send("b")
+    when 2 then feed.close
+    end
+    nil
+  }
+  payloads = drive(rig, request_of("{ fed @stream(initialCount: 1) }", spy))
+  assert_eq malformed(payloads, false), nil
+  assert_eq fold(payloads).to_json, %({"data":{"fed":["a","b"]}})
+  assert payloads.size >= 2
+  assert_eq rig.watch.closed, 1
+end
+
+test "a reader that leaves stops sources and tasks" do
+  watch = Watch.new
+  got = drive(Rig.new(watch: watch), request_of("{ xs @stream(initialCount: 1) }"), 1)
+  assert_eq got.size, 1
+  assert_eq watch.closed, 1
+  got = drive(Rig.new(watch: watch), request_of("{ ok ... @defer { slow xs } }"), 1)
+  assert_eq got.size, 1
+  got = drive(Rig.new("Subscription", watch), request_of("subscription { tick }"), 2)
+  assert_eq got.size, 2
+  assert_eq watch.closed, 2
+  assert !watch.ran
+end
+
+test "cancel stops the operation" do
+  watch = Watch.new
+  request = request_of("{ ok }")
+  request.cancel.cancel
+  assert_eq drive(Rig.new(watch: watch), request).size, 0
+  ["{ slow }", "{ xs }", "{ ok ... @defer { slow } }"].each do |query|
+    waiting = request_of(query)
+    group do |g|
+      g.spawn do
+        sleep(20)
+        waiting.cancel.cancel
+      end
+      drive(Rig.new(watch: watch), waiting)
+    end
+  end
+  assert_eq watch.closed, 1
+  spy = Spy.new(watch)
+  subscription = request_of("subscription { tick }", spy)
+  spy.react = ->(p : Payload) { subscription.cancel.cancel }
+  assert_eq drive(Rig.new("Subscription", watch), subscription).size, 1
+  assert_eq watch.closed, 2
+  assert !watch.ran
+end
+
+test "@defer in a mutation answers and ends" do
+  payloads = drive(Rig.new("Mutation"), request_of("mutation { ok ... @defer { again: ok } }"))
+  assert_eq malformed(payloads, false), nil
+  assert_eq fold(payloads).to_json, %({"data":{"ok":"ok","again":"ok"}})
+end
+
+STREAM_SDL = "type Query { hero: Hero list: [Item] strict: [Item!] } " +
+             "type Hero { name: String slow: String bad: String! friends: [Hero] } " +
+             "type Item { id: Int name: String! }"
+
+# Operations that end in every way a stream can: fragments that wait, overlap,
+# fail or fail their parent, and lists that fail part way.
+ENDINGS = [
+  "{ hero { ... @defer { slow friends @stream(initialCount: 1) { name ... @defer { slow } } } } }",
+  "{ list @stream { id name } }",
+  "{ strict @stream(initialCount: 1) { id name } }",
+  "{ hero { ... @defer { bad } name ... @defer { slow } } }",
+  "{ ... @defer { hero { slow ... @defer { name } } } }",
+  "{ hero { ... @defer { bad slow } ... @defer { slow name } } }",
+  "{ hero { friends @stream { bad ... @defer { slow } } } }",
+  "{ hero { ... @defer { friends @stream { name slow } } bad } }",
+]
+
+# A root whose values arrive after *ms*, some of them in another order.
+def ending_root(ms : Int32) : Any
+  a = ms.to_s
+  b = (3 - ms).to_s
+  text = %({"hero":{"name":"Ada","bad":null,"slow":{"$later":"s","ms":) + a + %(},) +
+         %("friends":[{"name":{"$later":"B","ms":) + b + %(},"bad":"ok","slow":"x"},) +
+         %({"name":"C","bad":{"$later":null,"ms":) + a + %(},"slow":{"$later":{"$error":"late"},"ms":) + b + %(}}]},) +
+         %("list":{"$source":[{"id":1,"name":"one"},{"id":2,"name":null},{"$error":"item"},{"id":4,"name":"four"}]},) +
+         %("strict":[{"id":{"$later":1,"ms":) + a + %(},"name":"one"},{"id":2,"name":{"$later":"two","ms":) + b + %(}},{"id":3,"name":null},{"id":4,"name":"four"}]})
+  JSON.parse(text)
+end
+
+test "every stream ends" do
+  schema = schema_of(STREAM_SDL)
+  first = {} of String => String
+  100.times do |round|
+    ENDINGS.each do |query|
+      [Incremental::V2, Incremental::Legacy].each do |mode|
+        payloads = execute(schema, query, ending_root(round % 4), mode)
+        assert_eq malformed(payloads, false), nil
+        # Timing changes how it is cut into payloads, never what it says.
+        result = sorted_errors(fold(payloads)).to_json
+        key = query + mode.to_s
+        assert_eq result, (first[key] ||= result)
+        leaving = 1 + round % 3
+        assert execute(schema, query, ending_root(round % 4), mode, stop_after: leaving).size <= leaving
+      end
+    end
+  end
+end
+
+test "every stream ends after a panic" do
+  schema = schema_of(STREAM_SDL)
+  root = JSON.parse(%({"hero":{"name":"Ada","slow":{"$panic":"boom"},"friends":{"$source":[{"name":"B"}]}}}))
+  5.times do
+    ["{ hero { name ... @defer { slow friends @stream { name } } } }", "{ hero { friends @stream { name } ... @defer { slow } } }"].each do |query|
+      payloads = execute(schema, query, root, Incremental::V2)
+      assert_eq malformed(payloads, false), nil
+      assert shown(payloads).includes?("Internal server error.")
+    end
+  end
+end
