@@ -1,0 +1,165 @@
+module cql/tree
+
+pub import std/time
+import std/time::{Time}
+
+# The condition a filter is: what the SQL builder writes and the in-memory adapter
+# evaluates. Nothing here comes from input but the values.
+
+# A value a statement binds, a row holds and a cursor carries.
+pub alias Datum = Nil | Bool | Int64 | Float64 | String | Time
+
+# GreenFairy's operators.
+pub enum Op
+  Eq
+  Neq
+  Gt
+  Gte
+  Lt
+  Lte
+  In
+  IsNil
+  Contains
+  StartsWith
+  EndsWith
+end
+
+# The operator a filter input calls *name*.
+pub def op_named(name : String) : Op?
+  case name
+  when "eq"          then Op::Eq
+  when "neq"         then Op::Neq
+  when "gt"          then Op::Gt
+  when "gte"         then Op::Gte
+  when "lt"          then Op::Lt
+  when "lte"         then Op::Lte
+  when "in"          then Op::In
+  when "is_nil"      then Op::IsNil
+  when "contains"    then Op::Contains
+  when "starts_with" then Op::StartsWith
+  when "ends_with"   then Op::EndsWith
+  else                    nil
+  end
+end
+
+# What a filter input calls *op*.
+pub def op_name(op : Op) : String
+  case op
+  when Op::Eq         then "eq"
+  when Op::Neq        then "neq"
+  when Op::Gt         then "gt"
+  when Op::Gte        then "gte"
+  when Op::Lt         then "lt"
+  when Op::Lte        then "lte"
+  when Op::In         then "in"
+  when Op::IsNil      then "is_nil"
+  when Op::Contains   then "contains"
+  when Op::StartsWith then "starts_with"
+  else                     "ends_with"
+  end
+end
+
+# What a raw condition writes SQL into.
+pub trait SqlWriter
+  # SQL written as it is. Code only, never anything a request sent.
+  abstract def text(code : String) : Nil
+  # A column name, quoted.
+  abstract def name(column : String) : Nil
+  # A value, as the next bound parameter.
+  abstract def bind(value : Datum) : Nil
+end
+
+# A row the in-memory adapter and keyset cursors read, by GraphQL field name.
+# `graphql_table` writes it.
+pub trait Record
+  abstract def gql_datum(name : String) : Datum
+end
+
+# One operator on one column.
+pub class Compare
+  # The GraphQL field: what `authorize` knows and a row in memory is read by.
+  getter name : String
+  getter op : Op
+  # One value; the list for `In`; a `Bool` for `IsNil`.
+  getter values : Array(Datum)
+  # What SQL names. Empty until the filter that holds it is read.
+  getter column : String
+
+  def initialize(@name : String, @op : Op, @values : Array(Datum), @column : String = "")
+  end
+
+  def value : Datum
+    @values.first?
+  end
+end
+
+# Every part holds; true when there is none.
+pub class All
+  getter parts : Array(Where)
+
+  def initialize(@parts : Array(Where))
+  end
+end
+
+# Some part holds; false when there is none.
+pub class AnyOf
+  getter parts : Array(Where)
+
+  def initialize(@parts : Array(Where))
+  end
+end
+
+pub class Not
+  getter part : Where
+
+  def initialize(@part : Where)
+  end
+end
+
+# A condition the operators cannot say: SQL for the database, a predicate for
+# memory. `test` answers nil for unknown, as SQL's null does.
+pub class Raw
+  # The GraphQL fields it reads, for `authorize`.
+  getter reads : Array(String)
+  getter sql : Proc(SqlWriter, Nil)
+  getter test : Proc(Record, Bool?)
+
+  def initialize(@reads : Array(String), @sql : Proc(SqlWriter, Nil), @test : Proc(Record, Bool?))
+  end
+end
+
+pub alias Where = Compare | All | AnyOf | Not | Raw
+
+# `name op value`, on the stored field *name*.
+pub def compare(name : String, op : Op, value : Datum) : Where
+  values = [] of Datum
+  values << value
+  compare(name, op, values)
+end
+
+# `name op values`: what a custom filter is given, passed on.
+pub def compare(name : String, op : Op, values : Array(Datum)) : Where
+  c = [Compare.new(name, op, values)] of Where
+  c[0]
+end
+
+pub def all_of(parts : Array(Where)) : Where
+  c = [All.new(parts)] of Where
+  c[0]
+end
+
+pub def any_of(parts : Array(Where)) : Where
+  c = [AnyOf.new(parts)] of Where
+  c[0]
+end
+
+pub def negate(part : Where) : Where
+  c = [Not.new(part)] of Where
+  c[0]
+end
+
+# A condition of your own. The procs' code may name columns; values go through `bind`.
+pub def raw(reads : Array(String), sql : Proc(SqlWriter, Nil), test : Proc(Record, Bool?)) : Where
+  c = [Raw.new(reads, sql, test)] of Where
+  c[0]
+end

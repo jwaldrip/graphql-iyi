@@ -1,0 +1,132 @@
+module cql/memory
+
+import std/text
+import std/time::{Time}
+import cql/tree::{Datum, Op, Where, Compare, All, AnyOf, Not, Raw, Record}
+import cql/model::{Table, OrderKey, Kind}
+
+# The adapter over arrays. It answers what the SQL does: null is unknown, `not`
+# of unknown is unknown, and a row is kept only when the condition is true.
+
+# Whether *w* holds for *row*; nil is unknown.
+pub def holds(w : Where, row : Record, table : Table) : Bool?
+  case w
+  when All
+    unknown = false
+    w.parts.each do |p|
+      r = holds(p, row, table)
+      return false if r == false
+      unknown = true if r.nil?
+      nil
+    end
+    unknown ? nil : true
+  when AnyOf
+    unknown = false
+    w.parts.each do |p|
+      r = holds(p, row, table)
+      return true if r == true
+      unknown = true if r.nil?
+      nil
+    end
+    unknown ? nil : false
+  when Not
+    r = holds(w.part, row, table)
+    r.nil? ? nil : !r
+  when Raw
+    w.test.call(row)
+  when Compare
+    compared(w, row, table)
+  end
+end
+
+private def compared(c : Compare, row : Record, table : Table) : Bool?
+  return false if c.op == Op::In && c.values.empty?
+  # A condition on a column that is no stored field: memory cannot say.
+  col = table.column?(c.name)
+  return nil unless col
+  d = row.gql_datum(c.name)
+  return d.nil? == (c.value != false) if c.op == Op::IsNil
+  return nil if d.nil?
+  case c.op
+  when Op::In
+    c.values.any? { |v| order(d, v, col.kind) == 0 }
+  when Op::Contains, Op::StartsWith, Op::EndsWith
+    v = c.value
+    return nil unless d.is_a?(String) && v.is_a?(String)
+    return d.includes?(v) if c.op == Op::Contains
+    c.op == Op::StartsWith ? d.starts_with?(v) : d.ends_with?(v)
+  else
+    r = order(d, c.value, col.kind)
+    return nil if r.nil?
+    case c.op
+    when Op::Eq  then r == 0
+    when Op::Neq then r != 0
+    when Op::Gt  then r > 0
+    when Op::Gte then r >= 0
+    when Op::Lt  then r < 0
+    else              r <= 0
+    end
+  end
+end
+
+# -1, 0 or 1; nil when either is null or the two do not compare. Text orders by
+# code point. An `ID` of digits orders as its number, as an integer key does.
+pub def order(a : Datum, b : Datum, kind : Kind) : Int32?
+  case a
+  when String
+    return nil unless b.is_a?(String)
+    return numbers(a, b) if kind == Kind::Identifier && digits?(a) && digits?(b)
+    a == b ? 0 : (a < b ? -1 : 1)
+  when Int64
+    case b
+    when Int64   then a == b ? 0 : (a < b ? -1 : 1)
+    when Float64 then a.to_f64 == b ? 0 : (a.to_f64 < b ? -1 : 1)
+    else              nil
+    end
+  when Float64
+    x = b.is_a?(Int64) ? b.to_f64 : b
+    return nil unless x.is_a?(Float64)
+    a == x ? 0 : (a < x ? -1 : 1)
+  when Bool
+    return nil unless b.is_a?(Bool)
+    a == b ? 0 : (a ? 1 : -1)
+  when Time
+    return nil unless b.is_a?(Time)
+    a == b ? 0 : (a < b ? -1 : 1)
+  end
+end
+
+private def digits?(s : String) : Bool
+  return false if s.empty?
+  s.each_char do |c|
+    return false unless c >= '0' && c <= '9'
+  end
+  true
+end
+
+private def numbers(a : String, b : String) : Int32
+  x = a.to_i64?
+  y = b.to_i64?
+  return x == y ? 0 : (x < y ? -1 : 1) if x && y
+  a.size == b.size ? (a == b ? 0 : (a < b ? -1 : 1)) : (a.size < b.size ? -1 : 1)
+end
+
+# Rows ordered by *keys*, equal ones as they came.
+pub def arrange(items : Array(T), keys : Array(OrderKey)) : Array(T) forall T
+  return items if keys.empty?
+  items.sorted { |a, b| between(a, b, keys) }
+end
+
+private def between(a : Record, b : Record, keys : Array(OrderKey)) : Int32
+  keys.each do |k|
+    x = a.gql_datum(k.name)
+    y = b.gql_datum(k.name)
+    next nil if x.nil? && y.nil?
+    return k.nulls_first ? -1 : 1 if x.nil?
+    return k.nulls_first ? 1 : -1 if y.nil?
+    r = order(x, y, k.kind) || 0
+    return k.descending ? -r : r unless r == 0
+    nil
+  end
+  0
+end
