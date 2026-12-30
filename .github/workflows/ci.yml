@@ -1,0 +1,140 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  # A file trace cannot see the clock or the toolchain's own files, so every
+  # command runs again each night.
+  schedule:
+    - cron: "17 9 * * *"
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+  # The stoop action attests the proof store it saves. No cloud trusts this
+  # repository's tokens.
+  id-token: write
+
+env:
+  # Also named in each stoop step's identity-env: iyi is installed outside the
+  # checkout, where stoop does not look, so a new version must change the key.
+  IYI_VERSION: 0.22.0
+  STOOP_FULL: ${{ github.event_name == 'schedule' && '1' || '0' }}
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: jwaldrip/stoop@v0
+        with:
+          scope: test
+          identity-env: IYI_VERSION
+      # Not wrapped: it installs the toolchain, which a skip would skip.
+      - name: Install iyi
+        shell: bash
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/iyilang/iyi/master/install.sh | IYI_PREFIX="$HOME/.iyi" sh
+          echo "$HOME/.iyi/bin" >> "$GITHUB_PATH"
+      # The tests start their own loopback servers and talk to them.
+      - shell: stoop sh --allow-network {0}
+        run: iyi test
+
+  tidy:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: jwaldrip/stoop@v0
+        with:
+          scope: tidy
+          identity-env: IYI_VERSION
+      # Not wrapped: it installs the toolchain, which a skip would skip.
+      - name: Install iyi
+        shell: bash
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/iyilang/iyi/master/install.sh | IYI_PREFIX="$HOME/.iyi" sh
+          echo "$HOME/.iyi/bin" >> "$GITHUB_PATH"
+      - shell: stoop sh {0}
+        run: iyi mod tidy --check
+
+  format:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: jwaldrip/stoop@v0
+        with:
+          scope: format
+          identity-env: IYI_VERSION
+      # Not wrapped: it installs the toolchain, which a skip would skip.
+      - name: Install iyi
+        shell: bash
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/iyilang/iyi/master/install.sh | IYI_PREFIX="$HOME/.iyi" sh
+          echo "$HOME/.iyi/bin" >> "$GITHUB_PATH"
+      - shell: stoop sh {0}
+        run: iyi fmt --check .
+
+  # The three runs PATH.md names.
+  examples:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: jwaldrip/stoop@v0
+        with:
+          scope: examples
+          identity-env: IYI_VERSION
+      # Not wrapped: it installs the toolchain, which a skip would skip.
+      - name: Install iyi
+        shell: bash
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/iyilang/iyi/master/install.sh | IYI_PREFIX="$HOME/.iyi" sh
+          echo "$HOME/.iyi/bin" >> "$GITHUB_PATH"
+      # --allow-network: the program is both ends of every connection it opens.
+      - name: Run
+        working-directory: examples
+        shell: stoop sh --allow-network {0}
+        run: iyi run path.iyi | diff path.out -
+      - name: Miss
+        working-directory: examples
+        shell: stoop sh --allow-network {0}
+        run: |
+          code=0
+          got=$(iyi run path.iyi -- miss) || code=$?
+          echo "$got" | diff path.miss.out -
+          test "$code" = 1
+      - name: By hand
+        working-directory: examples
+        shell: stoop sh --allow-network {0}
+        run: |
+          setsid iyi run path.iyi -- serve &
+          server=$!
+          trap 'kill -- -$server' EXIT
+          got=$(curl -s --retry 60 --retry-delay 1 --retry-connrefused localhost:4000/graphql -H 'content-type: application/json' -d '{"query":"{ hello(name: \"ada\") }"}')
+          echo "$got"
+          test "$got" = '{"data":{"hello":"hello, ada"}}'
+
+  probes:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: jwaldrip/stoop@v0
+        with:
+          scope: probes
+          identity-env: IYI_VERSION
+      # Not wrapped: it installs the toolchain, which a skip would skip.
+      - name: Install iyi
+        shell: bash
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/iyilang/iyi/master/install.sh | IYI_PREFIX="$HOME/.iyi" sh
+          echo "$HOME/.iyi/bin" >> "$GITHUB_PATH"
+      - working-directory: probes
+        shell: stoop sh {0}
+        run: |
+          for program in *.iyi; do
+            echo "== $program"
+            iyi run "$program" | diff "${program%.iyi}.out" -
+          done
