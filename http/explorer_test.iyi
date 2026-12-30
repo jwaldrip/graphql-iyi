@@ -1,0 +1,78 @@
+module http/explorer_test
+
+import std/http
+import std/http::{Server, HTTP, Response}
+import std/socket::{IyiSocket}
+import std/text
+import dsl::*
+import engine
+import http
+import http/explorer
+import http/options::{HTTPOptions}
+import wire::{NoContext}
+
+class Query
+  graphql_type
+  @[Field]
+  def hello : String
+    "hello"
+  end
+end
+
+# What a browser sends when an address is typed in.
+BROWSER = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+
+def served(options : HTTPOptions, &use : String -> Nil) : Nil
+  engine = GraphqlIyi::Engine.build(query: Query.new)
+  socket = IyiSocket.listen("127.0.0.1", 0)
+  url = "http://127.0.0.1:#{socket.local_port}/graphql"
+  group do |g|
+    g.spawn do
+      Server.serve(socket) do |request|
+        GraphqlIyi::Http.answer(engine, request, options) { |r| NoContext.new }
+      end
+    end
+    use.call(url)
+    g.cancel_children
+  end
+  nil
+end
+
+def get(url : String, accept : String, preflight : Bool = false) : Response
+  headers = {"Accept" => accept}
+  headers["GraphQL-Require-Preflight"] = "1" if preflight
+  got = HTTP.request("GET", url, headers)
+  got.is_a?(Response) ? got : Response.new(599, got.message)
+end
+
+test "a browser gets GraphiQL when explorer is set, from pinned files with their hashes" do
+  served(HTTPOptions.new(explorer: true)) do |url|
+    page = get(url, BROWSER)
+    assert_eq 200, page.status
+    assert_eq "text/html; charset=utf-8", page.header("Content-Type")
+    assert_eq "DENY", page.header("X-Frame-Options")
+    assert page.body.includes?(%(url: "/graphql"))
+    assert page.body.includes?("https://cdn.jsdelivr.net/npm/graphiql@3.9.0/graphiql.min.js")
+    # Every script and stylesheet from elsewhere has its hash.
+    assert_eq 4, page.body.split("https://").size - 1
+    assert_eq 4, page.body.split("integrity=\"sha384-").size - 1
+    # A link with a query opens the page, and runs nothing.
+    assert_eq page.body, get(url + "?query=%7Bhello%7D", BROWSER).body
+    a = get(url + "?query=%7Bhello%7D", "application/json, text/html;q=0.5", true)
+    assert_eq %(200 {"data":{"hello":"hello"}}), "#{a.status} #{a.body}"
+    assert_eq 400, get(url + "?query=%7Bhello%7D", "*/*").status
+  end
+end
+
+test "the explorer is off by default" do
+  served(HTTPOptions.new) do |url|
+    assert_eq 400, get(url, BROWSER).status
+    assert_eq 400, get(url, BROWSER, true).status
+  end
+end
+
+test "a path cannot end the script element it is written into" do
+  page = GraphqlIyi::Http::Explorer.page("/x\"</script><script>alert(1)</script>")
+  assert !page.includes?("</script><script>alert")
+  assert page.includes?(%(url: "/x\\"\\u003c/script>\\u003cscript>alert(1)\\u003c/script>"))
+end

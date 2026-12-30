@@ -1,0 +1,127 @@
+module http/guard
+
+import std/http
+import std/http::{Response}
+import std/mime::{MIME}
+import std/text
+import http/options::{HTTPOptions}
+import wire::{Payload, GraphQLError}
+
+# Which pages may use a server: CORS and CSRF for HTTP, `Origin` for WebSocket.
+#
+# `Http.answer` applies `refuse` and `headers` itself, and `Ws.upgrade` applies
+# `socket`. `Sse.answer` and `Streams` mounted on their own send no CORS headers,
+# so only the server's own pages can read them.
+
+# The preflight answer to an `OPTIONS`, or the refusal of a request that any web
+# page could have sent without asking first (CSRF); nil when the request goes on.
+#
+# With `require_preflight`, a GET, a form or `text/plain` body and a body with no
+# content type are refused with 400 unless the request carries
+# `GraphQL-Require-Preflight`, `Apollo-Require-Preflight` or
+# `X-Apollo-Operation-Name`. A browser asks before sending any of those headers.
+pub def refuse(request : ::Std::Http::Request, options : HTTPOptions) : Response?
+  return preflight(request, options) if request.method == "OPTIONS"
+  return nil unless options.require_preflight && simple?(request) && !announced?(request)
+  text = "A web page can send this request without asking: send it as application/json, or add the GraphQL-Require-Preflight header."
+  body = Payload.new(errors: [GraphQLError.new(text, "BAD_REQUEST")]).to_any.to_json
+  Response.new(400, body, {"Content-Type" => "application/json; charset=utf-8", "Vary" => "Accept"})
+end
+
+# The CORS headers every answer to *request* carries. Empty `origins`: none. A
+# listed origin is echoed, with credentials when `credentials` is set; `*` is
+# answered as `*` and only without credentials.
+pub def headers(request : ::Std::Http::Request, options : HTTPOptions) : Hash(String, String)
+  made = {} of String => String
+  return made if options.origins.empty?
+  made["Vary"] = "Origin"
+  origin = request.header("Origin")
+  return made unless origin
+  if listed?(options, origin)
+    made["Access-Control-Allow-Origin"] = origin
+    made["Access-Control-Allow-Credentials"] = "true" if options.credentials
+  elsif anyone?(options)
+    made["Access-Control-Allow-Origin"] = "*"
+  end
+  made
+end
+
+# The request a WebSocket upgrade may be served with, nil when it must be
+# refused. A browser sends cookies with a WebSocket from any page and asks no one
+# first, so the server is the only check:
+#
+# - no `Origin`: served. Every browser sends one, so this is not a web page.
+# - an `Origin` with the request's own `Host`: served.
+# - a listed origin: served. Without `credentials` it is served as CORS would
+#   serve it, with no `Cookie` or `Authorization`.
+# - any other origin, under `*` without `credentials`: served the same way.
+# - any other origin: refused.
+pub def socket(request : ::Std::Http::Request, options : HTTPOptions) : ::Std::Http::Request?
+  origin = request.header("Origin")
+  return request if origin.nil? || own_origin?(request, origin)
+  return options.credentials ? request : anonymous(request) if listed?(options, origin)
+  anyone?(options) ? anonymous(request) : nil
+end
+
+# `*` is not an origin a browser sends, so it is never matched as one.
+def listed?(options : HTTPOptions, origin : String) : Bool
+  origin != "*" && options.origins.includes?(origin)
+end
+
+def anyone?(options : HTTPOptions) : Bool
+  !options.credentials && options.origins.includes?("*")
+end
+
+# Whether the page at *origin* is served by the host this request asks for. The
+# scheme is not compared: behind a proxy that ends TLS it is not known.
+def own_origin?(request : ::Std::Http::Request, origin : String) : Bool
+  parts = origin.split("://")
+  host = request.header("Host")
+  return false unless host && parts.size == 2
+  scheme = parts[0].downcase
+  (scheme == "http" || scheme == "https") && parts[1].downcase == host.downcase
+end
+
+# The same upgrade without what a browser adds on its own.
+def anonymous(request : ::Std::Http::Request) : ::Std::Http::Request
+  kept = {} of String => String
+  request.headers.each do |name, value|
+    lower = name.downcase
+    kept[name] = value unless lower == "cookie" || lower == "authorization"
+    nil
+  end
+  ::Std::Http::Request.new(request.method, request.path, request.query, kept, "", request.version, remote_address: request.remote_address)
+end
+
+# What a browser sends across origins without a preflight. A type that cannot be
+# read counts: the browser may read it otherwise.
+def simple?(request : ::Std::Http::Request) : Bool
+  return true if request.method == "GET" || request.method == "HEAD"
+  return false unless request.method == "POST"
+  given = request.header("Content-Type")
+  parsed = given ? MIME.parse?(given) : nil
+  return true unless parsed
+  media = parsed[0]
+  media == "text/plain" || media == "application/x-www-form-urlencoded" || media == "multipart/form-data"
+end
+
+def announced?(request : ::Std::Http::Request) : Bool
+  given?(request, "GraphQL-Require-Preflight") || given?(request, "Apollo-Require-Preflight") || given?(request, "X-Apollo-Operation-Name")
+end
+
+def given?(request : ::Std::Http::Request, name : String) : Bool
+  value = request.header(name)
+  value ? !value.strip.empty? : false
+end
+
+def preflight(request : ::Std::Http::Request, options : HTTPOptions) : Response
+  made = {"Allow" => "GET, POST, OPTIONS"}
+  if headers(request, options).has_key?("Access-Control-Allow-Origin")
+    made["Access-Control-Allow-Methods"] = "GET, POST"
+    if wanted = request.header("Access-Control-Request-Headers")
+      made["Access-Control-Allow-Headers"] = wanted
+    end
+    made["Access-Control-Max-Age"] = "600"
+  end
+  Response.new(204, "", made)
+end

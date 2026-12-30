@@ -1,0 +1,182 @@
+module http/upload_test
+
+import std/http
+import std/http::{Server, HTTP, Response}
+import std/socket::{IyiSocket}
+import std/text
+import dsl::*
+import engine
+import http
+import http/options::{HTTPOptions}
+import wire::{NoContext, UploadFile}
+
+class Attach
+  graphql_input
+  field file : UploadFile
+end
+
+class Query
+  graphql_type
+  @[Field]
+  def hello : String
+    "hello"
+  end
+end
+
+class Mutation
+  graphql_type
+  @[Field]
+  def size(file : UploadFile) : String
+    "#{file.filename} #{file.content_type} #{file.content.bytesize}"
+  end
+
+  @[Field]
+  def sizes(files : Array(UploadFile)) : String
+    files.map { |f| "#{f.filename}:#{f.content.bytesize}" }.join(",")
+  end
+
+  @[Field]
+  def attach(input : Attach) : String
+    input.file.content
+  end
+
+  # An object under the mutation root, where `@defer` is allowed.
+  @[Field]
+  def again : Query
+    Query.new
+  end
+end
+
+def served(options : HTTPOptions, &use : String -> Nil) : Nil
+  engine = GraphqlIyi::Engine.build(query: Query.new, mutation: Mutation.new)
+  socket = IyiSocket.listen("127.0.0.1", 0)
+  url = "http://127.0.0.1:#{socket.local_port}/graphql"
+  group do |g|
+    g.spawn do
+      Server.serve(socket) do |request|
+        GraphqlIyi::Http.answer(engine, request, options) { |r| NoContext.new }
+      end
+    end
+    use.call(url)
+    g.cancel_children
+  end
+  nil
+end
+
+def uploads : HTTPOptions
+  HTTPOptions.new(max_uploads: 3, max_upload_size: 64, max_batch: 3)
+end
+
+# One multipart part: a field, or with *filename* a file.
+def part(name : String, content : String, filename : String? = nil) : String
+  head = "--b\r\nContent-Disposition: form-data; name=\"#{name}\""
+  if f = filename
+    head += "; filename=\"#{f}\"\r\nContent-Type: text/plain"
+  end
+  head + "\r\n\r\n" + content + "\r\n"
+end
+
+def post(url : String, parts : Array(String), accept : String? = nil) : String
+  headers = {"Content-Type" => "multipart/form-data; boundary=b", "GraphQL-Require-Preflight" => "1"}
+  if a = accept
+    headers["Accept"] = a
+  end
+  got = HTTP.request("POST", url, headers, parts.join + "--b--\r\n")
+  return got.message unless got.is_a?(Response)
+  "#{got.status} #{got.body}"
+end
+
+def operations(query : String, variables : String) : String
+  part("operations", %({"query":"#{query}","variables":#{variables}}))
+end
+
+SIZE = "mutation($f: Upload!) { size(file: $f) }"
+
+def one_file(map : String, content : String = "hello") : Array(String)
+  [operations(SIZE, %({"f":null})), part("map", map), part("0", content, "a.txt")]
+end
+
+def refused(url : String, message : String, parts : Array(String)) : Nil
+  assert_eq %(400 {"errors":[{"message":"#{message}","extensions":{"code":"BAD_REQUEST"}}]}), post(url, parts)
+end
+
+test "a file takes the place of the null the map names, bytes unchanged" do
+  served(uploads) do |url|
+    assert_eq %(200 {"data":{"size":"a.txt text/plain 5"}}), post(url, one_file(%({"0":["variables.f"]})))
+    # Line ends, a zero byte and a near-boundary are the file's own.
+    binary = "a\r\n\r\n--\u0000\r\n--bb"
+    attach = operations("mutation($i: Attach!) { attach(input: $i) }", %({"i":{"file":null}}))
+    assert_eq %(200 {"data":{"attach":"a\\r\\n\\r\\n--\\u0000\\r\\n--"}}), post(url, [attach, part("map", %({"0":["variables.i.file"]})), part("0", "a\r\n\r\n--\u0000\r\n--", "a.bin")])
+    sizes = operations("mutation($f: [Upload!]!) { sizes(files: $f) }", %({"f":[null,null,null]}))
+    map = part("map", %({"x":["variables.f.0","variables.f.2"],"y":["variables.f.1"]}))
+    assert_eq %(200 {"data":{"sizes":"a:1,b:2,a:1"}}), post(url, [sizes, map, part("x", "1", "a"), part("y", "22", "b")])
+  end
+end
+
+test "a batch of operations uploads by the index of each" do
+  served(uploads) do |url|
+    both = part("operations", "[{\"query\":\"#{SIZE}\",\"variables\":{\"f\":null}},{\"query\":\"#{SIZE}\",\"variables\":{\"f\":null}}]")
+    map = part("map", %({"0":["0.variables.f"],"1":["1.variables.f"]}))
+    assert_eq %(200 [{"data":{"size":"a text/plain 1"}},{"data":{"size":"b text/plain 2"}}]), post(url, [both, map, part("1", "22", "b"), part("0", "1", "a")])
+    refused(url, "A \\\"map\\\" path must name a null in \\\"variables\\\".", [both, part("map", %({"0":["2.variables.f"]})), part("0", "1", "a")])
+  end
+  served(HTTPOptions.new(max_uploads: 3)) do |url|
+    refused(url, "A batch of 1 operations is not served.", [part("operations", "[{\"query\":\"{ hello }\"}]"), part("map", "{}")])
+  end
+end
+
+test "an upload that breaks the protocol is refused" do
+  served(uploads) do |url|
+    path = "A \\\"map\\\" path must name a null in \\\"variables\\\"."
+    # Not null, not there, not under variables, and the same place twice.
+    refused(url, path, [operations(SIZE, %({"f":"0"})), part("map", %({"0":["variables.f"]})), part("0", "x", "a")])
+    refused(url, path, one_file(%({"0":["variables.other"]})))
+    refused(url, path, one_file(%({"0":["query"]})))
+    refused(url, path, one_file(%({"0":["variables"]})))
+    refused(url, path, one_file(%({"0":["variables.f.0"]})))
+    refused(url, path, one_file(%({"0":["variables.f","variables.f"]})))
+    refused(url, "\\\"map\\\" must give each file a list of paths.", one_file(%({"0":"variables.f"})))
+    refused(url, "\\\"map\\\" names a file that was not sent.", [operations(SIZE, %({"f":null})), part("map", %({"0":["variables.f"]}))])
+    refused(url, "A part that \\\"map\\\" does not name.", [operations(SIZE, %({"f":null})), part("map", "{}"), part("0", "x", "a")])
+    refused(url, "The file \\\"0\\\" is sent twice.", [operations(SIZE, %({"f":null})), part("map", %({"0":["variables.f"]})), part("0", "x", "a"), part("0", "y", "a")])
+    refused(url, "The parts must be \\\"operations\\\", \\\"map\\\", then the files.", [part("map", "{}"), operations(SIZE, %({"f":null}))])
+    refused(url, "The parts must be \\\"operations\\\", \\\"map\\\", then the files.", [operations(SIZE, %({"f":null})), part("0", "x", "a"), part("map", %({"0":["variables.f"]}))])
+    refused(url, "\\\"operations\\\" must be JSON.", [part("operations", "{")])
+    refused(url, "The multipart body ends before \\\"operations\\\".", [] of String)
+    refused(url, "Must provide query string.", [part("operations", "{}"), part("map", "{}")])
+    cut = one_file(%({"0":["variables.f"]}))
+    got = HTTP.request("POST", url, {"Content-Type" => "multipart/form-data; boundary=b", "GraphQL-Require-Preflight" => "1"}, cut.join)
+    assert_eq 400, got.is_a?(Response) ? got.status : 599
+  end
+end
+
+test "too many files are refused, and a file over the limit is 413" do
+  served(uploads) do |url|
+    refused(url, "More than 3 files.", one_file(%({"0":["variables.f"],"1":["variables.a"],"2":["variables.b"],"3":["variables.c"]})))
+    assert_eq %(200 {"data":{"size":"a.txt text/plain 64"}}), post(url, one_file(%({"0":["variables.f"]}), "x" * 64))
+    assert_eq %(413 {"errors":[{"message":"A part is over 64 bytes.","extensions":{"limit":64,"code":"BAD_REQUEST"}}]}), post(url, one_file(%({"0":["variables.f"]}), "x" * 65))
+  end
+end
+
+test "uploads are off by default, and a form needs a header that makes a browser ask" do
+  served(HTTPOptions.new) do |url|
+    assert post(url, one_file(%({"0":["variables.f"]}))).starts_with?("415 ")
+  end
+  served(uploads) do |url|
+    parts = one_file(%({"0":["variables.f"]}))
+    got = HTTP.request("POST", url, {"Content-Type" => "multipart/form-data; boundary=b"}, parts.join + "--b--\r\n")
+    assert_eq 400, got.is_a?(Response) ? got.status : 599
+  end
+end
+
+test "an upload's answer can be incremental or an event stream" do
+  served(uploads) do |url|
+    deferred = [operations("mutation($f: Upload!) { size(file: $f) again { ... @defer { hello } } }", %({"f":null})), part("map", %({"0":["variables.f"]})), part("0", "hello", "a.txt")]
+    got = post(url, deferred, "multipart/mixed;incrementalSpec=v0.2")
+    assert got.includes?(%("size":"a.txt text/plain 5"))
+    assert got.includes?(%("hasNext":false))
+    events = post(url, one_file(%({"0":["variables.f"]})), "text/event-stream")
+    assert events.includes?(%(data: {"data":{"size":"a.txt text/plain 5"}}))
+    assert events.includes?("event: complete")
+  end
+end

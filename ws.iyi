@@ -7,6 +7,8 @@ import std/json::{JSON, Any}
 import std/text
 import wire::{Service, Sink, Request, Payload, Context, GraphQLError, Incremental, BlockSink}
 import encoding::{Encoder, Decoder}
+import http/guard
+import http/options::{HTTPOptions}
 
 # How a WebSocket server treats a socket.
 pub struct WSOptions
@@ -17,8 +19,13 @@ pub struct WSOptions
   getter legacy : Bool
   # A socket has no Accept header, so the server says which incremental shape `next` carries.
   getter incremental : Incremental
+  # Whose pages may open a socket: give it the options `Http.answer` has. Only
+  # `origins` and `credentials` are read. By default, this server's own pages.
+  getter cors : HTTPOptions
+  # How many operations one socket may run at once; one more is answered with an `error`.
+  getter max_operations : Int32
 
-  def initialize(@init_timeout_ms : Int32 = 3000, @ping_ms : Int32 = 12000, @legacy : Bool = true, @incremental : Incremental = Incremental::V2)
+  def initialize(@init_timeout_ms : Int32 = 3000, @ping_ms : Int32 = 12000, @legacy : Bool = true, @incremental : Incremental = Incremental::V2, @cors : HTTPOptions = HTTPOptions.new, @max_operations : Int32 = 100)
   end
 end
 
@@ -28,14 +35,17 @@ ACK_TIMEOUT_MS = 10000
 # Upgrades and speaks graphql-transport-ws (and subscriptions-transport-ws when `legacy`). The
 # block makes a context from `connection_init`'s payload: once to admit the socket, where an error
 # closes 4403, and once more for every operation, so that loaders and hooks are each operation's
-# own. A browser sends cookies with a WebSocket from any page: a server that reads them checks
-# the request's `Origin` before it calls this.
+# own. A browser sends cookies with a WebSocket from any page, so the `Origin` is checked first
+# against `options.cors` (see `Http::Guard.socket`): a refused one is answered 403, and one that
+# may not use credentials reaches the block without `Cookie` or `Authorization`.
 pub def upgrade(service : Service, request : ::Std::Http::Request, options : WSOptions = WSOptions.new, &context : ::Std::Http::Request, Any? -> Context | GraphQLError) : Response
+  seen = ::GraphqlIyi::Http::Guard.socket(request, options.cors)
+  return Response.new(403, "This origin may not open a socket here.", {"Content-Type" => "text/plain"}) unless seen
   protocols = options.legacy ? ["graphql-transport-ws", "graphql-ws"] : ["graphql-transport-ws"]
   raw = Raw.new
   # Not compressed: results mix secrets with text a caller chooses, and sizes would tell.
   answer = WebSocket.upgrade(request, protocols, deflate: false) do |socket|
-    unless contained { Session.new(service, request, options, context, socket, raw).run }
+    unless contained { Session.new(service, seen, options, context, socket, raw).run }
       socket.close(4500, "Internal server error")
     end
     nil
@@ -190,6 +200,8 @@ class Session
   def initialize(@service : Service, @upgrade : ::Std::Http::Request, @options : WSOptions, @context : Proc(::Std::Http::Request, Any?, Context | GraphQLError), @socket : WebSocket, @raw : Raw)
     # The operations that may still write, by id.
     @ops = {} of String => Operation
+    # The operations whose tasks have not ended, the stopped ones among them.
+    @running = 0
     @init = nil.as(Any?)
     @initialized = false
     @acknowledged = false
@@ -307,7 +319,18 @@ class Session
       @ops.delete(id)
       running.stop
     end
+    # A stopped operation may take a moment to end, so its task is counted
+    # apart: a reader that stops and starts without end is held here too.
+    most = @options.max_operations
+    return crowded(id) if @ops.size >= most || @running >= most * 2
     begin_op(g, id, request)
+    true
+  end
+
+  private def crowded(id : String) : Bool
+    error = GraphQLError.new("This socket is running #{@options.max_operations} operations already.", "BAD_REQUEST")
+    return true unless claim
+    write(id, "error", errors_of([error]))
     true
   end
 
@@ -326,7 +349,12 @@ class Session
   private def begin_op(g : IyiGroup, id : String, request : Request) : Nil
     op = Operation.new(id, request)
     @ops[id] = op
-    g.spawn(unit: :same) { watch(op) }
+    @running += 1
+    g.spawn(unit: :same) do
+      watch(op)
+      @running -= 1
+      nil
+    end
     nil
   end
 
@@ -479,18 +507,20 @@ end
 # `close` before that group's block ends, or cancel the group.
 pub class WSTransport
   # Opens a socket to *url* and sends `connection_init` with *init*; answers once the server has
-  # acknowledged it, or with why it did not.
-  def self.connect(group : IyiGroup, url : String, init : Any? = nil, headers : Hash(String, String) = {} of String => String) : WSTransport | GraphQLError
+  # acknowledged it, or with why it did not. One socket's reader serves every operation, so it
+  # never waits for a slow one: an operation with *max_unread* payloads not yet read is stopped
+  # and ends with a `NETWORK_ERROR`.
+  def self.connect(group : IyiGroup, url : String, init : Any? = nil, headers : Hash(String, String) = {} of String => String, max_unread : Int32 = 1000) : WSTransport | GraphQLError
     got = WebSocket.connect(url, headers, ["graphql-transport-ws"], deflate: false)
     return GraphQLError.new(got.message, "NETWORK_ERROR") unless got.is_a?(WebSocket)
     unless got.protocol == "graphql-transport-ws"
       got.close
       return GraphQLError.new("The server does not speak graphql-transport-ws.", "BAD_RESPONSE")
     end
-    new(got).open(group, init)
+    new(got, max_unread).open(group, init)
   end
 
-  private def initialize(@socket : WebSocket)
+  private def initialize(@socket : WebSocket, @max_unread : Int32)
     @inboxes = {} of String => Inbox
     @last_id = 0
     @closing = false
@@ -599,7 +629,11 @@ pub class WSTransport
       write({"type" => Any.new("pong")})
     when "next"
       if id && (box = @inboxes[id]?)
-        box.add(box.answers.read(h["payload"]? || Any.new(nil)))
+        if box.items.size < @max_unread
+          box.add(box.answers.read(h["payload"]? || Any.new(nil)))
+        else
+          overflow(id, box)
+        end
       end
     when "error"
       if id && (box = @inboxes[id]?)
@@ -620,6 +654,16 @@ pub class WSTransport
 
   private def write(message : Hash(String, Any)) : Bool
     @socket.send(Any.new(message).to_json).nil?
+  end
+
+  # What waited is still read, then why no more comes.
+  private def overflow(id : String, box : Inbox) : Nil
+    @inboxes.delete(id)
+    text = "The operation was stopped: #{@max_unread} payloads were waiting to be read."
+    box.add(Payload.new(errors: [GraphQLError.new(text, "NETWORK_ERROR")]))
+    box.finish
+    write({"id" => Any.new(id), "type" => Any.new("complete")})
+    nil
   end
 
   # Tells the server to stop an operation that is still running.
