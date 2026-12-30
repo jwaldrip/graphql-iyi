@@ -470,6 +470,68 @@ pub struct InlineFilm
   end
 end
 
+# What a generator writes for a union: the member is named by `__typename`.
+pub struct Hit
+  getter motto : String?
+
+  def initialize(@motto : String?)
+  end
+
+  def self.gql_input(v : Any?) : Hit | GraphQLError
+    h = v ? v.as_h? : nil
+    motto = h ? h["motto"]? : nil
+    Hit.new(motto ? motto.as_s? : nil)
+  end
+
+  def self.gql_arrived?(v : Any) : Bool
+    h = v.as_h?
+    h ? h.has_key?("motto") : false
+  end
+end
+
+pub struct HitFragment
+  field cast : Array(Hit)
+
+  def initialize(@cast : Array(Hit))
+  end
+
+  def self.gql_input(v : Any?) : HitFragment | GraphQLError
+    h = v ? v.as_h? : nil
+    return GraphQLError.new("Expected an object.") unless h
+    cast = GraphqlIyi::Dsl::Coerce.to(Array(Hit), h["cast"]?)
+    cast.is_a?(GraphQLError) ? cast : HitFragment.new(cast)
+  end
+end
+
+pub struct HitData
+  graphql_data
+  field film : HitFilm?
+end
+
+pub struct HitFilm
+  getter more : HitFragment?
+
+  def initialize(@more : HitFragment?)
+  end
+
+  def self.gql_input(v : Any?) : HitFilm | GraphQLError
+    return GraphQLError.new("Expected an object.") unless v
+    HitFilm.new(GraphqlIyi::Client.deferred(HitFragment, v, "extra"))
+  end
+end
+
+test "a type that answers gql_arrived? is waited for where its key is there early" do
+  query = "{ film(id: 1) { cast { name } ... @defer(label: \"extra\") { cast { motto } } } }"
+  seen = [] of String
+  Client.new(Remote.new(server, Incremental::Legacy)).each(Request.new(query), HitData) do |r|
+    film = (d = r.data) ? d.film : nil
+    more = film ? film.more : nil
+    seen << (more ? more.cast.map { |c| c.motto || "-" }.join(",") : "...")
+    true
+  end
+  assert_eq ["...", "go,-"], seen
+end
+
 test "a fragment run inline reads from its keys; a left-out field is a Maybe; no field means wait to be told" do
   query = "{ film(id: 1) { ... @defer(label: \"extra\") { tagline rating @include(if: false) } } }"
   {Incremental::Off, Incremental::V2}.each do |format|
