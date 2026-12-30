@@ -47,6 +47,10 @@ def schema_of(sdl : String) : Schema
       s.types[d.name] = t
       s.mutation = d.name if d.name == "Mutation"
       s.subscription = d.name if d.name == "Subscription"
+    elsif d.is_a?(SchemaDefinition)
+      if q = d.query
+        s.query = q
+      end
     end
     nil
   end
@@ -60,11 +64,21 @@ alias Val = Nil | Bool | Int32 | Float64 | String | Obj | GraphQLError | Array(V
 # What a source carries: a channel cannot hold the recursive `Val`.
 alias Item = Nil | Bool | Int32 | Float64 | String | Obj | GraphQLError | Array(String)
 
+# What the values of one case are read against: `{"$ref": "name"}` is the
+# named object in the fixture's `refs`, so data can hold itself.
+class World
+  getter schema : Schema
+  getter refs : Hash(String, Any)
+
+  def initialize(@schema : Schema, @refs : Hash(String, Any))
+  end
+end
+
 # An object whose fields answer from a JSON map.
 class Obj
   getter data : Hash(String, Any)
 
-  def initialize(@type : String, @data : Hash(String, Any), @schema : Schema)
+  def initialize(@type : String, @data : Hash(String, Any), @world : World)
   end
 end
 
@@ -76,12 +90,12 @@ impl ObjectType for Obj
   def gql_resolve(call : Call) : Nil
     v = @data[call.name]?
     if (h = marker(v, "$source")) && (items = h.as_a?)
-      call.complete(source_of(call, items, call.field.type.item))
+      call.complete(source_of(call, items, call.field.type.item, @world))
     elsif h = marker(v, "$forever")
       items = h.as_a? || [] of Any
-      call.complete(endless(call, items, call.field.type.item))
+      call.complete(endless(call, items, call.field.type.item, @world))
     else
-      call.complete(value_of(call, v, call.field.type, @schema))
+      call.complete(value_of(call, v, call.field.type, @world))
     end
   end
 end
@@ -91,9 +105,12 @@ def marker(v : Any?, key : String) : Any?
   h ? h[key]? : nil
 end
 
-def value_of(call : Call, v : Any?, type : TypeRef, schema : Schema) : Val
+def value_of(call : Call, v : Any?, type : TypeRef, world : World) : Val
   return nil if v.nil?
   if h = v.as_h?
+    if m = h["$ref"]?
+      return value_of(call, world.refs[m.as_s? || ""]?, type, world)
+    end
     if m = h["$error"]?
       return GraphQLError.new(m.as_s? || "error")
     end
@@ -104,19 +121,19 @@ def value_of(call : Call, v : Any?, type : TypeRef, schema : Schema) : Val
       ms = ((n = h["ms"]?) ? n.as_i? : nil) || 0_i64
       return call.async do
         sleep(ms.to_i32) if ms > 0
-        value_of(call, x, type, schema).as(Val)
+        value_of(call, x, type, world).as(Val)
       end
     end
     if f = h["$float"]?
       return (f.as_s? == "NaN") ? 0.0 / 0.0 : 1.0 / 0.0
     end
     name = ((n = h["__typename"]?) ? n.as_s? : nil) || type.name
-    return Obj.new(name, h, schema)
+    return Obj.new(name, h, world)
   end
   if a = v.as_a?
     item = type.item
     r = [] of Val
-    a.each { |x| r << value_of(call, x, item, schema); nil }
+    a.each { |x| r << value_of(call, x, item, world); nil }
     return r
   end
   raw = v.raw
@@ -134,13 +151,13 @@ def value_of(call : Call, v : Any?, type : TypeRef, schema : Schema) : Val
   end
 end
 
-def item_of(v : Any, type : TypeRef, schema : Schema) : Item
+def item_of(v : Any, type : TypeRef, world : World) : Item
   if h = v.as_h?
     if m = h["$error"]?
       return GraphQLError.new(m.as_s? || "error")
     end
     name = ((n = h["__typename"]?) ? n.as_s? : nil) || type.name
-    return Obj.new(name, h, schema)
+    return Obj.new(name, h, world)
   end
   if a = v.as_a?
     return a.map { |x| x.as_s? || "" }
@@ -157,17 +174,17 @@ def item_of(v : Any, type : TypeRef, schema : Schema) : Item
 end
 
 # A source already holding every item, closed.
-def source_of(call : Call, items : Array(Any), item : TypeRef) : Source(Item)
+def source_of(call : Call, items : Array(Any), item : TypeRef, world : World) : Source(Item)
   c = Channel(Item).new(items.size + 1)
-  items.each { |x| c.send(item_of(x, item, call.exec.schema)); nil }
+  items.each { |x| c.send(item_of(x, item, world)); nil }
   c.close
   Source(Item).new(c) { }
 end
 
 # A source that holds its items and then never ends.
-def endless(call : Call, items : Array(Any), item : TypeRef) : Source(Item)
+def endless(call : Call, items : Array(Any), item : TypeRef, world : World) : Source(Item)
   c = Channel(Item).new(items.size + 1)
-  items.each { |x| c.send(item_of(x, item, call.exec.schema)); nil }
+  items.each { |x| c.send(item_of(x, item, world)); nil }
   Source(Item).new(c) { }
 end
 
@@ -195,7 +212,7 @@ def parsed(query : String) : Document
   doc
 end
 
-def execute(schema : Schema, query : String, root : Any?, incremental : Incremental, variables : Hash(String, Any) = {} of String => Any, name : String? = nil, context : Context? = nil, stop_after : Int32 = 0) : Array(Payload)
+def execute(schema : Schema, query : String, root : Any?, incremental : Incremental, variables : Hash(String, Any) = {} of String => Any, name : String? = nil, context : Context? = nil, stop_after : Int32 = 0, refs : Hash(String, Any) = {} of String => Any) : Array(Payload)
   doc = parsed(query)
   op = operation(doc, name)
   root_type = case op.kind
@@ -216,7 +233,7 @@ def execute(schema : Schema, query : String, root : Any?, incremental : Incremen
     stop_after == 0 || run.payloads.size < stop_after
   })
   exec = Exec.new(schema, doc, request, coerced)
-  o = Obj.new(root_type, data, schema)
+  o = Obj.new(root_type, data, World.new(schema, refs))
   op.kind.subscription? ? exec.subscribe(o, op, sink) : exec.run(o, op, sink)
   run.payloads
 end
@@ -342,7 +359,7 @@ def text(v : Any?) : String?
   v ? v.as_s? : nil
 end
 
-def run_case(schema_text : String, c : Any) : String?
+def run_case(schema_text : String, refs : Hash(String, Any), c : Any) : String?
   h = c.as_h?
   return "not an object" if h.nil?
   schema = schema_of(text(h["schema"]?) || schema_text)
@@ -354,14 +371,18 @@ def run_case(schema_text : String, c : Any) : String?
                 end
   variables = ((v = h["variables"]?) ? v.as_h? : nil) || {} of String => Any
   query = text(h["query"]?) || ""
-  payloads = execute(schema, query, h["root"]?, incremental, variables, text(h["operation"]?))
+  root = h["root"]?
+  if root && (name = marker(root, "$ref"))
+    root = refs[name.as_s? || ""]?
+  end
+  payloads = execute(schema, query, root, incremental, variables, text(h["operation"]?), refs: refs)
   subscription = operation(parsed(query), text(h["operation"]?)).kind.subscription?
   if bad = malformed(payloads, subscription)
     return bad + ": " + shown(payloads)
   end
   if x = h["fold"]?
     got = fold(payloads)
-    return matches?(x, got) ? nil : "folded to " + got.to_json
+    return matches?(sorted_errors(x), sorted_errors(got)) ? nil : "folded to " + got.to_json
   end
   expected = ((e = h["expect"]?) ? e.as_a? : nil) || [] of Any
   actual = [] of Any
@@ -373,7 +394,7 @@ def run_case(schema_text : String, c : Any) : String?
   end
   # How async values are grouped into payloads depends on the order they
   # finish in, so those cases compare the response a client ends up with.
-  if (root = h["root"]?) && timed?(root.to_json)
+  if (given = h["root"]?) && timed?(given.to_json)
     return nil if matches?(fold(decoded(expected, incremental)), fold(decoded(actual, incremental)))
     return nil if incremental.legacy? && entries(expected) == entries(actual)
     return "folded from " + Any.new(actual).to_json
@@ -421,6 +442,27 @@ def entries(list : Array(Any)) : Array(String)
   r.sorted
 end
 
+# The order errors land in follows which value finished first.
+def sorted_errors(result : Any) : Any
+  h = result.as_h?
+  return result if h.nil?
+  list = (e = h["errors"]?) ? e.as_a? : nil
+  return result if list.nil?
+  r = {} of String => Any
+  h.each { |k, v| r[k] = v; nil }
+  keyed = {} of String => Any
+  list.each do |x|
+    path = (p = x["path"]?) ? p.to_json : ""
+    message = (m = x["message"]?) ? m.to_json : ""
+    keyed[path + message] = x
+    nil
+  end
+  ordered = [] of Any
+  keyed.keys.sorted.each { |k| ordered << keyed[k]; nil }
+  r["errors"] = Any.new(ordered)
+  Any.new(r)
+end
+
 def decoded(list : Array(Any), format : Incremental) : Array(Payload)
   decoder = Decoder.new(format.legacy? ? Incremental::Legacy : Incremental::V2)
   r = [] of Payload
@@ -443,11 +485,12 @@ def fixture(name : String) : Tuple(Array(String), Int32)
   json = JSON.parse?(source)
   raise "bad JSON in " + name if json.nil?
   schema_text = text(json["schema"]?) || ""
+  refs = ((r = json["refs"]?) ? r.as_h? : nil) || {} of String => Any
   cases = json["cases"]?
   list = (cases ? cases.as_a? : nil) || [] of Any
   failures = [] of String
   list.each do |c|
-    if why = run_case(schema_text, c)
+    if why = run_case(schema_text, refs, c)
       failures << (text(c["name"]?) || "?") + ": " + why
     end
     nil
