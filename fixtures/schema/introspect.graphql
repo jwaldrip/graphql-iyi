@@ -1,0 +1,289 @@
+### simple schema
+"""Simple schema"""
+schema {
+  query: Simple
+}
+
+"""This is a simple type"""
+type Simple {
+  """This is a string field"""
+  string: String
+}
+### all operation types
+schema {
+  query: QueryType
+  mutation: MutationType
+  subscription: SubscriptionType
+}
+
+"""This is a simple mutation type"""
+type MutationType {
+  """Set the string field"""
+  string: String
+}
+
+"""This is a simple query type"""
+type QueryType {
+  """This is a string field"""
+  string: String
+}
+
+"""This is a simple subscription type"""
+type SubscriptionType {
+  """This is a string field"""
+  string: String
+}
+### built-in scalars
+scalar CustomScalar
+
+type Query {
+  int: Int
+  float: Float
+  string: String
+  boolean: Boolean
+  id: ID
+  custom: CustomScalar
+}
+### recursive type
+schema {
+  query: Recur
+}
+
+type Recur {
+  recur: Recur
+}
+### circular types
+type Dog {
+  bestFriend: Human
+}
+
+type Human {
+  bestFriend: Dog
+}
+
+type Query {
+  dog: Dog
+  human: Human
+}
+### interface hierarchy
+type Dog implements Friendly & Named {
+  bestFriend: Friendly
+  name: String
+}
+
+interface Friendly implements Named {
+  """The best friend of this friendly thing"""
+  bestFriend: Friendly
+  name: String
+}
+
+type Human implements Friendly & Named {
+  bestFriend: Friendly
+  name: String
+}
+
+interface Named {
+  name: String
+}
+
+type Query {
+  friendly: Friendly
+}
+### union
+type Dog {
+  bestFriend: Friendly
+}
+
+union Friendly = Dog | Human
+
+type Human {
+  bestFriend: Friendly
+}
+
+type Query {
+  friendly: Friendly
+}
+### complex field types and arguments
+type Query {
+  string: String
+  listOfString: [String]
+  nonNullString: String!
+  nonNullListOfString: [String]!
+  nonNullListOfNonNullString: [String!]!
+  nested: [[[[String!]!]!]!]!
+
+  """A field with a single arg"""
+  one(
+    """This is an int arg"""
+    intArg: Int
+  ): String
+
+  """A field with a two args"""
+  two(
+    """This is a list of int arg"""
+    listArg: [Int]
+
+    """This is a required arg"""
+    requiredArg: Boolean!
+  ): String
+}
+### enum
+enum Food {
+  """Foods that are vegetables."""
+  VEGETABLES
+  FRUITS
+  OILS @deprecated(reason: "Too fatty")
+}
+
+schema {
+  query: EnumFields
+}
+
+type EnumFields {
+  """Repeats the arg you give it"""
+  food(
+    """what kind of food?"""
+    kind: Food
+  ): Food
+}
+=== printed
+schema {
+  query: EnumFields
+}
+
+enum Food {
+  """Foods that are vegetables."""
+  VEGETABLES
+  FRUITS
+  OILS @deprecated(reason: "Too fatty")
+}
+
+type EnumFields {
+  """Repeats the arg you give it"""
+  food(
+    """what kind of food?"""
+    kind: Food
+  ): Food
+}
+### input object
+"""An input address"""
+input Address {
+  """What street is this address?"""
+  street: String!
+
+  """The city the address is within?"""
+  city: String!
+
+  """The country (blank will assume USA)."""
+  country: String = "USA"
+}
+
+type Query {
+  """Get a geocode from an address"""
+  geocode(
+    """The address to lookup"""
+    address: Address
+  ): String
+}
+### default values
+input Geo {
+  lat: Float
+  lon: Float
+}
+
+scalar CustomScalar
+
+type Query {
+  defaultID(intArg: ID = "123"): String
+  defaultInt(intArg: Int = 30): String
+  defaultList(listArg: [Int] = [1, 2, 3]): String
+  defaultObject(objArg: Geo = { lat: 37.485, lon: -122.148 }): String
+  defaultNull(intArg: Int = null): String
+  noDefault(intArg: Int): String
+  testField(testArg: CustomScalar = "default"): String
+}
+### custom directives
+"""This is a custom directive"""
+directive @customDirective repeatable on FIELD
+
+directive @someDirective @deprecated(reason: "Use another directive") on QUERY
+
+type Query {
+  string: String
+}
+### deprecation
+directive @someDirective(
+  """This is a shiny new argument"""
+  shinyArg: SomeInputObject
+
+  """This was our design mistake :("""
+  oldArg: String @deprecated(reason: "Use shinyArg")
+) on QUERY
+
+enum Color {
+  """So rosy"""
+  RED
+
+  """So grassy"""
+  GREEN
+
+  """So calming"""
+  BLUE
+
+  """So sickening"""
+  MAUVE @deprecated(reason: "No longer in fashion")
+}
+
+input SomeInputObject {
+  """Nothing special about it, just deprecated for some unknown reason"""
+  oldField: String @deprecated(reason: "Don't use it, use newField instead!")
+
+  """Same field but with a new name"""
+  newField: String
+}
+
+type Query {
+  """This is a shiny string field"""
+  shinyString: String
+
+  """This is a deprecated string field"""
+  deprecatedString: String @deprecated(reason: "Use shinyString")
+
+  """Color of a week"""
+  color: Color
+
+  """Some random field"""
+  someField(
+    """This is a shiny new argument"""
+    shinyArg: SomeInputObject
+
+    """This was our design mistake :("""
+    oldArg: String @deprecated(reason: "Use shinyArg")
+  ): String
+}
+### empty deprecation reasons
+directive @someDirective(someArg: SomeInputObject @deprecated(reason: "")) on QUERY
+
+type Query {
+  someField(someArg: SomeInputObject @deprecated(reason: "")): SomeEnum @deprecated(reason: "")
+}
+
+input SomeInputObject {
+  someInputField: String @deprecated(reason: "")
+}
+
+enum SomeEnum {
+  SOME_VALUE @deprecated(reason: "")
+}
+### specifiedBy and oneOf
+scalar Foo @specifiedBy(url: "https://example.com/foo_spec")
+
+type Query {
+  foo: Foo
+  someField(someArg: SomeInputObject): String
+}
+
+input SomeInputObject @oneOf {
+  someInputField1: String
+  someInputField2: String
+}

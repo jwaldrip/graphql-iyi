@@ -269,3 +269,14 @@ test "the full introspection query passes the default limits and reads the schem
   data = answer.payloads[0].to_any["data"]
   assert_eq canonical(JSON.parse(fixture("doc.json"))), canonical(own(data))
 end
+
+test "introspection read back by Sdl.from_introspection prints as the engine's schema" do
+  engine = Engine.build(query: Query.new, subscription: Subscription.new(PubSub(PostAdded).new))
+  answer = Testing.run(engine, GraphqlIyi::Sdl::INTROSPECTION_QUERY)
+  assert_eq 0, answer.errors.size
+  client = GraphqlIyi::Sdl.from_introspection(answer.payloads[0].to_any["data"])
+  assert client.is_a?(Schema)
+  if client.is_a?(Schema)
+    assert_eq GraphqlIyi::Sdl.print(engine.schema), GraphqlIyi::Sdl.print(client)
+  end
+end

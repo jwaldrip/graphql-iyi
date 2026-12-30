@@ -344,6 +344,8 @@ pub class Registry
     @added = {} of String => AddedField
     # GraphQL name to the iyi type that has it.
     @owners = {} of String => String
+    # Whether `CacheControlScope` is ours, which a type of that name replaces.
+    @own_scope = false
   end
 
   # Describes *t* once and answers its GraphQL name. Two iyi types with one name, or a
@@ -360,6 +362,10 @@ pub class Registry
       raise "invalid GraphQL schema: two types are named #{name}: #{held} and #{owner}. Give one of them another `name:`." if held != owner
       return false
     end
+    if @own_scope && name == "CacheControlScope"
+      @schema.types.delete(name)
+      @own_scope = false
+    end
     raise "invalid GraphQL schema: #{owner} is named #{name}, which the schema already has. Give it another `name:`." if @schema.types.has_key?(name)
     @owners[name] = owner
     true
@@ -371,7 +377,21 @@ pub class Registry
     r = Language.parse_directives(source)
     return raise("bad directives: " + source) unless r.is_a?(Array(Directive))
     semantic_non_null if r.any? { |d| d.name == "semanticNonNull" }
+    cache_control if r.any? { |d| d.name == "cacheControl" }
     r
+  end
+
+  # Apollo's definition, so that the exported schema defines what it uses. A type
+  # the application declares as `CacheControlScope` is the one kept.
+  private def cache_control : Nil
+    return if @schema.directives.has_key?("cacheControl")
+    if scope = open(TypeKind::Enum, "CacheControlScope", nil)
+      scope.values << EnumValueDef.new("PUBLIC")
+      scope.values << EnumValueDef.new("PRIVATE")
+      @own_scope = true
+    end
+    args = [InputValueDef.new("maxAge", TypeRef.named("Int")), InputValueDef.new("scope", TypeRef.named("CacheControlScope")), InputValueDef.new("inheritMaxAge", TypeRef.named("Boolean"))]
+    @schema.add_directive(DirectiveDef.new("cacheControl", args, ["FIELD_DEFINITION", "OBJECT", "INTERFACE", "UNION"]))
   end
 
   private def semantic_non_null : Nil

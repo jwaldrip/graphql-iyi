@@ -1,9 +1,519 @@
 module validation/types
 
+import coercion
+import ast::{Value, ListValue, ObjectValue, TypeKind}
 import wire::{GraphQLError}
-import schema::{Schema}
+import schema::{Schema, TypeDef, TypeRef, FieldDef, InputValueDef, DirectiveDef, introspection_type?}
 
-# The type system's own rules (spec section 3), over any Schema: built from iyi types or from SDL.
+# The type system's own rules (spec section 3), over any Schema: built from iyi
+# types or from SDL. Messages and their order are graphql-js `validateSchema`'s.
 pub def check(schema : Schema) : Array(GraphQLError)
-  [] of GraphQLError
+  Checker.new(schema).run
+end
+
+# How far one input object is from having a value that ends.
+class Finite
+  getter type : TypeDef
+  # Fields that lead to another input object, and its name.
+  getter targets : Array(Tuple(String, String))
+  getter dependents : Array(Finite)
+  property unresolved : Int32
+  property done : Bool
+
+  def initialize(@type : TypeDef)
+    @targets = [] of Tuple(String, String)
+    @dependents = [] of Finite
+    @unresolved = 0
+    @done = false
+  end
+end
+
+class Checker
+  def initialize(@schema : Schema)
+    @errors = [] of GraphQLError
+    # Input field defaults already followed, and where each is on the current path.
+    @visited = {} of String => Bool
+    @path_index = {} of String => Int32
+    @path = [] of String
+    @finite = {} of String => Finite
+    @reported = {} of String => Bool
+  end
+
+  def run : Array(GraphQLError)
+    root_types
+    @schema.directives.values.each do |d|
+      directive(d)
+      nil
+    end
+    @schema.types.values.each do |t|
+      type(t)
+      nil
+    end
+    finite_values
+    @errors
+  end
+
+  private def report(text : String) : Nil
+    @errors << GraphQLError.new(text, "GRAPHQL_VALIDATION_FAILED")
+    nil
+  end
+
+  private def root_types : Nil
+    report("Query root type must be provided.") unless @schema.type?(@schema.query)
+    used = {} of String => Array(String)
+    root_type("query", @schema.query, used)
+    root_type("mutation", @schema.mutation, used)
+    root_type("subscription", @schema.subscription, used)
+    used.keys.each do |name|
+      if operations = used[name]?
+        report("All root types must be different, \"#{name}\" type is used as #{and_list(operations)} root types.") if operations.size > 1
+      end
+      nil
+    end
+  end
+
+  private def root_type(operation : String, name : String?, used : Hash(String, Array(String))) : Nil
+    return nil if name.nil? || name.empty?
+    t = @schema.type?(name)
+    if t.nil?
+      report("Unknown type \"#{name}\".") unless operation == "query"
+    elsif !t.kind.object?
+      capital = operation == "query" ? "Query" : operation == "mutation" ? "Mutation" : "Subscription"
+      provided = operation == "query" ? "" : " if provided"
+      report("#{capital} root type must be Object type#{provided}, it cannot be #{name}.")
+    else
+      operations = used[name]?
+      if operations
+        operations << operation
+      else
+        used[name] = [operation]
+      end
+    end
+    nil
+  end
+
+  private def directive(d : DirectiveDef) : Nil
+    name(d.name)
+    report("Directive @#{d.name} must include 1 or more locations.") if d.locations.empty?
+    arguments("@" + d.name, d.args)
+  end
+
+  # The arguments of a field or a directive; *owner* is `T.f` or `@d`.
+  private def arguments(owner : String, args : Array(InputValueDef)) : Nil
+    seen = {} of String => Bool
+    args.each do |a|
+      coordinate = owner + "(" + a.name + ":)"
+      report("Argument \"#{coordinate}\" can only be defined once.") if seen[a.name]?
+      seen[a.name] = true
+      name(a.name)
+      input = input_type?(a.type)
+      report("The type of #{coordinate} must be Input Type but got: #{a.type.to_s}.") if input == false
+      report("Required argument #{coordinate} cannot be deprecated.") if required?(a) && a.deprecated
+      default(coordinate, a) if input == true
+      nil
+    end
+  end
+
+  # nil, after saying so, when the type is not there.
+  private def input_type?(type : TypeRef) : Bool?
+    t = known(type)
+    return nil if t.nil?
+    t.kind.scalar? || t.kind.enum? || t.kind.input_object?
+  end
+
+  private def known(type : TypeRef) : TypeDef?
+    t = @schema.type?(type.name)
+    report("Unknown type \"#{type.name}\".") if t.nil?
+    t
+  end
+
+  private def required?(a : InputValueDef) : Bool
+    a.type.non_null? && a.default.nil?
+  end
+
+  private def default(coordinate : String, a : InputValueDef) : Nil
+    value = a.default
+    return nil if value.nil?
+    Coercion.check_default(@schema, a.type, value, coordinate + " has invalid default value").each do |e|
+      @errors << GraphQLError.new(e.text, "GRAPHQL_VALIDATION_FAILED", e.locations)
+      nil
+    end
+  end
+
+  private def name(name : String) : Nil
+    if name.starts_with?("__")
+      report("Name \"#{name}\" must not begin with \"__\", which is reserved by GraphQL introspection.")
+    elsif name.empty?
+      report("Expected name to be a non-empty string.")
+    else
+      first = true
+      start = false
+      rest = true
+      name.each_char do |c|
+        letter = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+        if first
+          start = letter
+          first = false
+        elsif !(letter || (c >= '0' && c <= '9'))
+          rest = false
+        end
+      end
+      if !rest
+        report("Names must only contain [_a-zA-Z0-9] but \"#{name}\" does not.")
+      elsif !start
+        report("Names must start with [_a-zA-Z] but \"#{name}\" does not.")
+      end
+    end
+    nil
+  end
+
+  private def type(t : TypeDef) : Nil
+    name(t.name) unless introspection_type?(t.name)
+    case t.kind
+    when TypeKind::Object
+      fields(t)
+      interfaces(t)
+    when TypeKind::Interface
+      fields(t)
+      interfaces(t)
+    when TypeKind::Union then members(t)
+    when TypeKind::Enum  then enum_values(t)
+    when TypeKind::InputObject
+      input_fields(t)
+      @finite[t.name] = Finite.new(t)
+      default_cycles(t)
+    else
+      nil
+    end
+  end
+
+  private def fields(t : TypeDef) : Nil
+    report("Type #{t.name} must define one or more fields.") if t.fields.empty?
+    seen = {} of String => Bool
+    t.fields.each do |f|
+      coordinate = t.name + "." + f.name
+      report("Field \"#{coordinate}\" can only be defined once.") if seen[f.name]?
+      seen[f.name] = true
+      name(f.name)
+      if found = known(f.type)
+        report("The type of #{coordinate} must be Output Type but got: #{f.type.to_s}.") if found.kind.input_object?
+      end
+      arguments(coordinate, f.args)
+      nil
+    end
+  end
+
+  private def interfaces(t : TypeDef) : Nil
+    seen = {} of String => Bool
+    t.interfaces.each do |i|
+      iface = @schema.type?(i)
+      if iface.nil?
+        report("Unknown type \"#{i}\".")
+      elsif !iface.kind.interface?
+        report("Type #{t.name} must only implement Interface types, it cannot implement #{i}.")
+      elsif i == t.name
+        report("Type #{t.name} cannot implement itself because it would create a circular reference.")
+      elsif seen[i]?
+        report("Type #{t.name} can only implement #{i} once.")
+      else
+        seen[i] = true
+        ancestors(t, iface)
+        implementation(t, iface)
+      end
+      nil
+    end
+  end
+
+  private def ancestors(t : TypeDef, iface : TypeDef) : Nil
+    iface.interfaces.each do |above|
+      unless t.interfaces.includes?(above)
+        if above == t.name
+          report("Type #{t.name} cannot implement #{iface.name} because it would create a circular reference.")
+        else
+          report("Type #{t.name} must implement #{above} because it is implemented by #{iface.name}.")
+        end
+      end
+      nil
+    end
+  end
+
+  private def implementation(t : TypeDef, iface : TypeDef) : Nil
+    iface.fields.each do |wanted|
+      expected = iface.name + "." + wanted.name
+      given = t.field?(wanted.name)
+      if given.nil?
+        report("Interface field #{expected} expected but #{t.name} does not provide it.")
+      else
+        provided = t.name + "." + given.name
+        unless subtype?(given.type, wanted.type)
+          report("Interface field #{expected} expects type #{wanted.type.to_s} but #{provided} is type #{given.type.to_s}.")
+        end
+        wanted.args.each do |a|
+          b = given.args.find { |x| x.name == a.name }
+          if b.nil?
+            report("Interface field argument #{expected}(#{a.name}:) expected but #{provided} does not provide it.")
+          elsif a.type.to_s != b.type.to_s
+            report("Interface field argument #{expected}(#{a.name}:) expects type #{a.type.to_s} but #{provided}(#{a.name}:) is type #{b.type.to_s}.")
+          end
+          nil
+        end
+        given.args.each do |b|
+          if required?(b) && !wanted.args.any? { |a| a.name == b.name }
+            report("Argument \"#{provided}(#{b.name}:)\" must not be required type \"#{b.type.to_s}\" if not provided by the Interface field \"#{expected}\".")
+          end
+          nil
+        end
+        if given.deprecated && wanted.deprecated.nil?
+          report("Interface field #{expected} is not deprecated, so implementation field #{provided} must not be deprecated.")
+        end
+      end
+      nil
+    end
+  end
+
+  # Whether a value of type *sub* is always one of type *over*.
+  private def subtype?(sub : TypeRef, over : TypeRef) : Bool
+    return sub.non_null? && subtype?(sub.nullable, over.nullable) if over.non_null?
+    return subtype?(sub.nullable, over) if sub.non_null?
+    return sub.list? && subtype?(sub.item, over.item) if over.list?
+    return false if sub.list?
+    return true if sub.name == over.name
+    wider = @schema.type?(over.name)
+    t = @schema.type?(sub.name)
+    return false if wider.nil? || t.nil?
+    case wider.kind
+    when TypeKind::Union     then t.kind.object? && wider.members.includes?(t.name)
+    when TypeKind::Interface then (t.kind.object? || t.kind.interface?) && t.interfaces.includes?(over.name)
+    else                          false
+    end
+  end
+
+  private def members(t : TypeDef) : Nil
+    report("Union type #{t.name} must define one or more member types.") if t.members.empty?
+    seen = {} of String => Bool
+    t.members.each do |m|
+      if seen[m]?
+        report("Union type #{t.name} can only include type #{m} once.")
+      else
+        seen[m] = true
+        member = @schema.type?(m)
+        if member.nil?
+          report("Unknown type \"#{m}\".")
+        elsif !member.kind.object?
+          report("Union type #{t.name} can only include Object types, it cannot include #{m}.")
+        end
+      end
+      nil
+    end
+  end
+
+  private def enum_values(t : TypeDef) : Nil
+    report("Enum type #{t.name} must define one or more values.") if t.values.empty?
+    seen = {} of String => Bool
+    t.values.each do |v|
+      report("Enum value \"#{t.name}.#{v.name}\" can only be defined once.") if seen[v.name]?
+      seen[v.name] = true
+      if v.name == "true" || v.name == "false" || v.name == "null"
+        report("Enum values cannot be named: #{v.name}")
+      else
+        name(v.name)
+      end
+      nil
+    end
+  end
+
+  private def input_fields(t : TypeDef) : Nil
+    report("Input Object type #{t.name} must define one or more fields.") if t.input_fields.empty?
+    seen = {} of String => Bool
+    t.input_fields.each do |f|
+      coordinate = t.name + "." + f.name
+      report("Field \"#{coordinate}\" can only be defined once.") if seen[f.name]?
+      seen[f.name] = true
+      name(f.name)
+      input = input_type?(f.type)
+      report("The type of #{coordinate} must be Input Type but got: #{f.type.to_s}.") if input == false
+      report("Required input field #{coordinate} cannot be deprecated.") if required?(f) && f.deprecated
+      default(coordinate, f) if input == true
+      if t.one_of
+        report("OneOf input field #{coordinate} must be nullable.") if f.type.non_null?
+        report("OneOf input field #{coordinate} cannot have a default value.") if f.default
+      end
+      nil
+    end
+  end
+
+  # --- default values that need themselves ---
+
+  private def input_object(name : String) : TypeDef?
+    t = @schema.type?(name)
+    t && t.kind.input_object? ? t : nil
+  end
+
+  private def default_cycles(t : TypeDef) : Nil
+    t.input_fields.each do |f|
+      if target = input_object(f.type.name)
+        field_cycle(f, target, t.name + "." + f.name)
+      end
+      nil
+    end
+  end
+
+  # What *value*, a default for *t*, leaves out is filled with further defaults.
+  private def value_cycle(t : TypeDef, value : Value) : Nil
+    case value
+    when ListValue
+      value.items.each do |item|
+        value_cycle(t, item)
+        nil
+      end
+    when ObjectValue
+      t.input_fields.each do |f|
+        if target = input_object(f.type.name)
+          if given = coercion_field(value, f.name)
+            value_cycle(target, given)
+          else
+            field_cycle(f, target, t.name + "." + f.name)
+          end
+        end
+        nil
+      end
+    end
+    nil
+  end
+
+  private def coercion_field(value : ObjectValue, name : String) : Value?
+    found : Value? = nil
+    value.fields.each do |a|
+      found = a.value if a.name == name
+      nil
+    end
+    found
+  end
+
+  private def field_cycle(f : InputValueDef, target : TypeDef, coordinate : String) : Nil
+    value = f.default
+    return nil if value.nil?
+    if at = @path_index[coordinate]?
+      via = [] of String
+      i = at
+      while i < @path.size
+        via << @path[i]
+        i += 1
+      end
+      through = via.empty? ? "" : " via the default values of: " + via.join(", ")
+      report("Invalid circular reference. The default value of Input Object field #{coordinate} references itself#{through}.")
+      return nil
+    end
+    unless @visited.has_key?(coordinate)
+      @visited[coordinate] = true
+      @path << coordinate
+      @path_index[coordinate] = @path.size
+      value_cycle(target, value)
+      @path.pop
+      @path_index.delete(coordinate)
+    end
+    nil
+  end
+
+  # --- input objects no finite value can be given for ---
+
+  private def finite_values : Nil
+    ready = [] of Finite
+    states = @finite.values
+    states.each do |state|
+      t = state.type
+      t.input_fields.each do |f|
+        # A OneOf needs any one field to end; other input objects every non-null one.
+        direct = t.one_of ? !f.type.list? && !f.type.non_null? : f.type.non_null? && !f.type.nullable.list?
+        if direct
+          if target = @finite[f.type.name]?
+            state.targets << {f.name, f.type.name}
+            target.dependents << state
+          end
+        end
+        nil
+      end
+      nil
+    end
+    states.each do |state|
+      if state.type.one_of
+        mark(state, ready) if state.type.input_fields.empty? || state.targets.size < state.type.input_fields.size
+      else
+        state.unresolved = state.targets.size
+        mark(state, ready) if state.targets.empty?
+      end
+      nil
+    end
+    while !ready.empty?
+      finished = ready.pop
+      finished.dependents.each do |d|
+        unless d.done
+          if d.type.one_of
+            mark(d, ready)
+          else
+            d.unresolved -= 1
+            mark(d, ready) if d.unresolved == 0
+          end
+        end
+        nil
+      end
+    end
+    @path.clear
+    @path_index.clear
+    states.each do |state|
+      endless(state) unless state.done
+      nil
+    end
+  end
+
+  private def mark(state : Finite, ready : Array(Finite)) : Nil
+    unless state.done
+      state.done = true
+      ready << state
+    end
+    nil
+  end
+
+  private def endless(state : Finite) : Nil
+    name = state.type.name
+    return nil if @reported.has_key?(name)
+    @reported[name] = true
+    @path_index[name] = @path.size
+    state.targets.each do |pair|
+      field = pair[0]
+      to = pair[1]
+      if target = @finite[to]?
+        unless target.done
+          at = @path_index[to]?
+          @path << name + "." + field
+          if at.nil?
+            endless(target)
+          else
+            via = [] of String
+            i = at
+            while i < @path.size
+              via << @path[i]
+              i += 1
+            end
+            report("Input Object #{to} cannot be provided a finite value because it references itself through fields: #{via.join(", ")}.")
+          end
+          @path.pop
+        end
+      end
+      nil
+    end
+    @path_index.delete(name)
+    nil
+  end
+end
+
+def and_list(items : Array(String)) : String
+  return items.join(" and ") if items.size < 3
+  head = [] of String
+  i = 0
+  while i < items.size - 1
+    head << items[i]
+    i += 1
+  end
+  head.join(", ") + ", and " + items[items.size - 1]
 end

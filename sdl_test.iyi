@@ -1,13 +1,169 @@
 module sdl_test
 
 import sdl
-import schema::{Schema}
-import ast::{TypeKind}
-import wire::{GraphQLError}
+import validation/types
+import schema::{Schema, DirectiveDef, EnumValueDef, FieldDef, InputValueDef, TypeRef}
+import ast::{TypeKind, Directive}
+import language
+import dsl::*
+import engine
+import execution::{ObjectType, ID, Loader, Later, Call, Source}
+import relay::{Node, GlobalID, Connection, node_field, expose}
+import pubsub::{PubSub}
+import wire::{GraphQLError, Context, Request, Payload, Sink}
+import introspection
+import execution::{Exec, AddedField}
+import ast::{Document, OperationDefinition}
+import std/file
+import std/json::{JSON, Any}
+
+# The types of probes/doc.iyi, which cannot be imported: it is a program of its own.
+class AppCtx
+  getter admin : Bool
+  getter viewer : User?
+  getter users : Loader(String, User)
+
+  def initialize(@viewer : User?, @admin : Bool)
+    @users = Loader(String, User).new { |keys| h = {} of String => User; keys.each { |k| h[k] = User.new(k, Role::Admin); nil }; h }
+  end
+
+  def posts_of(key : String) : Array(Post)
+    [Post.new("p1", "Hello")]
+  end
+end
+
+impl Context for AppCtx
+end
+
+enum Role
+  Admin
+  PendingApproval
+end
+
+class Post
+  graphql_type implements: [Node]
+  field title : String
+
+  def initialize(@key : String, @title : String)
+  end
+
+  def self.find(key : String, ctx : AppCtx) : Post?
+    Post.new(key, "found")
+  end
+end
+
+impl Node for Post
+  @[Field]
+  def id : ID
+    GlobalID.new("Post", @key).to_id
+  end
+end
+
+class User
+  graphql_type "User", implements: [Node], description: "A person"
+  authorize AppCtx do |ctx, user|
+    ctx.admin ? Access.all : Access.only("id", "nickName")
+  end
+  field nick_name : String?, description: "Shown on posts"
+  field role : Role
+
+  def initialize(@key : String, @role : Role, @nick_name : String? = nil)
+  end
+
+  def self.find(key : String, ctx : AppCtx) : User?
+    User.new(key, Role::Admin)
+  end
+
+  @[Field(description: "Newest first", complexity: 5)]
+  def posts(ctx : AppCtx, page : Page, role : Role? = nil) : Connection(Post)
+    Connection(Post).of(ctx.posts_of(@key), page)
+  end
+
+  @[Field]
+  def manager(ctx : AppCtx) : Later(User?)
+    ctx.users.load(@key)
+  end
+
+  @[Field]
+  def score(info : Call) : Later(Int32)
+    key = @key
+    info.async { key.size }
+  end
+end
+
+impl Node for User
+  @[Field]
+  def id : ID
+    GlobalID.new("User", @key).to_id
+  end
+end
+
+struct PostAdded
+  graphql_type
+  field title : String
+
+  def initialize(@title : String)
+  end
+end
+
+class Query
+  graphql_type
+  node_field AppCtx, User, Post
+  expose User, AppCtx, user, id : ID
+
+  @[Field]
+  def me(ctx : AppCtx) : User?
+    ctx.viewer
+  end
+end
+
+class Subscription
+  graphql_type
+
+  def initialize(@bus : PubSub(PostAdded))
+  end
+
+  @[Field]
+  def post_added(topic : String) : Source(PostAdded)
+    @bus.subscribe(topic)
+  end
+end
 
 def built(source : String) : Schema
   schema = GraphqlIyi::Sdl.parse(source)
   schema.is_a?(Schema) ? schema : raise("not a schema: " + source)
+end
+
+# The cases in fixtures/schema are ported from graphql-js v17.2.0; see its notice.
+def cases(name : String) : Array(Any)
+  JSON.parse(File.read("fixtures/schema/" + name)).as_a
+end
+
+def text_of(holder : Any, key : String) : String
+  holder[key].as_s
+end
+
+# What building *source* and then checking the types say is wrong.
+def problems(source : String) : Array(String)
+  made = GraphqlIyi::Sdl.parse(source)
+  errors = made.is_a?(Schema) ? GraphqlIyi::Validation::Types.check(made) : made
+  errors.map { |e| e.text }
+end
+
+def expected(holder : Any) : Array(String)
+  holder["errors"].as_a.map { |e| e.as_s }
+end
+
+def parsed_directives(source : String) : Array(Directive)
+  made = GraphqlIyi::Language.parse_directives(source)
+  made.is_a?(Array(Directive)) ? made : raise("not directives: " + source)
+end
+
+# Each build error as `<message> @ line:column ...`.
+def located(source : String) : Array(String)
+  made = GraphqlIyi::Sdl.parse(source)
+  return [] of String if made.is_a?(Schema)
+  made.map { |e| e.text + " @ " + e.locations.map { |l| "#{l.line}:#{l.column}" }.join(" ") }
 end
 
 test "definitions and extensions become one schema, roots named by convention" do
@@ -42,10 +198,245 @@ test "a user's definition of a built-in directive is the one kept" do
   assert_eq "why", schema.directives["deprecated"].args[0].name
 end
 
+test "the SDL of probes/doc.iyi's engine is the reviewed file, and parses back to it" do
+  engine = GraphqlIyi::Engine.build(query: Query.new, subscription: Subscription.new(PubSub(PostAdded).new))
+  printed = GraphqlIyi::Sdl.print(engine.schema)
+  assert_eq File.read("fixtures/schema/doc.graphql"), printed + "\n"
+  assert_eq printed, GraphqlIyi::Sdl.print(built(printed))
+end
+
+test "schemas SDL cannot write are refused too" do
+  schema = built("type Query { a: Int } enum E { A }")
+  schema.add_directive(DirectiveDef.new("bad-name", [] of InputValueDef, [] of String))
+  schema.types["E"].values << EnumValueDef.new("true")
+  schema.types["E"].values << EnumValueDef.new("A")
+  schema.types["Query"].fields << FieldDef.new("1st", TypeRef.named("Nowhere"))
+  assert_eq "Names must only contain [_a-zA-Z0-9] but \"bad-name\" does not.\nDirective @bad-name must include 1 or more locations.\nNames must start with [_a-zA-Z] but \"1st\" does not.\nUnknown type \"Nowhere\".\nEnum values cannot be named: true\nEnum value \"E.A\" can only be defined once.", GraphqlIyi::Validation::Types.check(schema).map { |e| e.text }.join("\n")
+end
+
 test "a syntax error is the error" do
   failed = GraphqlIyi::Sdl.parse("type {")
   assert failed.is_a?(Array(GraphQLError))
   if failed.is_a?(Array(GraphQLError))
     assert_eq "Syntax Error: Expected Name, found \"{\".", failed[0].text
   end
+end
+
+test "the type system rules of graphql-js type/validation" do
+  all = cases("types.json")
+  all.each do |c|
+    name = text_of(c, "name")
+    assert_eq name + "\n" + expected(c).join("\n"), name + "\n" + problems(text_of(c, "sdl")).join("\n")
+    nil
+  end
+  puts "schema types.json: #{all.size} cases"
+end
+
+test "the SDL rules of graphql-js, with their locations" do
+  all = cases("sdl_rules.json")
+  all.each do |c|
+    name = text_of(c, "name")
+    assert_eq name + "\n" + expected(c).join("\n"), name + "\n" + located(text_of(c, "sdl")).join("\n")
+    nil
+  end
+  puts "schema sdl_rules.json: #{all.size} cases"
+end
+
+# A `### name` file: each case's SDL, then `=== printed` and what it prints
+# when that is not the SDL itself.
+def blocks(name : String) : Array(Tuple(String, String, String))
+  made = [] of Tuple(String, String, String)
+  File.read("fixtures/schema/" + name).split("### ").each do |block|
+    unless block.empty?
+      title = block.split("\n")[0]
+      halves = block[title.size + 1, block.size - title.size - 1].split("=== printed\n")
+      wanted = halves.size > 1 ? halves[1] : halves[0]
+      while wanted.ends_with?("\n")
+        wanted = wanted[0, wanted.size - 1]
+      end
+      made << {title, halves[0], wanted}
+    end
+    nil
+  end
+  made
+end
+
+test "printing, as graphql-js printSchema, buildASTSchema and extendSchema" do
+  all = blocks("print.graphql")
+  all.each do |c|
+    printed = GraphqlIyi::Sdl.print(built(c[1]))
+    assert_eq c[0] + "\n" + c[2], c[0] + "\n" + printed
+    assert_eq c[0] + "\n" + printed, c[0] + "\n" + GraphqlIyi::Sdl.print(built(printed))
+    nil
+  end
+  puts "schema print.graphql: #{all.size} cases"
+end
+
+# The root of a schema that only answers introspection.
+class Nothing
+  def initialize(@name : String)
+  end
+end
+
+impl ObjectType for Nothing
+  def gql_type : String
+    @name
+  end
+
+  def gql_resolve(call : Call) : Nil
+    call.complete(nil)
+  end
+end
+
+class Collect
+  getter payloads : Array(Payload)
+
+  def initialize
+    @payloads = [] of Payload
+  end
+end
+
+impl Sink for Collect
+  def push(payload : Payload) : Bool
+    @payloads << payload
+    true
+  end
+end
+
+# The `data` of `INTROSPECTION_QUERY` against *schema*.
+def introspected(schema : Schema) : Any
+  GraphqlIyi::Introspection.add_types(schema)
+  query = GraphqlIyi::Sdl::INTROSPECTION_QUERY
+  document = GraphqlIyi::Language.parse(query)
+  raise "bad query" unless document.is_a?(Document)
+  op = document.definitions.find { |d| d.is_a?(OperationDefinition) }
+  raise "no operation" unless op.is_a?(OperationDefinition)
+  e = Exec.new(schema, document, Request.new(query), {} of String => Any, {} of String => AddedField, GraphqlIyi::Introspection.root(schema))
+  sink = Collect.new
+  e.run(Nothing.new(schema.query), op, sink)
+  answer = sink.payloads[0]
+  raise "introspection failed: " + answer.errors[0].text unless answer.errors.empty?
+  answer.to_any["data"]
+end
+
+def read(data : Any) : Schema
+  schema = GraphqlIyi::Sdl.from_introspection(data)
+  schema.is_a?(Schema) ? schema : raise("not a schema: " + schema[0].text)
+end
+
+# JSON with object keys in order, so that two results compare as values.
+def canonical(v : Any) : String
+  if h = v.as_h?
+    "{" + h.keys.sorted.map { |k| k + ":" + canonical(h[k]) }.join(",") + "}"
+  elsif a = v.as_a?
+    "[" + a.map { |x| canonical(x) }.join(",") + "]"
+  else
+    v.to_json
+  end
+end
+
+test "introspection reads back as graphql-js buildClientSchema does" do
+  all = blocks("introspect.graphql")
+  all.each do |c|
+    data = introspected(built(c[1]))
+    client = read(data)
+    assert_eq c[0] + "\n" + c[2], c[0] + "\n" + GraphqlIyi::Sdl.print(client)
+    assert_eq c[0] + " " + canonical(data), c[0] + " " + canonical(introspected(client))
+    nil
+  end
+  puts "schema introspect.graphql: #{all.size} cases"
+end
+
+DUMMY = "type Query { foo(bar: String): String float: Float } interface SomeInterface { foo: String } union SomeUnion = Query enum SomeEnum { FOO } input SomeInputObject { foo: String } directive @SomeDirective on QUERY"
+
+# The introspection of `DUMMY` with *key* gone from the type or directive *name*.
+def without(list : String, name : String, key : String) : Any
+  data = introspected(built(DUMMY))
+  data["__schema"][list].as_a.each do |x|
+    x.as_h.delete(key) if x["name"].as_s == name
+    nil
+  end
+  data
+end
+
+def refusal(data : Any) : String
+  made = GraphqlIyi::Sdl.from_introspection(data)
+  made.is_a?(Schema) ? "read" : made[0].text
+end
+
+def refused(data : Any, start : String) : Nil
+  text = refusal(data)
+  assert_eq start, text.starts_with?(start) ? start : text
+end
+
+test "incomplete introspection is refused, as graphql-js does" do
+  refused(JSON.parse("null"), "Invalid or incomplete introspection result. Ensure that you are passing \"data\" property of introspection response and no \"errors\" was returned alongside: null.")
+  refused(JSON.parse("{}"), "Invalid or incomplete introspection result. Ensure that you are passing \"data\" property")
+  data = introspected(built(DUMMY))
+  types = data["__schema"]["types"].as_a
+  kept = types.reject { |t| t["name"].as_s == "Query" }
+  types.clear
+  kept.each { |t| types << t; nil }
+  refused(data, "Invalid or incomplete schema, unknown type: Query. Ensure that a full introspection query is used in order to build a client schema.")
+  data = introspected(built(DUMMY))
+  types = data["__schema"]["types"].as_a
+  kept = types.reject { |t| t["name"].as_s == "Float" }
+  types.clear
+  kept.each { |t| types << t; nil }
+  refused(data, "Invalid or incomplete schema, unknown type: Float.")
+  data = introspected(built(DUMMY))
+  data["__schema"]["queryType"].as_h.delete("name")
+  refused(data, "Unknown type reference: {\"kind\":\"OBJECT\"}.")
+  refused(without("types", "Query", "kind"), "Invalid or incomplete introspection result. Ensure that a full introspection query is used")
+  refused(without("types", "Query", "interfaces"), "Introspection result missing interfaces: {")
+  refused(without("types", "Query", "fields"), "Introspection result missing fields: {")
+  data = introspected(built(DUMMY))
+  data["__schema"]["types"].as_a.each do |t|
+    if t["name"].as_s == "Query"
+      t["fields"].as_a[0].as_h.delete("args")
+    end
+    nil
+  end
+  refused(data, "Introspection result missing field args: {")
+  refused(without("types", "SomeUnion", "possibleTypes"), "Introspection result missing possibleTypes: {")
+  refused(without("types", "SomeEnum", "enumValues"), "Introspection result missing enumValues: {")
+  refused(without("types", "SomeInputObject", "inputFields"), "Introspection result missing inputFields: {")
+  refused(without("directives", "SomeDirective", "locations"), "Introspection result missing directive locations: {")
+  refused(without("directives", "SomeDirective", "args"), "Introspection result missing directive args: {")
+  refused(swapped("SomeInputObject", "\"SCALAR\",\"name\":\"String\"", "\"OBJECT\",\"name\":\"Query\""), "Introspection must provide input type for arguments, but received: Query.")
+  refused(swapped("Query", "\"SCALAR\",\"name\":\"Float\"", "\"INPUT_OBJECT\",\"name\":\"SomeInputObject\""), "Introspection must provide output type for fields, but received: SomeInputObject.")
+  refused(swapped("SomeUnion", "\"OBJECT\",\"name\":\"Query\"", "\"INTERFACE\",\"name\":\"SomeInterface\""), "Expected SomeInterface to be a GraphQL Object type.")
+  refused(swapped("Query", "\"interfaces\":[]", "\"interfaces\":[{\"kind\":\"OBJECT\",\"name\":\"Query\",\"ofType\":null}]"), "Expected Query to be a GraphQL Interface type.")
+  refused(introspected(built("type Query { foo: [[[[[[[[[[String]]]]]]]]]] }")), "Decorated type deeper than introspection query.")
+  data = introspected(built(DUMMY))
+  data["__schema"].as_h.delete("directives")
+  client = read(data)
+  assert client.directives.empty?
+  data["__schema"].as_h.delete("queryType")
+  assert_eq "", read(data).query
+end
+
+# The introspection of `DUMMY` with the first *old* in the type *name* replaced.
+def swapped(name : String, old : String, new_text : String) : Any
+  data = introspected(built(DUMMY))
+  types = data["__schema"]["types"].as_a
+  i = 0
+  while i < types.size
+    if types[i]["name"].as_s == name
+      types[i] = JSON.parse(types[i].to_json.sub(old, new_text))
+    end
+    i += 1
+  end
+  data
+end
+
+test "sorted printing orders every name, numbers as numbers" do
+  schema = built("directive @z(b: Int, a: Int) on QUERY | FIELD directive @a on FIELD type T10 { a: Int } type T9 implements Z & A { b(y: Int, x: Int): Int a: Int } interface Z { a: Int } interface A { a: Int } union U = T9 | T10 enum E { B A } input I { b: Int a: Int } type Query { a: Int }")
+  assert_eq "directive @a on FIELD\n\ndirective @z(a: Int, b: Int) on FIELD | QUERY\n\ninterface A {\n  a: Int\n}\n\nenum E {\n  A\n  B\n}\n\ninput I {\n  a: Int\n  b: Int\n}\n\ntype Query {\n  a: Int\n}\n\ntype T9 implements A & Z {\n  a: Int\n  b(x: Int, y: Int): Int\n}\n\ntype T10 {\n  a: Int\n}\n\nunion U = T9 | T10\n\ninterface Z {\n  a: Int\n}", GraphqlIyi::Sdl.print(schema, true)
+end
+
+test "applied directives nothing defines are left out, so the text parses" do
+  schema = built("type Query { a: Int }")
+  schema.types["Query"].directives = parsed_directives("@cacheControl(maxAge: 60)")
+  assert_eq "type Query {\n  a: Int\n}", GraphqlIyi::Sdl.print(schema)
 end

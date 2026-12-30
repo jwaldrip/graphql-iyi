@@ -132,9 +132,26 @@ pub class DirectiveDef
   getter repeatable : Bool
   getter description : String?
   getter deprecated : String?
+  # Directives applied to the definition itself.
+  getter directives : Array(Directive)
 
-  def initialize(@name : String, @args : Array(InputValueDef), @locations : Array(String), @repeatable : Bool = false, @description : String? = nil, @deprecated : String? = nil)
+  def initialize(@name : String, @args : Array(InputValueDef), @locations : Array(String), @repeatable : Bool = false, @description : String? = nil, @deprecated : String? = nil, @directives : Array(Directive) = [] of Directive)
   end
+end
+
+# The scalars every schema has.
+pub def builtin_scalar?(name : String) : Bool
+  name == "Int" || name == "Float" || name == "String" || name == "Boolean" || name == "ID"
+end
+
+# The directives every schema has, defer and stream included.
+pub def builtin_directive?(name : String) : Bool
+  name == "skip" || name == "include" || name == "defer" || name == "stream" || name == "deprecated" || name == "specifiedBy" || name == "oneOf"
+end
+
+# The types introspection adds, which are the only names that may start with `__`.
+pub def introspection_type?(name : String) : Bool
+  name == "__Schema" || name == "__Type" || name == "__Field" || name == "__InputValue" || name == "__EnumValue" || name == "__Directive" || name == "__TypeKind" || name == "__DirectiveLocation"
 end
 
 # Trusted: built by one owner, frozen by `Engine.build` / `Sdl.build`, read by many.
@@ -146,13 +163,17 @@ pub class Schema
   property subscription : String?
   getter types : Hash(String, TypeDef)
   getter directives : Hash(String, DirectiveDef)
+  # Directives applied to the schema definition and its extensions.
+  property applied : Array(Directive)
 
   def initialize(@query : String, @mutation : String? = nil, @subscription : String? = nil)
     @types = {} of String => TypeDef
     @directives = {} of String => DirectiveDef
+    @applied = [] of Directive
   end
 
-  # The five scalars and the seven directives every schema has.
+  # The five scalars and the seven directives every schema has. A name already
+  # defined keeps its definition.
   def add_builtins : Nil
     ["Int", "Float", "String", "Boolean", "ID"].each do |n|
       @types[n] = TypeDef.new(TypeKind::Scalar, n) unless @types.has_key?(n)
@@ -164,13 +185,17 @@ pub class Schema
     flag = TypeRef.named("Boolean").non_null
     text = TypeRef.named("String")
     on_use = ["FIELD", "FRAGMENT_SPREAD", "INLINE_FRAGMENT"]
-    add_directive DirectiveDef.new("skip", [InputValueDef.new("if", flag)], on_use)
-    add_directive DirectiveDef.new("include", [InputValueDef.new("if", flag)], on_use)
-    add_directive DirectiveDef.new("defer", [InputValueDef.new("if", flag, yes[0]), InputValueDef.new("label", text)], ["FRAGMENT_SPREAD", "INLINE_FRAGMENT"])
-    add_directive DirectiveDef.new("stream", [InputValueDef.new("if", flag, yes[0]), InputValueDef.new("label", text), InputValueDef.new("initialCount", TypeRef.named("Int").non_null, zero[0])], ["FIELD"])
-    add_directive DirectiveDef.new("deprecated", [InputValueDef.new("reason", text.non_null, reason[0])], ["FIELD_DEFINITION", "ARGUMENT_DEFINITION", "INPUT_FIELD_DEFINITION", "ENUM_VALUE", "DIRECTIVE_DEFINITION"])
-    add_directive DirectiveDef.new("specifiedBy", [InputValueDef.new("url", text.non_null)], ["SCALAR"])
-    add_directive DirectiveDef.new("oneOf", [] of InputValueDef, ["INPUT_OBJECT"])
+    builtin DirectiveDef.new("skip", [InputValueDef.new("if", flag)], on_use)
+    builtin DirectiveDef.new("include", [InputValueDef.new("if", flag)], on_use)
+    builtin DirectiveDef.new("defer", [InputValueDef.new("if", flag, yes[0]), InputValueDef.new("label", text)], ["FRAGMENT_SPREAD", "INLINE_FRAGMENT"])
+    builtin DirectiveDef.new("stream", [InputValueDef.new("if", flag, yes[0]), InputValueDef.new("label", text), InputValueDef.new("initialCount", TypeRef.named("Int").non_null, zero[0])], ["FIELD"])
+    builtin DirectiveDef.new("deprecated", [InputValueDef.new("reason", text.non_null, reason[0])], ["FIELD_DEFINITION", "ARGUMENT_DEFINITION", "INPUT_FIELD_DEFINITION", "ENUM_VALUE", "DIRECTIVE_DEFINITION"])
+    builtin DirectiveDef.new("specifiedBy", [InputValueDef.new("url", text.non_null)], ["SCALAR"])
+    builtin DirectiveDef.new("oneOf", [] of InputValueDef, ["INPUT_OBJECT"])
+  end
+
+  private def builtin(d : DirectiveDef) : Nil
+    @directives[d.name] = d unless @directives.has_key?(d.name)
   end
 
   def add_directive(d : DirectiveDef) : Nil
