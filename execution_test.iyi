@@ -51,6 +51,12 @@ def schema_of(sdl : String) : Schema
       if q = d.query
         s.query = q
       end
+      if m = d.mutation
+        s.mutation = m
+      end
+      if sub = d.subscription
+        s.subscription = sub
+      end
     end
     nil
   end
