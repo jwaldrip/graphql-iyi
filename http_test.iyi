@@ -470,6 +470,10 @@ test "a deeply nested query from the network does not take the server down" do
     deep = "{ hello(name: " + "{a:" * 199 + "1" + "}" * 199 + ") }"
     assert_eq 200, post(url, query(deep)).status
     assert_eq 200, post(url, query("{a" * 5000)).status
+    # JSON nested past std/json's limit is not a request, in a body or a URL.
+    nest = "[" * 100000 + "]" * 100000
+    assert_eq 400, post(url, "{\"query\":\"{ hello }\",\"variables\":{\"a\":#{nest}}}").status
+    assert_eq 400, get(url, "query=%7Bhello%7D&variables=#{"%5B" * 3000}#{"%5D" * 3000}").status
     assert_eq %({"data":{"hello":"hello, x"}}), post(url, query("{ hello(name: \"x\") }")).body
   end
 end
