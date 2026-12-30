@@ -33,7 +33,10 @@ pub def upgrade(service : Service, request : ::Std::Http::Request, options : WSO
   raw = Raw.new
   # Not compressed: results mix secrets with text a caller chooses, and sizes would tell.
   answer = WebSocket.upgrade(request, protocols, deflate: false) do |socket|
-    Session.new(service, request, options, context, socket, raw).run
+    unless contained { Session.new(service, request, options, context, socket, raw).run }
+      socket.close(4500, "Internal server error")
+    end
+    nil
   end
   takeover = answer.takeover
   return answer if takeover.nil?
@@ -93,11 +96,12 @@ def object_member(h : Hash(String, Any), name : String) : Hash(String, Any) | Gr
   v.as_h? || GraphQLError.new("\"#{name}\" must be an object.", "BAD_REQUEST")
 end
 
-# Runs one operation; false when it panicked. The panic's text does not reach the caller.
-pub def contained(service : Service, request : Request, sink : Sink) : Bool
+# Runs the block in a task of its own; false when it panicked. A panic would otherwise take the
+# connection's other operations with it, and its text is not the caller's to read.
+pub def contained(&block : -> Nil) : Bool
   ran = group do |inner|
     inner.spawn(unit: :same) do
-      service.call(request, sink)
+      block.call
       true
     end.value
   end
@@ -320,7 +324,13 @@ class Session
   private def begin_op(g : IyiGroup, id : String, request : Request) : Nil
     op = Operation.new(id, request)
     @ops[id] = op
-    g.spawn(unit: :same) { perform(op) }
+    g.spawn(unit: :same) { watch(op) }
+    nil
+  end
+
+  private def watch(op : Operation) : Nil
+    return if contained { perform(op) }
+    emit(op, "error", errors_of([GraphQLError.new("Internal server error.", "INTERNAL_SERVER_ERROR")]), true)
     nil
   end
 
@@ -337,10 +347,7 @@ class Session
     request.incremental = @legacy ? Incremental::Off : @options.incremental
     encoder = Encoder.new(request.incremental)
     sink = BlockSink.new(->(payload : Payload) { deliver(op, encoder, payload) })
-    unless contained(@service, request, sink)
-      emit(op, "error", errors_of([GraphQLError.new("Internal server error.", "INTERNAL_SERVER_ERROR")]), true)
-      return
-    end
+    @service.call(request, sink)
     emit(op, "complete", nil, true)
     nil
   end

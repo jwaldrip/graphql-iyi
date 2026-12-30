@@ -40,7 +40,7 @@ def distinct(service : Service, request : Request, events : Events, heartbeat_ms
     end
     encoder = Encoder.new(request.incremental)
     sink = BlockSink.new(->(p : Payload) { events.payload(encoder, p, nil) })
-    unless contained(service, request, sink)
+    unless contained { service.call(request, sink) }
       events.payload(encoder, internal_error, nil)
     end
     events.send("", "complete", nil)
@@ -406,11 +406,14 @@ pub class Streams
     return if request.is_a?(GraphQLError)
     op = Operation.new(job.seq, request)
     live[job.id] = op
-    g.spawn(unit: :same) { perform(service, token, jobs, events, context, live, job, op) }
+    g.spawn(unit: :same) do
+      ran = contained { perform(service, jobs, events, context, job, op) }
+      finish(token, jobs, events, live, job.id, op, ran)
+    end
     nil
   end
 
-  private def perform(service : Service, token : String, jobs : Channel(Job), events : Events, context : Proc(::Std::Http::Request, Context), live : Hash(String, Operation), job : Job, op : Operation) : Nil
+  private def perform(service : Service, jobs : Channel(Job), events : Events, context : Proc(::Std::Http::Request, Context), job : Job, op : Operation) : Nil
     return unless op.live
     http = ::Std::Http::Request.new(job.method, job.path, job.query, headers_of(job.headers), job.body, remote_address: job.remote)
     request = op.request
@@ -420,16 +423,20 @@ pub class Streams
     return unless op.live
     encoder = Encoder.new(request.incremental)
     sink = BlockSink.new(->(p : Payload) { deliver(jobs, events, encoder, p, job.id, op) })
-    unless contained(service, request, sink)
-      deliver(jobs, events, encoder, internal_error, job.id, op)
-    end
+    service.call(request, sink)
+    nil
+  end
+
+  # An operation is over: its `complete`, unless it was stopped.
+  private def finish(token : String, jobs : Channel(Job), events : Events, live : Hash(String, Operation), id : String, op : Operation, ran : Bool) : Nil
     return unless op.live
+    deliver(jobs, events, Encoder.new(Incremental::V2), internal_error, id, op) unless ran
     # The id is free before the reader hears that it is.
-    forget(token, job.id, op.seq)
-    events.send(Any.new({"id" => Any.new(job.id)}).to_json, "complete", op)
+    forget(token, id, op.seq)
+    events.send(Any.new({"id" => Any.new(id)}).to_json, "complete", op)
     op.live = false
-    if (held = live[job.id]?) && held.object_id == op.object_id
-      live.delete(job.id)
+    if (held = live[id]?) && held.object_id == op.object_id
+      live.delete(id)
     end
     nil
   end
