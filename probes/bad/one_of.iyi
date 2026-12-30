@@ -1,0 +1,23 @@
+module bad/one_of
+
+# A OneOf input takes exactly one field, so none of them may be required.
+import graphql/dsl::*
+import graphql/execution::{ID}
+import graphql/engine
+
+class By
+  graphql_input one_of: true
+  field id : ID?
+  field name : String
+end
+
+class Query
+  graphql_type
+
+  @[Field]
+  def find(by : By) : String
+    by.name
+  end
+end
+
+GraphqlIyi::Engine.build(query: Query.new)

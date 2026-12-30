@@ -1,0 +1,32 @@
+module bad/raw_union
+
+# A union written as an iyi union instead of a `graphql_union` struct.
+import graphql/dsl::*
+import graphql/engine
+
+class User
+  graphql_type
+  field name : String = "ada"
+
+  def initialize
+  end
+end
+
+class Post
+  graphql_type
+  field title : String = "hello"
+
+  def initialize
+  end
+end
+
+class Query
+  graphql_type
+
+  @[Field]
+  def search(post : Bool) : User | Post
+    post ? Post.new : User.new
+  end
+end
+
+GraphqlIyi::Engine.build(query: Query.new)

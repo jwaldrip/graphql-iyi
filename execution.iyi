@@ -2,6 +2,9 @@ module execution
 
 pub import std/json
 import std/json::{Any}
+import std/list::{List}
+import std/time::{Time}
+import std/uuid::{UUID}
 import ast::*
 import wire::{GraphQLError, Location, Request, Payload, Sink, Incremental, PendingEntry, IncrementalEntry, CompletedEntry, Context}
 import schema::{Schema, TypeRef, FieldDef}
@@ -179,6 +182,29 @@ end
 
 pub trait ScalarType
   abstract def gql_output : Any | GraphQLError
+end
+
+# `Time` is the `DateTime` scalar, `UUID` the `UUID` scalar, on the way out.
+impl ScalarType for Time
+  def gql_output : ::Std::Json::Any | ::GraphqlIyi::Wire::GraphQLError
+    n = nanosecond
+    digits = if n == 0
+               0
+             elsif n % 1000000 == 0
+               3
+             elsif n % 1000 == 0
+               6
+             else
+               9
+             end
+    ::Std::Json::Any.new(to_rfc3339(digits))
+  end
+end
+
+impl ScalarType for UUID
+  def gql_output : ::Std::Json::Any | ::GraphqlIyi::Wire::GraphQLError
+    ::Std::Json::Any.new(to_s)
+  end
 end
 
 # Field access by type (GreenFairy's `authorize`). nil: allowed.
@@ -903,6 +929,25 @@ pub class Exec
 
   def complete(slot : Slot, picks : FieldGroup, v : Int32) : Nil
     slot.put(Any.new(v.to_i64))
+  end
+
+  # `Int64` is a decimal string on the wire: a JSON number would be read as a float.
+  def complete(slot : Slot, picks : FieldGroup, v : Int64) : Nil
+    slot.put(Any.new(v.to_s))
+  end
+
+  # The `JSON` scalar, written as it is.
+  def complete(slot : Slot, picks : FieldGroup, v : Any) : Nil
+    slot.put(v)
+  end
+
+  def complete(slot : Slot, picks : FieldGroup, v : List(T)) : Nil forall T
+    a = [] of T
+    v.each do |x|
+      a << x
+      nil
+    end
+    complete(slot, picks, a)
   end
 
   def complete(slot : Slot, picks : FieldGroup, v : Float64) : Nil

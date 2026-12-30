@@ -1,0 +1,1 @@
+says `implements: [Named]` and does not implement it: add `impl Named for User`
