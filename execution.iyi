@@ -739,7 +739,21 @@ pub class Exec
       return true
     end
     return false if @live == 0 || stopped?
-    s = @done.receive
+    return false unless take(@done.receive)
+    # Whatever else finished in the same turn goes into the same payload.
+    sleep(0)
+    while @live > 0
+      select
+      when s = @done.receive
+        break unless take(s)
+      else
+        break
+      end
+    end
+    true
+  end
+
+  private def take(s : Settles | ChannelClosed | Cancelled) : Bool
     case s
     when Settles
       @live -= 1 if s.last?
