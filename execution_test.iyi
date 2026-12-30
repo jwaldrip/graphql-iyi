@@ -14,6 +14,10 @@ import std/json::{JSON, Any}
 import std/file
 import std/time::{Time}
 import std/list::{List}
+import dsl::{graphql_type, authorize, Access}
+import engine
+import testing
+import pubsub::{PubSub}
 
 # ---- a schema from SDL -------------------------------------------------------
 
@@ -75,8 +79,15 @@ alias Item = Nil | Bool | Int32 | Float64 | String | Obj | GraphQLError | Array(
 class World
   getter schema : Schema
   getter refs : Hash(String, Any)
+  # `{"$gate": "name", "to": x}` waits until the case's `release` opens *name*.
+  getter gates : Hash(String, Channel(Nil))
 
   def initialize(@schema : Schema, @refs : Hash(String, Any))
+    @gates = {} of String => Channel(Nil)
+  end
+
+  def gate(name : String) : Channel(Nil)
+    @gates[name] ||= Channel(Nil).new
   end
 end
 
@@ -95,8 +106,15 @@ impl ObjectType for Obj
 
   def gql_resolve(call : Call) : Nil
     v = @data[call.name]?
+    world = @world
     if (h = marker(v, "$source")) && (items = h.as_a?)
-      call.complete(source_of(call, items, call.field.type.item, @world))
+      call.complete(source_of(call, items, call.field.type.item, world))
+    elsif (name = marker(v, "$gate")) && (h = marker(marker(v, "to"), "$source")) && (items = h.as_a?)
+      call.complete(late_source(call, world.gate(name.as_s? || ""), items, call.field.type.item, world))
+    elsif (h = marker(marker(v, "$later"), "$source")) && (items = h.as_a?)
+      gate = Channel(Nil).new
+      gate.close
+      call.complete(late_source(call, gate, items, call.field.type.item, world))
     elsif h = marker(v, "$forever")
       items = h.as_a? || [] of Any
       call.complete(endless(call, items, call.field.type.item, @world))
@@ -122,6 +140,32 @@ def value_of(call : Call, v : Any?, type : TypeRef, world : World) : Val
     end
     if m = h["$panic"]?
       raise(m.as_s? || "panic")
+    end
+    if m = h["$byKey"]?
+      key = call.path.last.as_s? || ""
+      return value_of(call, marker(m, key), type, world)
+    end
+    if m = h["$sized"]?
+      n = call.args[m.as_s? || ""]?
+      return "Pic of size: " + (n ? n.to_json : "none")
+    end
+    if m = h["$passed"]?
+      a = call.args[m.as_s? || ""]?
+      return "Passed: " + ((a ? a.as_s? : nil) || "null")
+    end
+    if m = h["$arg"]?
+      return value_of(call, call.args[m.as_s? || ""]?, type, world)
+    end
+    if h["$args"]?
+      return "{ " + call.args.keys.map { |k| k + ": " + call.args[k].to_json }.join(", ") + " }"
+    end
+    if m = h["$gate"]?
+      gate = world.gate(m.as_s? || "")
+      x = h["to"]?
+      return call.async do
+        gate.receive
+        value_of(call, x, type, world).as(Val)
+      end
     end
     if x = h["$later"]?
       ms = ((n = h["ms"]?) ? n.as_i? : nil) || 0_i64
@@ -179,13 +223,48 @@ def item_of(v : Any, type : TypeRef, world : World) : Item
   end
 end
 
-# A source already holding every item, closed. *item* is what a list of them
-# holds, or the field's own type for a subscription's events.
+# A source of *items*. *item* is what a list of them holds, or the field's own
+# type for a subscription's events. It closes after the last one, unless a
+# `{"$fail": "message"}` ends it with that error. With a `$gate` among them a
+# task feeds them as the gates open.
 def source_of(call : Call, items : Array(Any), item : TypeRef, world : World) : Source(Item)
   c = Channel(Item).new(items.size + 1)
-  items.each { |x| c.send(item_of(x, item, world)); nil }
-  c.close
-  Source(Item).new(c) { }
+  source = Source(Item).new(c) { }
+  if items.any? { |x| !marker(x, "$gate").nil? }
+    call.async do
+      feed(source, items, item, world)
+      0
+    end
+  else
+    feed(source, items, item, world)
+  end
+  source
+end
+
+# A source that is only there once *gate* opens.
+def late_source(call : Call, gate : Channel(Nil), items : Array(Any), item : TypeRef, world : World) : Later(Source(Item))
+  call.async do
+    gate.receive
+    source_of(call, items, item, world)
+  end
+end
+
+def feed(source : Source(Item), items : Array(Any), item : TypeRef, world : World) : Nil
+  items.each do |raw|
+    x = raw
+    if name = marker(x, "$gate")
+      world.gate(name.as_s? || "").receive
+      x = marker(raw, "to") || Any.new(nil)
+    end
+    if m = marker(x, "$fail")
+      source.fail(GraphQLError.new(m.as_s? || "error"))
+      return
+    end
+    source.channel.send(item_of(x, item, world)) unless marker(x, "$end")
+    nil
+  end
+  source.channel.close
+  nil
 end
 
 # A source that holds its items and then never ends.
@@ -219,7 +298,7 @@ def parsed(query : String) : Document
   doc
 end
 
-def execute(schema : Schema, query : String, root : Any?, incremental : Incremental, variables : Hash(String, Any) = {} of String => Any, name : String? = nil, context : Context? = nil, stop_after : Int32 = 0, refs : Hash(String, Any) = {} of String => Any) : Array(Payload)
+def execute(schema : Schema, query : String, root : Any?, incremental : Incremental, variables : Hash(String, Any) = {} of String => Any, name : String? = nil, context : Context? = nil, stop_after : Int32 = 0, refs : Hash(String, Any) = {} of String => Any, release : Array(Any) = [] of Any) : Array(Payload)
   doc = parsed(query)
   op = operation(doc, name)
   root_type = case op.kind
@@ -235,12 +314,17 @@ def execute(schema : Schema, query : String, root : Any?, incremental : Incremen
   coerced = Coercion.variables(schema, op, variables)
   raise "variables refused" if coerced.is_a?(Array(GraphQLError))
   run = Run.new
+  world = World.new(schema, refs)
   sink = BlockSink.new(->(p : Payload) {
+    # After the Nth payload, open the gates `release` names at N.
+    if names = release[run.payloads.size]?
+      (names.as_a? || [] of Any).each { |n| world.gate(n.as_s? || "").close; nil }
+    end
     run.payloads << p
     stop_after == 0 || run.payloads.size < stop_after
   })
   exec = Exec.new(schema, doc, request, coerced)
-  o = Obj.new(root_type, data, World.new(schema, refs))
+  o = Obj.new(root_type, data, world)
   op.kind.subscription? ? exec.subscribe(o, op, sink) : exec.run(o, op, sink)
   run.payloads
 end
@@ -382,7 +466,8 @@ def run_case(schema_text : String, refs : Hash(String, Any), c : Any) : String?
   if root && (name = marker(root, "$ref"))
     root = refs[name.as_s? || ""]?
   end
-  payloads = execute(schema, query, root, incremental, variables, text(h["operation"]?), refs: refs)
+  release = ((l = h["release"]?) ? l.as_a? : nil) || [] of Any
+  payloads = execute(schema, query, root, incremental, variables, text(h["operation"]?), refs: refs, release: release)
   subscription = operation(parsed(query), text(h["operation"]?)).kind.subscription?
   if bad = malformed(payloads, subscription)
     return bad + ": " + shown(payloads)
@@ -401,7 +486,7 @@ def run_case(schema_text : String, refs : Hash(String, Any), c : Any) : String?
   end
   # How async values are grouped into payloads depends on the order they
   # finish in, so those cases compare the response a client ends up with.
-  if (given = h["root"]?) && timed?(given.to_json)
+  if (given = h["root"]?) && release.empty? && timed?(given.to_json)
     return nil if matches?(fold(decoded(expected, incremental)), fold(decoded(actual, incremental)))
     return nil if incremental.legacy? && entries(expected) == entries(actual)
     return "folded from " + Any.new(actual).to_json
@@ -578,8 +663,8 @@ class Watch
 end
 
 RIG_SDL = "scalar Int64 scalar JSON " +
-          "type Query { ok: String boom: String lateBoom: String big: Int64 list: [Int!] any: JSON deep: JSON found: String lost: String slow: String xs: [String!] fed: [String!] rows: [[Query]] } " +
-          "type Mutation { ok: String } type Subscription { tick: String }"
+          "type Query { ok: String boom: String lateBoom: String big: Int64 list: [Int!] any: JSON deep: JSON found: String lost: String slow: String xs: [String!] fed: [String!] rows: [[Query]] grid: [[String]] } " +
+          "type Mutation { ok: String } type Subscription { tick: String heard: String }"
 
 def blow(text : String) : String
   raise text
@@ -600,6 +685,13 @@ def open_source(watch : Watch) : Source(String)
   Source(String).new(c) { watch.closed += 1 }
 end
 
+def closed_source(items : Array(String)) : Source(String)
+  c = Channel(String).new(items.size + 1)
+  items.each { |x| c.send(x); nil }
+  c.close
+  Source(String).new(c) { }
+end
+
 def deep_value(levels : Int32) : Any
   v = Any.new(1_i64)
   levels.times do
@@ -614,8 +706,9 @@ class Rig
   getter feed : Channel(String)
   getter found : Loader(String, String)
   getter lost : Loader(String, String)
+  getter bus : PubSub(String)
 
-  def initialize(@type : String = "Query", @watch : Watch = Watch.new)
+  def initialize(@type : String = "Query", @watch : Watch = Watch.new, @bus : PubSub(String) = PubSub(String).new)
     @feed = Channel(String).new(4)
     @found = Loader(String, String).new { |keys| keys.to_h { |k| {k, "value of " + k} } }
     @lost = Loader(String, String).new { |keys| GraphQLError.new("no such user", "NOT_FOUND") }
@@ -642,7 +735,9 @@ impl ObjectType for Rig
     when "slow"     then call.complete(call.async { never(watch) })
     when "xs"       then call.complete(open_source(watch))
     when "tick"     then call.complete(open_source(watch))
+    when "heard"    then call.complete(@bus.subscribe("t"))
     when "fed"      then call.complete(Source(String).new(@feed) { watch.closed += 1 })
+    when "grid"     then call.complete([closed_source(["apple", "apple"]), closed_source(["banana"])])
     when "rows"     then call.complete([[self]])
     else                 call.complete(nil)
     end
@@ -832,6 +927,162 @@ test "cancel stops the operation" do
   assert_eq drive(Rig.new("Subscription", watch), subscription).size, 1
   assert_eq watch.closed, 2
   assert !watch.ran
+end
+
+test "two subscribers each hear an event, and a cancelled one hears no more" do
+  bus = PubSub(String).new
+  watch = Watch.new
+  first = request_of("subscription { heard }")
+  second = request_of("subscription { heard }")
+  got = [] of String
+  group do |g|
+    g.spawn do
+      got << shown(drive(Rig.new("Subscription", watch, bus), first))
+    end
+    g.spawn do
+      got << shown(drive(Rig.new("Subscription", watch, bus), second))
+    end
+    sleep(20)
+    assert_eq bus.publish("t", "news"), 2
+    sleep(20)
+    first.cancel.cancel
+    second.cancel.cancel
+  end
+  assert_eq got, [%([{"data":{"heard":"news"}}]), %([{"data":{"heard":"news"}}])]
+  assert_eq bus.subscribers("t"), 0
+  assert_eq bus.publish("t", "more"), 0
+end
+
+test "a stream that cannot start closes its source" do
+  watch = Watch.new
+  got = shown(drive(Rig.new(watch: watch), request_of("{ xs @stream(initialCount: -1) }")))
+  assert got.includes?("initialCount must be a positive integer")
+  assert_eq watch.closed, 1
+end
+
+test "a custom scalar literal is coerced for each field invocation" do
+  schema = schema_of("scalar Counted type Item { value(n: Counted): Int } type Query { item: Item }")
+  calls = [] of Int32
+  schema.types["Counted"].check = ->(v : Any) do
+    calls << 1
+    Any.new(calls.size.to_i64).as(Any | GraphQLError)
+  end
+  root = JSON.parse(%({"item":{"value":{"$arg":"n"}}}))
+  got = execute(schema, "{ left: item { ...Value } right: item { ...Value } } fragment Value on Item { value(n: 1) }", root, Incremental::Off)
+  assert_eq shown(got), %([{"data":{"left":{"value":1},"right":{"value":2}}}])
+end
+
+test "a deferred resolver runs only after the payload before it has left" do
+  watch = Watch.new
+  spy = Spy.new(watch)
+  spy.react = ->(p : Payload) {
+    watch.seen << "payload"
+    nil
+  }
+  drive(Rig.new(watch: watch), request_of("{ ok ... @defer { found } }", spy))
+  assert_eq watch.seen, ["Query.ok", "payload", "Query.found", "payload"]
+end
+
+# graphql-js "Can stream multi-dimensional lists from async iterable".
+test "a streamed list of rows that are themselves sources" do
+  payloads = drive(Rig.new, request_of("{ grid @stream(initialCount: 1) }"))
+  assert_eq malformed(payloads, false), nil
+  assert_eq fold(payloads).to_json, %({"data":{"grid":[["apple","apple"],["banana"]]}})
+end
+
+# ---- through the engine ----------------------------------------------------
+
+class GateCtx
+  getter admin : Bool
+
+  def initialize(@admin : Bool)
+  end
+end
+
+impl Context for GateCtx
+end
+
+class GatedQuery
+  graphql_type "Query"
+  authorize GateCtx do |ctx, query|
+    ctx.admin ? Access.all : Access.only("open")
+  end
+
+  @[GraphqlIyi::Dsl::Field]
+  def open : String
+    "yes"
+  end
+
+  @[GraphqlIyi::Dsl::Field]
+  def secret : String?
+    "no"
+  end
+end
+
+class Ticker
+  graphql_type "Subscription"
+
+  @[GraphqlIyi::Dsl::Field]
+  def tick(from : Int32? = nil) : String
+    "t"
+  end
+end
+
+# The error texts of one request, without running it through HTTP.
+def texts(service : GraphqlIyi::Wire::Service, request : Request) : String
+  got = [] of String
+  GraphqlIyi::Wire.stream(service, request) do |p|
+    p.errors.each { |e| got << e.text; nil }
+    true
+  end
+  got.join("; ")
+end
+
+test "an operation is chosen by name, and every way of failing to is told" do
+  e = Engine.build(query: GatedQuery.new)
+  two = "query A { open } query B { open }"
+  assert_eq "", texts(e, Request.new(two, operation_name: "B", context: GateCtx.new(true)))
+  assert_eq "Must provide operation name if query contains multiple operations.", texts(e, Request.new(two, context: GateCtx.new(true)))
+  assert_eq "Unknown operation named \"C\".", texts(e, Request.new(two, operation_name: "C", context: GateCtx.new(true)))
+  assert_eq "Unknown operation named \"\".", texts(e, Request.new(two, operation_name: "", context: GateCtx.new(true)))
+  # A document of fragments alone never gets this far: validation refuses it. One
+  # with nothing in it, registered as a persisted document is, does.
+  assert_eq "Fragment \"F\" is never used.", texts(e, Request.new("fragment F on Query { open }", context: GateCtx.new(true)))
+  e.remember("empty", Document.new([] of Definition))
+  assert_eq "Must provide an operation.", texts(e, Request.new("empty", context: GateCtx.new(true)))
+  # Validation answers for a root the schema does not have before the engine can.
+  assert_eq "The mutation operation is not supported by the schema.", texts(e, Request.new("mutation { open }", context: GateCtx.new(true)))
+  assert_eq "The subscription operation is not supported by the schema.", texts(e, Request.new("subscription { open }", context: GateCtx.new(true)))
+end
+
+test "a subscription with variables of the wrong type answers errors only" do
+  e = Engine.build(query: GatedQuery.new, subscription: Ticker.new)
+  got = [] of Payload
+  request = Request.new("subscription ($from: Int) { tick(from: $from) }", {"from" => Any.new("meow")}, context: GateCtx.new(true))
+  GraphqlIyi::Wire.stream(e, request) do |p|
+    got << p
+    true
+  end
+  assert_eq got.size, 1
+  assert !got[0].has_data
+  assert got[0].errors[0].text.includes?("Int cannot represent non-integer value: \"meow\"")
+end
+
+# graphql-js "subscribe function returns errors with @defer" and "... @stream":
+# validation refuses them here before anything subscribes.
+test "a subscription with @defer or @stream is refused" do
+  e = Engine.build(query: GatedQuery.new, subscription: Ticker.new)
+  assert_eq "Defer directive not supported on subscription operations. Disable `@defer` by setting the `if` argument to `false`.", texts(e, Request.new("subscription { ... on Subscription { ... @defer { tick } } }", context: GateCtx.new(true))).split("; ").last
+  assert texts(e, Request.new("subscription { tick @stream }", context: GateCtx.new(true))).includes?("Stream directive not supported on subscription operations.")
+end
+
+test "a root authorize does not cover introspection" do
+  e = Engine.build(query: GatedQuery.new)
+  asked = Testing.run(e, "{ __typename __schema { queryType { name } } __type(name: \"Query\") { name } open secret }", context: GateCtx.new(false))
+  assert_eq asked.errors.size, 1
+  assert_eq asked.errors[0].code, "FORBIDDEN"
+  got = asked.payloads[0].to_any.to_json
+  assert got.includes?(%("__schema":{"queryType":{"name":"Query"}},"__type":{"name":"Query"},"open":"yes","secret":null))
 end
 
 test "@defer in a mutation answers and ends" do

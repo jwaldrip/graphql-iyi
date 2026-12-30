@@ -34,9 +34,7 @@ batches []
 ## defer in stream
 {"data":{"person":{"friends":[{"id":2}]}},"pending":[{"id":"0","path":["person","friends",0],"label":"d"},{"id":"1","path":["person","friends"]}],"hasNext":true}
 {"pending":[{"id":"2","path":["person","friends",1],"label":"d"},{"id":"3","path":["person","friends",2],"label":"d"}],"incremental":[{"id":"1","items":[{"id":3},{"id":4}]}],"completed":[{"id":"1"}],"hasNext":true}
-{"incremental":[{"id":"0","data":{"slow":"slow2"}}],"completed":[{"id":"0"}],"hasNext":true}
-{"incremental":[{"id":"2","data":{"slow":"slow3"}}],"completed":[{"id":"2"}],"hasNext":true}
-{"incremental":[{"id":"3","data":{"slow":"slow4"}}],"completed":[{"id":"3"}],"hasNext":false}
+{"incremental":[{"id":"0","data":{"slow":"slow2"}},{"id":"2","data":{"slow":"slow3"}},{"id":"3","data":{"slow":"slow4"}}],"completed":[{"id":"0"},{"id":"2"},{"id":"3"}],"hasNext":false}
 batches []
 ## defer nulled parent
 {"errors":[{"message":"boom","locations":[{"line":0,"column":0}],"path":["person","bad"]}],"data":{"person":null}}

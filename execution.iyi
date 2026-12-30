@@ -166,11 +166,23 @@ end
 # Values over time: a subscription's events, or a list that arrives in pieces.
 pub class Source(T)
   getter channel : Channel(T)
+  # Why it ended, when it did not simply run out.
+  getter failure : GraphQLError?
   @closed : Bool
 
   def initialize(@channel : Channel(T), &on_close : -> Nil)
     @on_close = on_close
     @closed = false
+    @failure = nil
+  end
+
+  # The producer's way to end it with an error: what is already in the channel
+  # is still read, then the field, stream or subscription reports *error*. Call
+  # this in place of closing the channel.
+  def fail(error : GraphQLError) : Nil
+    return if @closed
+    @failure = error
+    @channel.close
   end
 
   def next : T | Finished
@@ -442,8 +454,10 @@ pub class Work
     @start = nil
   end
 
+  # A failed one has nothing left to wait for: what is still running under it is
+  # thrown away.
   def done? : Bool
-    @started && @open == 0
+    @started && (@open == 0 || @failed)
   end
 
   def result : Any
@@ -482,7 +496,7 @@ pub class Fragment
 
   # Whether the next payload has something to say of it.
   def ready? : Bool
-    return @works.all? { |w| w.done? } unless @stream
+    return @works.any? { |w| w.failed } || @works.all? { |w| w.done? } unless @stream
     w = @works.first?
     w ? w.done? : @ended
   end
@@ -603,8 +617,10 @@ end
 class Feed
   getter pull : Proc(Proc(Exec, Slot, Nil)?)
   getter close : Proc(Nil)
+  # What the source ended with, once `pull` has answered nil.
+  getter failure : Proc(GraphQLError?)
 
-  def initialize(@pull : Proc(Proc(Exec, Slot, Nil)?), @close : Proc(Nil))
+  def initialize(@pull : Proc(Proc(Exec, Slot, Nil)?), @close : Proc(Nil), @failure : Proc(GraphQLError?))
   end
 end
 
@@ -723,7 +739,21 @@ pub class Exec
       return true
     end
     return false if @live == 0 || stopped?
-    s = @done.receive
+    return false unless take(@done.receive)
+    # Whatever else finished in the same turn goes into the same payload.
+    sleep(0)
+    while @live > 0
+      select
+      when s = @done.receive
+        break unless take(s)
+      else
+        break
+      end
+    end
+    true
+  end
+
+  private def take(s : Settles | ChannelClosed | Cancelled) : Bool
     case s
     when Settles
       @live -= 1 if s.last?
@@ -756,7 +786,7 @@ pub class Exec
   # One thing less to wait for in *w*.
   private def release(w : Work) : Nil
     w.open -= 1
-    w.done_at = (@clock += 1) if w.open == 0
+    w.done_at = (@clock += 1) if w.open == 0 && !w.failed
   end
 
   # --- the stack ---
@@ -910,7 +940,7 @@ pub class Exec
   # Runs until nothing of *work* is left to do.
   private def finish(work : Work) : Nil
     drain
-    while work.open > 0 && !stopped?
+    while work.open > 0 && !work.failed && !stopped?
       break if !step && give_up == 0
       drain
     end
@@ -1033,7 +1063,7 @@ pub class Exec
       f.announced = true
       f.id = @ids.to_s
       @ids += 1
-      p.pending << PendingEntry.new(f.id, f.path, f.label, f.start)
+      p.pending << PendingEntry.new(f.id, f.path, f.label, f.start, f.stream)
       f.works.dup.each { |w| start(w) }
     end
   end
@@ -1416,13 +1446,16 @@ pub class Exec
 
   private def resolve(v : ObjectType, type : String, call : Call) : Nil
     name = call.name
+    # Introspection is not a field of the root: its `authorize` does not apply.
+    if (name == "__schema" || name == "__type") && (meta = @meta)
+      meta.gql_resolve(call)
+      return
+    end
     if v.is_a?(Guarded) && (no = v.gql_guard(call))
       fail(call.slot, call.picks, no)
       return
     end
-    if (name == "__schema" || name == "__type") && (meta = @meta)
-      meta.gql_resolve(call)
-    elsif !@added.empty? && (more = @added[type + "." + name]?)
+    if !@added.empty? && (more = @added[type + "." + name]?)
       more.call(v, call)
     else
       v.gql_resolve(call)
@@ -1487,7 +1520,8 @@ pub class Exec
     return if slot.dead? || slot.work.failed
     locs = picks.details.map { |d| Location.new(d.node.loc.line, d.node.loc.column) }
     err = e.is_a?(GraphQLError) ? e : GraphQLError.new(e.message)
-    err = sealed(err.at(slot.path, locs))
+    # One that says where it is (a bad argument at its literal) keeps that.
+    err = sealed(err.at(slot.path, err.locations.empty? ? locs : err.locations))
     slot.error = err
     slot.work.errors << err
     null(slot)
@@ -1501,10 +1535,32 @@ pub class Exec
       s = p
     end
     s.nulled = true unless s.boundary && !s.parent.nil?
-    s.work.failed = true if s.boundary
+    if s.boundary
+      s.work.done_at = (@clock += 1) unless s.work.failed
+      s.work.failed = true
+    end
     s.put(Any.new(nil))
+    # What was still waited for under a place that is gone is not waited for.
+    abandon_waiting if s.object_id != slot.object_id || s.boundary
     # A source feeding a place that is gone would hold the response forever.
     @consumers.each { |c| c.close.call if c.slot.dead? || c.slot.work.failed }
+  end
+
+  private def abandon_waiting : Nil
+    waiting = @waiting
+    @waiting = [] of Waiting
+    waiting.each do |w|
+      next if w.done
+      unless w.slot.dead? || w.slot.work.failed
+        @waiting << w
+        next
+      end
+      w.done = true
+      if a = w.after
+        report(a)
+      end
+      release(w.slot.work)
+    end
   end
 
   private def leaf(slot : Slot, v : Any) : Nil
@@ -1744,7 +1800,8 @@ pub class Exec
     if stream
       open_stream(slot, picks, v, close, stream[0], stream[1])
     else
-      complete(slot, picks, async { collect_all(v) })
+      strict = slot.type.item.non_null?
+      complete(slot, picks, async { collect_all(v, strict) })
     end
   end
 
@@ -1752,15 +1809,18 @@ pub class Exec
     -> { v.close }
   end
 
-  private def collect_all(v : Source(T)) : Array(T) forall T
+  # *strict*: the items may not be null, so a null or an error ends the reading:
+  # the list it would be part of is already lost.
+  private def collect_all(v : Source(T), strict : Bool) : Array(T) | GraphQLError forall T
     all = [] of T
     while true
       x = v.next
       break if x.is_a?(Finished)
       all << x
+      break if strict && (x.is_a?(GraphQLError) || x.nil?)
     end
     v.close
-    all
+    v.failure || all
   end
 
   private def open_stream(slot : Slot, picks : FieldGroup, v : Source(T), close : Proc(Nil), want : Int32, label : String?) : Nil forall T
@@ -1784,7 +1844,7 @@ pub class Exec
       r = group do |inner|
         inner.spawn(unit: :same) { pump(s, v, done) }.value
       end
-      done.send(ending(s, r.is_a?(Panicked) ? crashed(r.message) : nil))
+      done.send(ending(s, r.is_a?(Panicked) ? crashed(r.message) : v.failure))
       nil
     end
   end
@@ -1844,16 +1904,24 @@ pub class Exec
       w.started = true
       w.open = 0
       w.failed = true
-      w.errors << sealed(failure.at(s.slot.path, [] of Location))
+      w.errors << sealed(failure.at(s.slot.path, locations_of(s.picks)))
       s.fragment.works << w
     end
+  end
+
+  private def locations_of(picks : FieldGroup) : Array(Location)
+    picks.details.map { |d| Location.new(d.node.loc.line, d.node.loc.column) }
   end
 
   # A subscription's source, held for `events` to read.
   private def feed(v : Source(T), picks : FieldGroup) : Nil forall T
     close = closer(v)
     @consumers << Consumer.new(Slot.new(nil, "data", TypeRef.named("Boolean"), Work.new), close)
-    @feed = Feed.new(puller(v, picks), close)
+    @feed = Feed.new(puller(v, picks), close, failure_of(v))
+  end
+
+  private def failure_of(v : Source(T)) : Proc(GraphQLError?) forall T
+    -> { v.failure }
   end
 
   private def puller(v : Source(T), picks : FieldGroup) : Proc(Proc(Exec, Slot, Nil)?) forall T
@@ -1908,7 +1976,12 @@ pub class Exec
         @stopped = true
       end
     end
-    !stopped?
+    return false if stopped?
+    # A source that failed ends the response with its error.
+    if failure = feed.failure.call
+      return emit(sink, Payload.new(errors: [sealed(failure.at([Any.new(key)], locations))]))
+    end
+    true
   end
 
   def complete(slot : Slot, picks : FieldGroup, v : Later(T)) : Nil forall T

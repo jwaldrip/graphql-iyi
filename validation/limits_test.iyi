@@ -162,6 +162,28 @@ test "introspection switched off refuses __schema and __type but never __typenam
   passes(off, "{ __typename node { __typename } }")
 end
 
+# The shape of the standard introspection query at its deepest: *depth* fields
+# from `__schema` down to a `name`.
+def introspect(depth : Int32) : String
+  "{ __schema { types { fields { type " + "{ ofType " * (depth - 5) + "{ name }" + " }" * (depth - 5) + " } } } }"
+end
+
+test "introspection may go 32 deep under a smaller max_depth, and no deeper" do
+  twelve = Limits.new(max_depth: 12)
+  e = Engine.build(query: Query.new, limits: twelve)
+  asked = ->(query : String) do
+    Testing.run(e, query, context: Ran.new).errors.map { |x| x.text }.join("; ")
+  end
+  assert_eq "", asked.call(introspect(15))
+  assert_eq "", asked.call(introspect(32))
+  assert_eq "Operation is 33 fields deep in introspection, over the limit of 32.", asked.call(introspect(33))
+  assert_eq "", asked.call("{ __type(name: \"Node\") { fields { type { ofType { ofType { ofType { ofType { ofType { ofType { ofType { ofType { ofType { ofType { ofType { name } } } } } } } } } } } } } } }")
+  # The data beside it is still held to max_depth.
+  deep = "{ __schema { queryType { name } } node " + "{ child " * 12 + "{ id }" + " }" * 12 + " }"
+  assert_eq "Operation is 14 fields deep, over the max_depth limit of 12.", asked.call(deep)
+  assert_eq "Operation is 34 fields deep in introspection, over the limit of 32.", asked.call("{ __typename ... on Query " + introspect(34) + " }")
+end
+
 # ---- fragments, built by hand so that only the limits are under test ---------
 
 def plain(name : String) : GraphqlIyi::Ast::Field
