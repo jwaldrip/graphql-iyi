@@ -29,14 +29,6 @@ class Query
       "late"
     end
   end
-
-  @[Field]
-  def slower(info : Call) : Later(String)
-    info.async do
-      sleep(1000)
-      "later"
-    end
-  end
 end
 
 class Subscription
