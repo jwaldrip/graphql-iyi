@@ -11,7 +11,8 @@ Changed from graphql-js:
   in the grammar.
 - Directives are listed in this library's order, with `@defer` and `@stream`.
 - "fails as expected on the __type root field without an arg" expects the
-  executor's error. graphql-js reports it from a validation rule.
+  executor's error, without its wording. graphql-js reports it from a
+  validation rule, whose message the validation tests hold.
 
 Not ported:
 

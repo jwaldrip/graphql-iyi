@@ -105,7 +105,7 @@
     "schema": "type Query { someField: String }",
     "query": "{\n  __type {\n    name\n  }\n}",
     "data": {"__type": null},
-    "errors": [{"message": "Argument \"name\" of required type \"String!\" was not provided.", "locations": [{"line": 2, "column": 3}], "path": ["__type"], "extensions": {"code": "BAD_USER_INPUT"}}]
+    "errors": [{"locations": [{"line": 2, "column": 3}], "path": ["__type"], "extensions": {"code": "BAD_USER_INPUT"}}]
   },
   {
     "name": "exposes descriptions",

@@ -49,6 +49,19 @@ impl Sink for Collect
   end
 end
 
+# Errors as a case states them: by place and code, since their wording belongs
+# to coercion and validation.
+def unworded(errors : Any) : Any
+  Any.new(errors.as_a.map do |e|
+    r = {} of String => Any
+    e.as_h.each do |k, v|
+      r[k] = v unless k == "message"
+      nil
+    end
+    Any.new(r)
+  end)
+end
+
 # The `data` and `errors` of one query against a schema written in SDL.
 def ask(sdl : String, query : String) : Any
   schema = Sdl.parse(sdl)
@@ -90,7 +103,7 @@ test "graphql-js introspection cases" do
     assert_eq name + " " + canonical(c["data"]), name + " " + canonical(got["data"])
     want = c.as_h["errors"]?
     errors = got.as_h["errors"]?
-    assert_eq name + " " + (want ? canonical(want) : "no errors"), name + " " + (errors ? canonical(errors) : "no errors")
+    assert_eq name + " " + (want ? canonical(want) : "no errors"), name + " " + (errors ? canonical(unworded(errors)) : "no errors")
     nil
   end
 end
