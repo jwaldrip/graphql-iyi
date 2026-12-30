@@ -305,3 +305,26 @@ test "two types with one name stop the build" do
     Engine.build(query: UsesBuiltin.new)
   end
 end
+
+# Every field's branch is in one resolver method.
+class Paged
+  graphql_type
+
+  def initialize
+  end
+
+  @[Field]
+  def one(limit : Int32 = 1) : Int32
+    limit
+  end
+
+  @[Field]
+  def two(limit : String = "two") : String
+    limit
+  end
+end
+
+test "two fields may take a defaulted argument of one name" do
+  e = Engine.build(query: Paged.new)
+  assert_eq %({"data":{"one":1,"two":"two","given":"9"}}), Testing.run(e, %({ one two given: two(limit: "9") })).json
+end

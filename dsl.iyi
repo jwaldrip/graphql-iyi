@@ -647,7 +647,7 @@ pub macro graphql_object_for(type, name, implements = nil, description = nil, ad
     def gql_resolve(call : ::GraphqlIyi::Execution::Call) : Nil
       \{% begin %}
       case call.name
-      \{% for m in @type.methods %}
+      \{% for m, mi in @type.methods %}
         \{% if ann = m.annotation(::GraphqlIyi::Dsl::Field) %}
       when \{{ ann[:name] || m.name.stringify.camelcase(lower: true) }}
           # The checks come first, so a type GraphQL cannot take is refused by name.
@@ -671,8 +671,9 @@ pub macro graphql_object_for(type, name, implements = nil, description = nil, ad
             \{% elsif a.default_value.is_a?(Nop) %}
         \{{ a.name }}_ = ::GraphqlIyi::Dsl::Coerce.to(\{{ a.restriction }}, gql_args_[\{{ a.name.stringify.camelcase(lower: true) }}]?)
             \{% else %}
-        \{{ a.name }}_default_ : \{{ a.restriction }} = \{{ a.default_value }}
-        \{{ a.name }}_ = gql_args_.has_key?(\{{ a.name.stringify.camelcase(lower: true) }}) ? ::GraphqlIyi::Dsl::Coerce.to(\{{ a.restriction }}, gql_args_[\{{ a.name.stringify.camelcase(lower: true) }}]?) : \{{ a.name }}_default_
+        # Every field's branch shares this method, so each default has a name of its own.
+        gql_default\{{ mi }}_\{{ a.name }}_ : \{{ a.restriction }} = \{{ a.default_value }}
+        \{{ a.name }}_ = gql_args_.has_key?(\{{ a.name.stringify.camelcase(lower: true) }}) ? ::GraphqlIyi::Dsl::Coerce.to(\{{ a.restriction }}, gql_args_[\{{ a.name.stringify.camelcase(lower: true) }}]?) : gql_default\{{ mi }}_\{{ a.name }}_
             \{% end %}
             \{% if a.name != "info" %}
         if \{{ a.name }}_.is_a?(::Error)
