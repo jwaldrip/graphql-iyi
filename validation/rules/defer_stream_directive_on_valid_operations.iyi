@@ -1,0 +1,120 @@
+module validation/rules/defer_stream_directive_on_valid_operations
+
+import std/set
+import ast::*
+import validation/rules/walk::{Rule}
+import validation/rules/context::{Checker}
+
+# A subscription does not `@defer` or `@stream` unless `if` can be false, or
+# the selection can be skipped.
+
+# A selection set still being walked, and the spread that led into it.
+class Within
+  getter selections : Array(Selection)
+  getter spread : Loc?
+  property index : Int32
+
+  def initialize(@selections : Array(Selection), @spread : Loc?)
+    @index = 0
+  end
+end
+
+pub class DeferStreamDirectiveOnValidOperationsRule
+  def initialize(@ctx : Checker)
+    # Fragments already found clean, for the operations after.
+    @checked = Set(String).new
+  end
+
+  def check(node : OperationDefinition) : Nil
+    visited = Set(String).new
+    names = [] of String
+    open = [Within.new(node.selections, nil)]
+    clean = true
+    while !open.empty? && !@ctx.report.aborted
+      top = open[open.size - 1]
+      if top.index >= top.selections.size
+        open.pop
+        next
+      end
+      s = top.selections[top.index]
+      top.index += 1
+      next if skippable?(s.directives)
+      s.directives.each do |d|
+        if d.name == "defer" && !can_be_false?(d)
+          clean = false
+          @ctx.report.error("Defer directive not supported on subscription operations. Disable `@defer` by setting the `if` argument to `false`.", with_spreads(d.loc, open))
+        elsif d.name == "stream" && !can_be_false?(d)
+          clean = false
+          @ctx.report.error("Stream directive not supported on subscription operations. Disable `@stream` by setting the `if` argument to `false`.", with_spreads(d.loc, open))
+        end
+        nil
+      end
+      case s
+      when FragmentSpread
+        next if visited.includes?(s.name) || @checked.includes?(s.name)
+        visited << s.name
+        names << s.name
+        if d = @ctx.fragment(s.name)
+          open << Within.new(d.selections, s.loc)
+        end
+      when Field
+        open << Within.new(s.selections, nil) unless s.selections.empty?
+      when InlineFragment
+        open << Within.new(s.selections, nil)
+      end
+    end
+    return nil unless clean
+    names.each do |n|
+      @checked << n
+      nil
+    end
+    nil
+  end
+
+  # The directive, then the spreads that lead to it, the nearest first.
+  private def with_spreads(at : Loc, open : Array(Within)) : Array(Loc)
+    locs = [at]
+    i = open.size - 1
+    while i >= 0
+      if spread = open[i].spread
+        locs << spread
+      end
+      i -= 1
+    end
+    locs
+  end
+
+  private def condition(directive : Directive) : Value?
+    found = directive.arguments.find { |a| a.name == "if" }
+    found ? found.value : nil
+  end
+
+  private def can_be_false?(directive : Directive) : Bool
+    v = condition(directive)
+    return false unless v
+    return !v.value if v.is_a?(BooleanValue)
+    v.is_a?(Variable)
+  end
+
+  private def skippable?(directives : Array(Directive)) : Bool
+    skip = directives.find { |d| d.name == "skip" }
+    if skip
+      v = condition(skip)
+      return true unless v.is_a?(BooleanValue) && !v.value
+    end
+    include_given = directives.find { |d| d.name == "include" }
+    if include_given
+      v = condition(include_given)
+      return false unless v
+      return true unless v.is_a?(BooleanValue) && v.value
+    end
+    false
+  end
+end
+
+impl Rule for DeferStreamDirectiveOnValidOperationsRule
+  def enter_operation(node : OperationDefinition) : Nil
+    check(node) if node.kind.subscription?
+    nil
+  end
+end

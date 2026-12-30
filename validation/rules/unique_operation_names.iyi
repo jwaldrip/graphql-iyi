@@ -1,0 +1,25 @@
+module validation/rules/unique_operation_names
+
+import ast::*
+import validation/rules/walk::{Rule}
+import validation/rules/context::{Checker}
+
+# No two operations share a name.
+pub class UniqueOperationNamesRule
+  def initialize(@ctx : Checker)
+    @known = {} of String => Loc
+  end
+end
+
+impl Rule for UniqueOperationNamesRule
+  def enter_operation(node : OperationDefinition) : Nil
+    name = node.name
+    return nil unless name
+    if first = @known[name]?
+      @ctx.report.error("There can be only one operation named \"#{name}\".", [first, node.name_loc])
+    else
+      @known[name] = node.name_loc
+    end
+    nil
+  end
+end

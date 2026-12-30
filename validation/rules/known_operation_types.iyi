@@ -1,0 +1,19 @@
+module validation/rules/known_operation_types
+
+import ast::*
+import validation/rules/walk::{Rule, operation_location}
+import validation/rules/context::{Checker}
+
+# The schema has a root type for the kind of operation.
+pub class KnownOperationTypesRule
+  def initialize(@ctx : Checker)
+  end
+end
+
+impl Rule for KnownOperationTypesRule
+  def enter_operation(node : OperationDefinition) : Nil
+    name = @ctx.types.root_name(node.kind)
+    return nil if name && @ctx.schema.type?(name)
+    @ctx.report.error("The #{operation_location(node.kind).downcase} operation is not supported by the schema.", [node.loc])
+  end
+end

@@ -3,8 +3,52 @@ module validation/rules
 import ast::{Document}
 import wire::{GraphQLError}
 import schema::{Schema}
+import validation/rules/walk::{Rule}
+import validation/rules/context::{Checker}
+import validation/rules/executable_definitions::{ExecutableDefinitionsRule}
+import validation/rules/known_operation_types::{KnownOperationTypesRule}
+import validation/rules/unique_operation_names::{UniqueOperationNamesRule}
+import validation/rules/lone_anonymous_operation::{LoneAnonymousOperationRule}
+import validation/rules/single_field_subscriptions::{SingleFieldSubscriptionsRule}
+import validation/rules/known_type_names::{KnownTypeNamesRule}
+import validation/rules/fragments_on_composite_types::{FragmentsOnCompositeTypesRule}
+import validation/rules/variables_are_input_types::{VariablesAreInputTypesRule}
+import validation/rules/scalar_leafs::{ScalarLeafsRule}
+import validation/rules/fields_on_correct_type::{FieldsOnCorrectTypeRule}
+import validation/rules/unique_fragment_names::{UniqueFragmentNamesRule}
+import validation/rules/known_fragment_names::{KnownFragmentNamesRule}
+import validation/rules/no_unused_fragments::{NoUnusedFragmentsRule}
+import validation/rules/possible_fragment_spreads::{PossibleFragmentSpreadsRule}
+import validation/rules/no_fragment_cycles::{NoFragmentCyclesRule}
+import validation/rules/unique_variable_names::{UniqueVariableNamesRule}
+import validation/rules/no_undefined_variables::{NoUndefinedVariablesRule}
+import validation/rules/no_unused_variables::{NoUnusedVariablesRule}
+import validation/rules/known_directives::{KnownDirectivesRule}
+import validation/rules/unique_directives_per_location::{UniqueDirectivesPerLocationRule}
+import validation/rules/defer_stream_directive_on_root_field::{DeferStreamDirectiveOnRootFieldRule}
+import validation/rules/defer_stream_directive_on_valid_operations::{DeferStreamDirectiveOnValidOperationsRule}
+import validation/rules/defer_stream_directive_label::{DeferStreamDirectiveLabelRule}
+import validation/rules/stream_directive_on_list_field::{StreamDirectiveOnListFieldRule}
+import validation/rules/known_argument_names::{KnownArgumentNamesRule}
+import validation/rules/unique_argument_names::{UniqueArgumentNamesRule}
+import validation/rules/values_of_correct_type::{ValuesOfCorrectTypeRule}
+import validation/rules/provided_required_arguments::{ProvidedRequiredArgumentsRule}
+import validation/rules/variables_in_allowed_position::{VariablesInAllowedPositionRule}
+import validation/rules/overlapping_fields_can_be_merged::{OverlappingFieldsCanBeMergedRule}
+import validation/rules/unique_input_field_names::{UniqueInputFieldNamesRule}
+import validation/rules/max_introspection_depth::{MaxIntrospectionDepthRule}
 
 # Every rule for executable documents, in document order. Empty is valid.
+#
+# The rules, their order and their messages are graphql-js v17.2.0's. No rule
+# follows fragments on the call stack, so a long chain of them is refused or
+# reported, never a crash; the depth and cost of what passes is `Limits`' part.
 pub def check(schema : Schema, document : Document, max_errors : Int32 = 100) : Array(GraphQLError)
-  [] of GraphQLError
+  context = Checker.new(schema, document, max_errors)
+  context.run(all(context)).errors
+end
+
+# The specified rules, in graphql-js's order.
+def all(c : Checker) : Array(Rule)
+  [ExecutableDefinitionsRule.new(c), KnownOperationTypesRule.new(c), UniqueOperationNamesRule.new(c), LoneAnonymousOperationRule.new(c), SingleFieldSubscriptionsRule.new(c), KnownTypeNamesRule.new(c), FragmentsOnCompositeTypesRule.new(c), VariablesAreInputTypesRule.new(c), ScalarLeafsRule.new(c), FieldsOnCorrectTypeRule.new(c), UniqueFragmentNamesRule.new(c), KnownFragmentNamesRule.new(c), NoUnusedFragmentsRule.new(c), PossibleFragmentSpreadsRule.new(c), NoFragmentCyclesRule.new(c), UniqueVariableNamesRule.new(c), NoUndefinedVariablesRule.new(c), NoUnusedVariablesRule.new(c), KnownDirectivesRule.new(c), UniqueDirectivesPerLocationRule.new(c), DeferStreamDirectiveOnRootFieldRule.new(c), DeferStreamDirectiveOnValidOperationsRule.new(c), DeferStreamDirectiveLabelRule.new(c), StreamDirectiveOnListFieldRule.new(c), KnownArgumentNamesRule.new(c), UniqueArgumentNamesRule.new(c), ValuesOfCorrectTypeRule.new(c), ProvidedRequiredArgumentsRule.new(c), VariablesInAllowedPositionRule.new(c), OverlappingFieldsCanBeMergedRule.new(c), UniqueInputFieldNamesRule.new(c), MaxIntrospectionDepthRule.new(c)] of Rule
 end

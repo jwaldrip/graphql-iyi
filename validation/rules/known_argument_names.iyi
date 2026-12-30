@@ -1,0 +1,48 @@
+module validation/rules/known_argument_names
+
+import ast::*
+import validation/rules/walk::{Rule}
+import validation/rules/context::{Checker, close_to, shorten}
+
+# Every argument is one the field or directive declares.
+pub class KnownArgumentNamesRule
+  def initialize(@ctx : Checker)
+    @declared = {} of String => Array(String)
+    ctx.document.definitions.each do |d|
+      @declared[d.name] = d.arguments.map { |a| a.name } if d.is_a?(DirectiveDefinition) && !d.extension
+      nil
+    end
+  end
+
+  def directive_arguments(name : String) : Array(String)?
+    if found = @declared[name]?
+      return found
+    end
+    d = @ctx.schema.directives[name]?
+    d ? d.args.map { |a| a.name } : nil
+  end
+end
+
+impl Rule for KnownArgumentNamesRule
+  def enter_directive(node : Directive, location : String) : Nil
+    return nil if node.arguments.empty?
+    known = directive_arguments(node.name)
+    return nil unless known
+    node.arguments.each do |a|
+      unless known.includes?(a.name) || @ctx.report.aborted
+        @ctx.report.error("Unknown argument \"#{shorten(a.name)}\" on directive \"@#{shorten(node.name)}\"." + close_to(a.name, known), [a.loc])
+      end
+      nil
+    end
+    nil
+  end
+
+  def enter_argument(node : Argument, directive : Directive?) : Nil
+    return nil if directive
+    field = @ctx.types.field_def
+    return nil unless field && !field.args.any? { |a| a.name == node.name }
+    return nil if @ctx.report.aborted
+    hint = close_to(node.name, field.args.map { |a| a.name })
+    @ctx.report.error("Unknown argument \"#{shorten(node.name)}\" on field \"#{@ctx.types.parent_type}.#{field.name}\"." + hint, [node.loc])
+  end
+end

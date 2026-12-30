@@ -1,0 +1,3 @@
+[
+{"name":"output types are invalid","query":"\n      query Foo($a: Dog, $b: [[CatOrDog!]]!, $c: Pet) {\n        field(a: $a, b: $b, c: $c)\n      }\n    ","errors":[{"locations":[{"line":2,"column":21}],"message":"Variable \"$a\" cannot be non-input type \"Dog\"."},{"locations":[{"line":2,"column":30}],"message":"Variable \"$b\" cannot be non-input type \"[[CatOrDog!]]!\"."},{"locations":[{"line":2,"column":50}],"message":"Variable \"$c\" cannot be non-input type \"Pet\"."}]}
+]

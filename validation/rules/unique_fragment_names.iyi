@@ -1,0 +1,23 @@
+module validation/rules/unique_fragment_names
+
+import ast::*
+import validation/rules/walk::{Rule}
+import validation/rules/context::{Checker}
+
+# No two fragments share a name.
+pub class UniqueFragmentNamesRule
+  def initialize(@ctx : Checker)
+    @known = {} of String => Loc
+  end
+end
+
+impl Rule for UniqueFragmentNamesRule
+  def enter_fragment(node : FragmentDefinition) : Nil
+    if first = @known[node.name]?
+      @ctx.report.error("There can be only one fragment named \"#{node.name}\".", [first, node.name_loc])
+    else
+      @known[node.name] = node.name_loc
+    end
+    nil
+  end
+end

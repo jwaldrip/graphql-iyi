@@ -1,0 +1,15 @@
+[
+{"name":"no arguments on field","query":"\n      {\n        field\n      }\n    ","errors":[]},
+{"name":"no arguments on directive","query":"\n      {\n        field @directive\n      }\n    ","errors":[]},
+{"name":"argument on field","query":"\n      {\n        field(arg: \"value\")\n      }\n    ","errors":[]},
+{"name":"argument on directive","query":"\n      {\n        field @directive(arg: \"value\")\n      }\n    ","errors":[]},
+{"name":"same argument on two fields","query":"\n      {\n        one: field(arg: \"value\")\n        two: field(arg: \"value\")\n      }\n    ","errors":[]},
+{"name":"same argument on field and directive","query":"\n      {\n        field(arg: \"value\") @directive(arg: \"value\")\n      }\n    ","errors":[]},
+{"name":"same argument on two directives","query":"\n      {\n        field @directive1(arg: \"value\") @directive2(arg: \"value\")\n      }\n    ","errors":[]},
+{"name":"multiple field arguments","query":"\n      {\n        field(arg1: \"value\", arg2: \"value\", arg3: \"value\")\n      }\n    ","errors":[]},
+{"name":"multiple directive arguments","query":"\n      {\n        field @directive(arg1: \"value\", arg2: \"value\", arg3: \"value\")\n      }\n    ","errors":[]},
+{"name":"duplicate field arguments","query":"\n      {\n        field(arg1: \"value\", arg1: \"value\")\n      }\n    ","errors":[{"message":"There can be only one argument named \"arg1\".","locations":[{"line":3,"column":15},{"line":3,"column":30}]}]},
+{"name":"many duplicate field arguments","query":"\n      {\n        field(arg1: \"value\", arg1: \"value\", arg1: \"value\")\n      }\n    ","errors":[{"message":"There can be only one argument named \"arg1\".","locations":[{"line":3,"column":15},{"line":3,"column":30},{"line":3,"column":45}]}]},
+{"name":"duplicate directive arguments","query":"\n      {\n        field @directive(arg1: \"value\", arg1: \"value\")\n      }\n    ","errors":[{"message":"There can be only one argument named \"arg1\".","locations":[{"line":3,"column":26},{"line":3,"column":41}]}]},
+{"name":"many duplicate directive arguments","query":"\n      {\n        field @directive(arg1: \"value\", arg1: \"value\", arg1: \"value\")\n      }\n    ","errors":[{"message":"There can be only one argument named \"arg1\".","locations":[{"line":3,"column":26},{"line":3,"column":41},{"line":3,"column":56}]}]}
+]

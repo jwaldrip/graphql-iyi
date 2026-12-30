@@ -1,0 +1,115 @@
+module validation/rules/max_introspection_depth
+
+import ast::*
+import validation/rules/walk::{Rule}
+import validation/rules/context::{Checker}
+
+# Introspection may not nest a third list of the type system.
+
+MAX_LISTS_DEPTH = 3
+
+# The list fields of the introspection types, `__Schema`'s own aside.
+def nested_list?(name : String) : Bool
+  case name
+  when "locations", "args", "fields", "interfaces", "possibleTypes", "enumValues", "inputFields"
+    true
+  else
+    false
+  end
+end
+
+# A selection set being measured: the lists above it, and the fragment it is.
+class Within
+  getter selections : Array(Selection)
+  getter depth : Int32
+  getter fragment : String?
+  property index : Int32
+
+  def initialize(@selections : Array(Selection), @depth : Int32, @fragment : String?)
+    @index = 0
+  end
+end
+
+pub class MaxIntrospectionDepthRule
+  # The refused field the walk is inside, whose own fields are not checked.
+  @skipping : Field?
+
+  def initialize(@ctx : Checker)
+    # The deepest entry at which a fragment was found within the limit.
+    @within = {} of String => Int32
+    # The shallowest entry at which a fragment was found over it.
+    @over = {} of String => Int32
+    @skipping = nil
+  end
+
+  # Whether a path under *root* reaches the limit. Each fragment is measured at
+  # most once per entry depth, on a list of its own.
+  def too_deep?(root : Field) : Bool
+    visited = {} of String => Int32
+    open = [Within.new(root.selections, 0, nil)]
+    while !open.empty?
+      top = open[open.size - 1]
+      if top.index >= top.selections.size
+        if name = top.fragment
+          @within[name] = top.depth
+        end
+        open.pop
+        next
+      end
+      s = top.selections[top.index]
+      top.index += 1
+      case s
+      when Field
+        depth = top.depth
+        if nested_list?(s.name)
+          depth += 1
+          return exceeded(open) if depth >= MAX_LISTS_DEPTH
+        end
+        open << Within.new(s.selections, depth, nil) unless s.selections.empty?
+      when InlineFragment
+        open << Within.new(s.selections, top.depth, nil)
+      when FragmentSpread
+        name = s.name
+        depth = top.depth
+        if (shallow = @over[name]?) && shallow <= depth
+          return exceeded(open)
+        end
+        seen = visited[name]?
+        done = @within[name]?
+        next if (seen && seen >= depth) || (done && done >= depth)
+        d = @ctx.fragment(name)
+        next unless d
+        visited[name] = depth
+        open << Within.new(d.selections, depth, name)
+      end
+    end
+    false
+  end
+
+  private def exceeded(open : Array(Within)) : Bool
+    open.each do |w|
+      if name = w.fragment
+        @over[name] = w.depth
+      end
+      nil
+    end
+    true
+  end
+end
+
+impl Rule for MaxIntrospectionDepthRule
+  def enter_field(node : Field) : Nil
+    return nil if @skipping
+    return nil unless node.name == "__schema" || node.name == "__type"
+    return nil unless too_deep?(node)
+    @ctx.report.error("Maximum introspection depth exceeded", [node.loc])
+    @skipping = node
+    nil
+  end
+
+  def leave_field(node : Field) : Nil
+    held = @skipping
+    @skipping = nil if held && held.object_id == node.object_id
+    nil
+  end
+end

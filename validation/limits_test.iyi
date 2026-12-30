@@ -145,7 +145,7 @@ end
 test "a cost past any number stops instead of overflowing" do
   huge = "{ items(first: 2147483647) { list { child { id } } } }"
   stops(Limits.new, huge, "Operation costs 8589934588, over the max_complexity limit of 100000.")
-  twice = "{ items(first: 99999999999999999999) { a: list { id } b: list { id } } }"
+  twice = "{ items(first: 2147483647) { " + "a: id " * 500 + "} }"
   stops(Limits.new, twice, "Operation costs 1000000000000, over the max_complexity limit of 100000.")
 end
 

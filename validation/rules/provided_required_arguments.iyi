@@ -1,0 +1,76 @@
+module validation/rules/provided_required_arguments
+
+import ast::*
+import language
+import schema::{InputValueDef}
+import validation/rules/walk::{Rule}
+import validation/rules/context::{Checker, shorten}
+
+# Every non-null argument without a default is given.
+
+# A directive argument that must be given, and its type as written.
+class Required
+  getter name : String
+  getter type : String
+
+  def initialize(@name : String, @type : String)
+  end
+end
+
+pub class ProvidedRequiredArgumentsRule
+  def initialize(@ctx : Checker)
+    @declared = {} of String => Array(Required)
+    ctx.document.definitions.each do |d|
+      if d.is_a?(DirectiveDefinition) && !d.extension
+        wanted = [] of Required
+        d.arguments.each do |a|
+          t = a.type
+          wanted << Required.new(a.name, Language.print_type(t)) if t.is_a?(NonNullType) && a.default.nil?
+          nil
+        end
+        @declared[d.name] = wanted
+      end
+      nil
+    end
+  end
+
+  def required(name : String) : Array(Required)
+    if found = @declared[name]?
+      return found
+    end
+    wanted = [] of Required
+    if d = @ctx.schema.directives[name]?
+      d.args.each do |a|
+        wanted << Required.new(a.name, a.type.to_s) if a.type.non_null? && a.default.nil?
+        nil
+      end
+    end
+    @declared[name] = wanted
+    wanted
+  end
+end
+
+impl Rule for ProvidedRequiredArgumentsRule
+  # On leaving, so that errors inside the field come first.
+  def leave_field(node : Field) : Nil
+    field = @ctx.types.field_def
+    return nil unless field
+    field.args.each do |a|
+      if a.type.non_null? && a.default.nil? && !node.arguments.any? { |g| g.name == a.name }
+        @ctx.report.error("Argument \"#{@ctx.types.parent_type}.#{field.name}(#{a.name}:)\" of type \"#{a.type}\" is required, but it was not provided.", [node.loc])
+      end
+      nil
+    end
+    nil
+  end
+
+  def leave_directive(node : Directive) : Nil
+    required(node.name).each do |r|
+      unless node.arguments.any? { |g| g.name == r.name }
+        @ctx.report.error("Argument \"@#{shorten(node.name)}(#{shorten(r.name)}:)\" of type \"#{r.type}\" is required, but it was not provided.", [node.loc])
+      end
+      nil
+    end
+    nil
+  end
+end

@@ -1,0 +1,26 @@
+module validation/rules/values_of_correct_type
+
+import ast::*
+import coercion
+import validation/rules/walk::{Rule}
+import validation/rules/context::{Checker}
+
+# Every literal fits the type where it is written.
+pub class ValuesOfCorrectTypeRule
+  def initialize(@ctx : Checker)
+  end
+end
+
+impl Rule for ValuesOfCorrectTypeRule
+  def enter_value(node : Value, nested : Bool) : Nil
+    # The check of the outermost literal covers what is inside it.
+    return nil if nested
+    held = @ctx.types.input_type
+    return nil unless held
+    Coercion.check_literal(@ctx.schema, held, node).each do |e|
+      @ctx.report.add(e)
+      nil
+    end
+    nil
+  end
+end
