@@ -14,7 +14,9 @@ import schema::{Schema}
 pub struct Limits
   # Tokens in one document, refused while it is parsed.
   getter max_tokens : Int32
-  # Nested fields on one path; fragments add no level.
+  # Nested fields on one path; fragments add no level. What is under `__schema`
+  # and `__type` may go to `INTROSPECTION_DEPTH` whatever this says, so that the
+  # standard introspection query of GraphiQL and code generators still runs.
   getter max_depth : Int32
   # The sum over the operation's fields of `complexity` (or 1) plus what is
   # under the field, times its `first` or `last` argument when given.
@@ -30,6 +32,9 @@ pub struct Limits
   end
 end
 
+# How deep introspection may go under a smaller `max_depth`: the standard query is 15.
+INTROSPECTION_DEPTH = 32
+
 # Runs after variables are coerced and before any resolver, since a cost may depend on them.
 pub def check(schema : Schema, document : Document, operation : OperationDefinition, variables : Hash(String, Any), limits : Limits) : Array(GraphQLError)
   return [] of GraphQLError if limits.max_depth <= 0 && limits.max_complexity <= 0 && limits.max_aliases <= 0 && limits.max_fragment_depth <= 0 && limits.introspection
@@ -43,8 +48,13 @@ pub def check(schema : Schema, document : Document, operation : OperationDefinit
   if (name = walk.cycle) && (limits.max_depth > 0 || limits.max_fragment_depth > 0)
     errors << refusal("Fragment \"#{name}\" spreads itself.", at)
   end
-  if limits.max_depth > 0 && total.depth > limits.max_depth
-    errors << refusal("Operation is #{total.depth} fields deep, over the max_depth limit of #{limits.max_depth}.", at)
+  if limits.max_depth > 0
+    meta = limits.max_depth > INTROSPECTION_DEPTH ? limits.max_depth : INTROSPECTION_DEPTH
+    if total.depth > limits.max_depth
+      errors << refusal("Operation is #{total.depth} fields deep, over the max_depth limit of #{limits.max_depth}.", at)
+    elsif total.meta > meta
+      errors << refusal("Operation is #{total.meta} fields deep in introspection, over the limit of #{meta}.", at)
+    end
   end
   if limits.max_fragment_depth > 0 && total.fragments > limits.max_fragment_depth
     errors << refusal("Operation nests #{total.fragments} fragments, over the max_fragment_depth limit of #{limits.max_fragment_depth}.", at)
@@ -82,6 +92,8 @@ class Frame
   getter origin : Selection?
   property index : Int32
   property depth : Int32
+  # The deepest path through `__schema` or `__type`; 0 when there is none.
+  property meta : Int32
   property fragments : Int32
   property cost : Int64
   property aliases : Int64
@@ -89,6 +101,7 @@ class Frame
   def initialize(@selections : Array(Selection), @type : String, @origin : Selection?)
     @index = 0
     @depth = 0
+    @meta = 0
     @fragments = 0
     @cost = 0_i64
     @aliases = 0_i64
@@ -141,7 +154,7 @@ class Walk
       name = s.name
       @introspected ||= name if name == "__schema" || name == "__type"
       if s.selections.empty?
-        field(top, s, 0, 0, 0_i64, 0_i64)
+        field(top, s, 0, 0, 0, 0_i64, 0_i64)
       else
         found = @schema.field_on(top.type, name)
         @stack << Frame.new(s.selections, found ? found.type.name : "", s)
@@ -164,7 +177,7 @@ class Walk
   private def leave(parent : Frame, child : Frame) : Nil
     s = child.origin
     case s
-    when Field          then field(parent, s, child.depth, child.fragments, child.cost, child.aliases)
+    when Field          then field(parent, s, child.depth, child.meta, child.fragments, child.cost, child.aliases)
     when InlineFragment then fragment(parent, child)
     when FragmentSpread
       @open.delete(s.name)
@@ -174,10 +187,17 @@ class Walk
     nil
   end
 
-  private def field(into : Frame, node : Field, depth : Int32, fragments : Int32, cost : Int64, aliases : Int64) : Nil
+  private def field(into : Frame, node : Field, depth : Int32, meta : Int32, fragments : Int32, cost : Int64, aliases : Int64) : Nil
     found = @schema.field_on(into.type, node.name)
     own = found ? found.complexity || 1 : 1
-    into.depth = depth + 1 if depth + 1 > into.depth
+    if node.name == "__schema" || node.name == "__type"
+      # Its own depth counts against the introspection limit alone.
+      into.depth = 1 if into.depth < 1
+      into.meta = depth + 1 if depth + 1 > into.meta
+    else
+      into.depth = depth + 1 if depth + 1 > into.depth
+      into.meta = meta + 1 if meta > 0 && meta + 1 > into.meta
+    end
     into.fragments = fragments if fragments > into.fragments
     into.cost = add(into.cost, multiply(add(own < 0 ? 0_i64 : own.to_i64, cost), count(node)))
     into.aliases = add(into.aliases, add(aliases, node.alias_name ? 1_i64 : 0_i64))
@@ -186,6 +206,7 @@ class Walk
 
   private def fragment(into : Frame, child : Frame) : Nil
     into.depth = child.depth if child.depth > into.depth
+    into.meta = child.meta if child.meta > into.meta
     into.fragments = child.fragments + 1 if child.fragments + 1 > into.fragments
     into.cost = add(into.cost, child.cost)
     into.aliases = add(into.aliases, child.aliases)
