@@ -181,8 +181,10 @@ pub struct PendingEntry
   getter label : String?
   # A stream's: how many items the client already has. Only Legacy writes it.
   getter start : Int32
+  # A `@stream`'s rather than a `@defer`'s. Legacy writes a failed one differently.
+  getter stream : Bool
 
-  def initialize(@id : String, @path : Array(Any), @label : String?, @start : Int32 = 0)
+  def initialize(@id : String, @path : Array(Any), @label : String?, @start : Int32 = 0, @stream : Bool = false)
   end
 end
 
