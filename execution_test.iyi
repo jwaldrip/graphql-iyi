@@ -1045,9 +1045,14 @@ test "an operation is chosen by name, and every way of failing to is told" do
   assert_eq "Must provide operation name if query contains multiple operations.", texts(e, Request.new(two, context: GateCtx.new(true)))
   assert_eq "Unknown operation named \"C\".", texts(e, Request.new(two, operation_name: "C", context: GateCtx.new(true)))
   assert_eq "Unknown operation named \"\".", texts(e, Request.new(two, operation_name: "", context: GateCtx.new(true)))
-  assert_eq "Must provide an operation.", texts(e, Request.new("fragment F on Query { open }", context: GateCtx.new(true)))
-  assert_eq "Schema is not configured to execute mutation operation.", texts(e, Request.new("mutation { open }", context: GateCtx.new(true)))
-  assert_eq "Schema is not configured to execute subscription operation.", texts(e, Request.new("subscription { open }", context: GateCtx.new(true)))
+  # A document of fragments alone never gets this far: validation refuses it. One
+  # with nothing in it, registered as a persisted document is, does.
+  assert_eq "Fragment \"F\" is never used.", texts(e, Request.new("fragment F on Query { open }", context: GateCtx.new(true)))
+  e.remember("empty", Document.new([] of Definition))
+  assert_eq "Must provide an operation.", texts(e, Request.new("empty", context: GateCtx.new(true)))
+  # Validation answers for a root the schema does not have before the engine can.
+  assert_eq "The mutation operation is not supported by the schema.", texts(e, Request.new("mutation { open }", context: GateCtx.new(true)))
+  assert_eq "The subscription operation is not supported by the schema.", texts(e, Request.new("subscription { open }", context: GateCtx.new(true)))
 end
 
 test "a subscription with variables of the wrong type answers errors only" do

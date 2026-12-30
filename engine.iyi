@@ -98,10 +98,15 @@ impl Service for Engine(Q, M, S) forall Q, M, S
     return refuse(sink, [GraphQLError.new("Must provide query string.", "BAD_REQUEST")]) if source.nil?
     p = prepare(source)
     return refuse(sink, [p]) if p.is_a?(GraphQLError)
-    return refuse(sink, p.errors) unless p.errors.empty?
     ops = p.document.definitions.select { |d| d.is_a?(OperationDefinition) }
     name = request.operation_name
     op = ops.find { |d| d.is_a?(OperationDefinition) && (name.nil? || d.name == name) }
+    # The method is refused whatever else is wrong with the operation: a GET
+    # that would not be a query is a 405, not a validation answer.
+    if request.read_only && op.is_a?(OperationDefinition) && (name || ops.size == 1) && !op.kind.query?
+      return refuse(sink, [GraphQLError.new("Only queries may run over GET.", "METHOD_NOT_ALLOWED")])
+    end
+    return refuse(sink, p.errors) unless p.errors.empty?
     unless op.is_a?(OperationDefinition) && (name || ops.size == 1)
       text = if name
                "Unknown operation named \"#{name}\"."
@@ -111,9 +116,6 @@ impl Service for Engine(Q, M, S) forall Q, M, S
                "Must provide operation name if query contains multiple operations."
              end
       return refuse(sink, [GraphQLError.new(text, "OPERATION_RESOLUTION_FAILURE")])
-    end
-    if request.read_only && !op.kind.query?
-      return refuse(sink, [GraphQLError.new("Only queries may run over GET.", "METHOD_NOT_ALLOWED")])
     end
     vars = Coercion.variables(@schema, op, request.variables)
     return refuse(sink, vars) if vars.is_a?(Array(GraphQLError))
