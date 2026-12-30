@@ -8,7 +8,9 @@ import std/text
 import wire::{Service, Sink, Request, Payload, Context, GraphQLError, Incremental, BlockSink}
 import encoding::{Encoder, Decoder}
 
+# How a WebSocket server treats a socket.
 pub struct WSOptions
+  # How long a socket may take to send `connection_init`.
   getter init_timeout_ms : Int32
   # How often the server sends `ping` (`ka` to the older protocol) once it has acknowledged. 0: never.
   getter ping_ms : Int32
@@ -476,6 +478,8 @@ end
 # One socket, many operations. Its reader lives in *group*, so the connection ends with it: call
 # `close` before that group's block ends, or cancel the group.
 pub class WSTransport
+  # Opens a socket to *url* and sends `connection_init` with *init*; answers once the server has
+  # acknowledged it, or with why it did not.
   def self.connect(group : IyiGroup, url : String, init : Any? = nil, headers : Hash(String, String) = {} of String => String) : WSTransport | GraphQLError
     got = WebSocket.connect(url, headers, ["graphql-transport-ws"], deflate: false)
     return GraphQLError.new(got.message, "NETWORK_ERROR") unless got.is_a?(WebSocket)

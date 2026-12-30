@@ -309,6 +309,8 @@ pub class Streams
     @held = Mutex(Hash(String, Reservation)).new { {} of String => Reservation }
   end
 
+  # Answers one request of the protocol; the block makes each operation's context from the
+  # request that asked for it.
   def answer(service : Service, request : ::Std::Http::Request, &context : ::Std::Http::Request -> Context) : Response
     token = request.header("X-GraphQL-Event-Stream-Token") || request.form["token"]?
     return reserve if request.method == "PUT"
