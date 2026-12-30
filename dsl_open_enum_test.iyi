@@ -1,0 +1,17 @@
+module dsl_open_enum_test
+
+import std/json::{Any}
+import dsl::{Coerce}
+import wire::{GraphQLError}
+import fixtures/dsl/open_enum::{Shade}
+
+def shade(v : Any) : String
+  x = Coerce.to(Shade, v)
+  x.is_a?(GraphQLError) ? x.text : x.to_s
+end
+
+test "an open enum from another module takes a value it does not list" do
+  assert_eq "Red", shade(Any.new("RED"))
+  assert_eq "Unknown", shade(Any.new("ULTRAVIOLET"))
+  assert_eq "Value does not exist in enum Shade.", shade(Any.new(3_i64))
+end

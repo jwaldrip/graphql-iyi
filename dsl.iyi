@@ -319,7 +319,10 @@ pub struct Coerce
         {% unless T.constants.any? { |c| c.stringify == "Unknown" } %}
           {% raise "enum #{T} is `open: true` and has no `Unknown` member: add one" %}
         {% end %}
-        return T::Unknown if s
+        # Not `T::Unknown`: that names the enum's module, which this file does not import.
+        if s && (m = T.parse?("Unknown"))
+          return m
+        end
       {% end %}
       GraphQLError.new("Value does not exist in enum " + {{ (a && a[:name]) || T.name.stringify.split("::").last }} + ".", "BAD_USER_INPUT")
     {% else %}
