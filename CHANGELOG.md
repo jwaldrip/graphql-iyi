@@ -8,3 +8,4 @@
 - `language`: lexer, parser and printer for the September 2026 grammar (empty selection sets, descriptions on variables, directives on directive definitions) with graphql-js 17 error messages and a 200-level nesting ceiling; `Sdl.parse` and `Sdl.build` turn SDL into a `Schema`.
 - Coercion of variables, arguments, literals and input values with graphql-js 17.2.0 messages, every variable error at once (up to 50), and a 64-level nesting limit.
 - DSL: `Int64`, `DateTime`, `UUID`, `JSON` and `Upload` scalars; enum names, descriptions, deprecations and open enums; `graphql_type directives:` and `@[Arg]` on parameters; compile errors that name the field and the fix; two types with one name stop `Engine.build`.
+- Execution: panics are contained, depth is bounded, sources stream as they arrive, a reader that leaves or a cancel stops every task and source; graphql-js 17.2.0 execution cases ported.
