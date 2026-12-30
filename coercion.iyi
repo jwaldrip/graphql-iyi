@@ -582,7 +582,7 @@ end
 
 # --- how values are written in messages (graphql-js `inspect` and `print`) ---
 
-def truncate(s : String, max : Int32 = 100) : String
+pub def truncate(s : String, max : Int32 = 100) : String
   s.size <= max ? s : s[0, max] + "..."
 end
 
@@ -754,7 +754,7 @@ def distance(input : String, option : String, threshold : Int32) : Int32?
 end
 
 # Order with runs of digits compared as numbers.
-def natural(a : String, b : String) : Int32
+pub def natural(a : String, b : String) : Int32
   x = a.chars
   y = b.chars
   i = 0
