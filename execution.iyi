@@ -166,11 +166,23 @@ end
 # Values over time: a subscription's events, or a list that arrives in pieces.
 pub class Source(T)
   getter channel : Channel(T)
+  # Why it ended, when it did not simply run out.
+  getter failure : GraphQLError?
   @closed : Bool
 
   def initialize(@channel : Channel(T), &on_close : -> Nil)
     @on_close = on_close
     @closed = false
+    @failure = nil
+  end
+
+  # The producer's way to end it with an error: what is already in the channel
+  # is still read, then the field, stream or subscription reports *error*. Call
+  # this in place of closing the channel.
+  def fail(error : GraphQLError) : Nil
+    return if @closed
+    @failure = error
+    @channel.close
   end
 
   def next : T | Finished
@@ -603,8 +615,10 @@ end
 class Feed
   getter pull : Proc(Proc(Exec, Slot, Nil)?)
   getter close : Proc(Nil)
+  # What the source ended with, once `pull` has answered nil.
+  getter failure : Proc(GraphQLError?)
 
-  def initialize(@pull : Proc(Proc(Exec, Slot, Nil)?), @close : Proc(Nil))
+  def initialize(@pull : Proc(Proc(Exec, Slot, Nil)?), @close : Proc(Nil), @failure : Proc(GraphQLError?))
   end
 end
 
@@ -1033,7 +1047,7 @@ pub class Exec
       f.announced = true
       f.id = @ids.to_s
       @ids += 1
-      p.pending << PendingEntry.new(f.id, f.path, f.label, f.start)
+      p.pending << PendingEntry.new(f.id, f.path, f.label, f.start, f.stream)
       f.works.dup.each { |w| start(w) }
     end
   end
@@ -1752,7 +1766,7 @@ pub class Exec
     -> { v.close }
   end
 
-  private def collect_all(v : Source(T)) : Array(T) forall T
+  private def collect_all(v : Source(T)) : Array(T) | GraphQLError forall T
     all = [] of T
     while true
       x = v.next
@@ -1760,7 +1774,7 @@ pub class Exec
       all << x
     end
     v.close
-    all
+    v.failure || all
   end
 
   private def open_stream(slot : Slot, picks : FieldGroup, v : Source(T), close : Proc(Nil), want : Int32, label : String?) : Nil forall T
@@ -1784,7 +1798,7 @@ pub class Exec
       r = group do |inner|
         inner.spawn(unit: :same) { pump(s, v, done) }.value
       end
-      done.send(ending(s, r.is_a?(Panicked) ? crashed(r.message) : nil))
+      done.send(ending(s, r.is_a?(Panicked) ? crashed(r.message) : v.failure))
       nil
     end
   end
@@ -1844,16 +1858,24 @@ pub class Exec
       w.started = true
       w.open = 0
       w.failed = true
-      w.errors << sealed(failure.at(s.slot.path, [] of Location))
+      w.errors << sealed(failure.at(s.slot.path, locations_of(s.picks)))
       s.fragment.works << w
     end
+  end
+
+  private def locations_of(picks : FieldGroup) : Array(Location)
+    picks.details.map { |d| Location.new(d.node.loc.line, d.node.loc.column) }
   end
 
   # A subscription's source, held for `events` to read.
   private def feed(v : Source(T), picks : FieldGroup) : Nil forall T
     close = closer(v)
     @consumers << Consumer.new(Slot.new(nil, "data", TypeRef.named("Boolean"), Work.new), close)
-    @feed = Feed.new(puller(v, picks), close)
+    @feed = Feed.new(puller(v, picks), close, failure_of(v))
+  end
+
+  private def failure_of(v : Source(T)) : Proc(GraphQLError?) forall T
+    -> { v.failure }
   end
 
   private def puller(v : Source(T), picks : FieldGroup) : Proc(Proc(Exec, Slot, Nil)?) forall T
@@ -1908,7 +1930,12 @@ pub class Exec
         @stopped = true
       end
     end
-    !stopped?
+    return false if stopped?
+    # A source that failed ends the response with its error.
+    if failure = feed.failure.call
+      return emit(sink, Payload.new(errors: [sealed(failure.at([Any.new(key)], locations))]))
+    end
+    true
   end
 
   def complete(slot : Slot, picks : FieldGroup, v : Later(T)) : Nil forall T

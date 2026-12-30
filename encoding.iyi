@@ -86,12 +86,14 @@ pub class Encoder
   private def failed(c : CompletedEntry) : Any
     path = [] of Any
     label : String? = nil
+    stream = false
     if place = @places[c.id]?
       path.concat(place.path)
       label = place.label
+      stream = place.stream
     end
     h = named(path, label)
-    h["data"] = Any.new(nil)
+    h[stream ? "items" : "data"] = Any.new(nil)
     h["errors"] = Any.new(c.errors.map { |x| x.to_any })
     Any.new(h)
   end
@@ -167,7 +169,7 @@ pub class Decoder
     if id.nil?
       id = @ids.size.to_s
       @ids[key] = id
-      p.pending << PendingEntry.new(id, path, label, start)
+      p.pending << PendingEntry.new(id, path, label, start, !e["items"]?.nil?)
       @open << id if items
     end
     if items || data
