@@ -241,12 +241,15 @@ class Reservation
   getter ops : Hash(String, Int32)
   property open : Bool
   property seq : Int32
+  # The operations accepted whose tasks have not ended, the stopped ones among them.
+  property running : Int32
 
   def initialize
     @jobs = Channel(Job).new(256)
     @ops = {} of String => Int32
     @open = false
     @seq = 0
+    @running = 0
   end
 end
 
@@ -265,7 +268,10 @@ def accept_job(held : Hash(String, Reservation), token : String, job : Job, most
   r = held[token]?
   return 404 unless r
   return 409 if r.ops.has_key?(job.id)
-  return 429 unless r.ops.size < most && r.jobs.send_ready?
+  # A stopped operation may go on for a while, so its task is counted apart: a
+  # caller that posts and deletes without end is held here too.
+  return 429 unless r.ops.size < most && r.running < most * 2 && r.jobs.send_ready?
+  r.running += 1
   r.seq += 1
   r.ops[job.id] = r.seq
   r.jobs.send(job.numbered(r.seq))
@@ -417,6 +423,7 @@ pub class Streams
     g.spawn(unit: :same) do
       ran = contained { perform(service, jobs, events, context, job, op) }
       finish(token, jobs, events, live, job.id, op, ran)
+      ended(token)
     end
     nil
   end
@@ -487,6 +494,17 @@ pub class Streams
     when 404 then refused(404, "Stream or operation not found.")
     else          refused(429, "The stream has too many operations waiting.")
     end
+  end
+
+  # An operation's task is over, stopped or not.
+  private def ended(token : String) : Nil
+    @held.lock do |h|
+      if r = h[token]?
+        r.running -= 1
+      end
+      nil
+    end
+    nil
   end
 
   private def forget(token : String, id : String, seq : Int32) : Nil

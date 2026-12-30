@@ -29,14 +29,6 @@ class Query
       "late"
     end
   end
-
-  @[Field]
-  def slower(info : Call) : Later(String)
-    info.async do
-      sleep(1000)
-      "later"
-    end
-  end
 end
 
 class Subscription
@@ -500,6 +492,29 @@ def crowded(id : String, most : Int32) : String
   %({"id":"#{id}","type":"error","payload":[{"message":"This socket is running #{most} operations already.","extensions":{"code":"BAD_REQUEST"}}]})
 end
 
+# A service whose "held" operation says it has started and then waits for the gate to close.
+# A `complete` only asks an operation to stop, so this one goes on running.
+class Held
+  getter started : Channel(Nil)
+  getter gate : Channel(Nil)
+
+  def initialize
+    @started = Channel(Nil).new(8)
+    @gate = Channel(Nil).new(1)
+  end
+end
+
+impl Service for Held
+  def call(request : Request, sink : Sink) : Nil
+    if request.query == "held"
+      @started.send(nil)
+      @gate.receive
+    end
+    sink.push(Payload.new(Any.new("fine"), true))
+    nil
+  end
+end
+
 test "a socket runs at most max_operations at once, and stays open" do
   served(WSOptions.new(ping_ms: 0, max_operations: 2)) do |url, bus|
     socket = greeted(url)
@@ -520,17 +535,43 @@ test "a socket runs at most max_operations at once, and stays open" do
 end
 
 test "operations stopped but still running count against the socket" do
-  served(WSOptions.new(ping_ms: 0, max_operations: 2)) do |url, bus|
-    socket = greeted(url)
+  held = Held.new
+  socket = IyiSocket.listen("127.0.0.1", 0)
+  url = "ws://127.0.0.1:#{socket.local_port}/ws"
+  options = WSOptions.new(ping_ms: 0, max_operations: 2)
+  group do |g|
+    g.spawn(unit: :same) do
+      Server.serve(socket, workers: 1) do |request|
+        GraphqlIyi::Ws.upgrade(held, request, options) { |r, init| NoContext.new }
+      end
+    end
+    g.spawn(unit: :same) do
+      raise "the test took over 20 s" if sleep(20000).nil?
+      nil
+    end
+    client = greeted(url)
     i = 1
     while i <= 4
-      subscribe(socket, "#{i}", "{ slower }")
-      say(socket, %({"id":"#{i}","type":"complete"}))
+      subscribe(client, "#{i}", "held")
+      held.started.receive
+      say(client, %({"id":"#{i}","type":"complete"}))
       i += 1
     end
-    subscribe(socket, "5", "{ hello }")
-    assert_eq crowded("5", 2), hear(socket)
-    socket.close
+    subscribe(client, "5", "quick")
+    assert_eq crowded("5", 2), hear(client)
+    held.gate.close
+    # Their places come free as the four end. A refused id is free to use again.
+    subscribe(client, "6", "quick")
+    answer = hear(client)
+    while answer == crowded("6", 2)
+      sleep(2)
+      subscribe(client, "6", "quick")
+      answer = hear(client)
+    end
+    assert_eq %({"id":"6","type":"next","payload":{"data":"fine"}}), answer
+    assert_eq %({"id":"6","type":"complete"}), hear(client)
+    client.close
+    g.cancel_children
   end
 end
 
@@ -540,11 +581,12 @@ test "a client that does not read has its operation stopped, not queued without 
       client = WSTransport.connect(g, url, max_unread: 3)
       raise client.text unless client.is_a?(WSTransport)
       heard = [] of String
+      gate = Channel(Nil).new(1)
       g.spawn(unit: :same) do
         stream(client, posts("a")) do |p|
           heard << p.to_any.to_json
-          # The first is read slowly; the rest arrive meanwhile.
-          sleep(200) if heard.size == 1
+          # The reader stops at the first until the gate closes.
+          gate.receive if heard.size == 1
           true
         end
         heard << "over"
@@ -553,13 +595,15 @@ test "a client that does not read has its operation stopped, not queued without 
       settle(bus, "a", 1)
       bus.publish("a", "0")
       reach(heard, 1)
+      # Fewer than the bus holds, so the client's limit is the one that is met.
       i = 1
       while i <= 10
         bus.publish("a", "#{i}")
-        sleep(5)
         i += 1
       end
+      # The client gave up on it and told the server.
       settle(bus, "a", 0)
+      gate.close
       reach(heard, 6)
       assert_eq %({"data":{"posts":"0"}} {"data":{"posts":"1"}} {"data":{"posts":"2"}} {"data":{"posts":"3"}}), heard[0, 4].join(" ")
       assert_eq %({"errors":[{"message":"The operation was stopped: 3 payloads were waiting to be read.","extensions":{"code":"NETWORK_ERROR"}}]}), heard[4]

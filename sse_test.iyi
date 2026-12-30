@@ -11,7 +11,7 @@ import execution::{Source, Later, Call}
 import pubsub::{PubSub}
 import sse
 import sse::{Streams, SSETransport}
-import wire::{Context, NoContext, Request, Payload, GraphQLError, Incremental, stream}
+import wire::{Context, NoContext, Request, Payload, GraphQLError, Incremental, Service, Sink, stream}
 
 class Query
   graphql_type
@@ -367,6 +367,66 @@ test "a reserved stream holds at most max_operations at once" do
       assert_eq "200 ", withdraw(url, token, "1")
       assert_eq "202 ", submit(url, token, "3", posts("c"))
       settle(bus, "c", 1)
+      inner.cancel_children
+    end
+    g.cancel_children
+  end
+end
+
+# A service whose "held" operation says it has started and then waits for the gate to close.
+# A `DELETE` only asks an operation to stop, so this one goes on running.
+class Held
+  getter started : Channel(Nil)
+  getter gate : Channel(Nil)
+
+  def initialize
+    @started = Channel(Nil).new(8)
+    @gate = Channel(Nil).new(1)
+  end
+end
+
+impl Service for Held
+  def call(request : Request, sink : Sink) : Nil
+    if request.query == "held"
+      @started.send(nil)
+      @gate.receive
+    end
+    sink.push(Payload.new(Any.new("fine"), true))
+    nil
+  end
+end
+
+test "operations stopped but still running count against a reserved stream" do
+  held = Held.new
+  streams = Streams.new(2, 0, 2)
+  socket = IyiSocket.listen("127.0.0.1", 0)
+  url = "http://127.0.0.1:#{socket.local_port}"
+  group do |g|
+    g.spawn(unit: :same) do
+      Server.serve(socket, workers: 1) do |request|
+        streams.answer(held, request) { |r| NoContext.new }
+      end
+    end
+    g.spawn(unit: :same) do
+      raise "the test took over 20 s" if sleep(20000).nil?
+      nil
+    end
+    token = reserve(url)
+    group do |inner|
+      open(inner, "GET", url + "/events?token=#{token}", {"Accept" => "text/event-stream"})
+      i = 1
+      while i <= 4
+        assert_eq "202 ", submit(url, token, "#{i}", "held")
+        held.started.receive
+        assert_eq "200 ", withdraw(url, token, "#{i}")
+        i += 1
+      end
+      assert submit(url, token, "5", "quick").starts_with?("429 ")
+      held.gate.close
+      # Their places come free as the four end.
+      while submit(url, token, "5", "quick") != "202 "
+        sleep(2)
+      end
       inner.cancel_children
     end
     g.cancel_children
