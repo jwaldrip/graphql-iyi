@@ -17,6 +17,7 @@ import std/list::{List}
 import dsl::{graphql_type, authorize, Access}
 import engine
 import testing
+import pubsub::{PubSub}
 
 # ---- a schema from SDL -------------------------------------------------------
 
@@ -655,7 +656,7 @@ end
 
 RIG_SDL = "scalar Int64 scalar JSON " +
           "type Query { ok: String boom: String lateBoom: String big: Int64 list: [Int!] any: JSON deep: JSON found: String lost: String slow: String xs: [String!] fed: [String!] rows: [[Query]] } " +
-          "type Mutation { ok: String } type Subscription { tick: String }"
+          "type Mutation { ok: String } type Subscription { tick: String heard: String }"
 
 def blow(text : String) : String
   raise text
@@ -690,8 +691,9 @@ class Rig
   getter feed : Channel(String)
   getter found : Loader(String, String)
   getter lost : Loader(String, String)
+  getter bus : PubSub(String)
 
-  def initialize(@type : String = "Query", @watch : Watch = Watch.new)
+  def initialize(@type : String = "Query", @watch : Watch = Watch.new, @bus : PubSub(String) = PubSub(String).new)
     @feed = Channel(String).new(4)
     @found = Loader(String, String).new { |keys| keys.to_h { |k| {k, "value of " + k} } }
     @lost = Loader(String, String).new { |keys| GraphQLError.new("no such user", "NOT_FOUND") }
@@ -718,6 +720,7 @@ impl ObjectType for Rig
     when "slow"     then call.complete(call.async { never(watch) })
     when "xs"       then call.complete(open_source(watch))
     when "tick"     then call.complete(open_source(watch))
+    when "heard"    then call.complete(@bus.subscribe("t"))
     when "fed"      then call.complete(Source(String).new(@feed) { watch.closed += 1 })
     when "rows"     then call.complete([[self]])
     else                 call.complete(nil)
@@ -908,6 +911,49 @@ test "cancel stops the operation" do
   assert_eq drive(Rig.new("Subscription", watch), subscription).size, 1
   assert_eq watch.closed, 2
   assert !watch.ran
+end
+
+test "two subscribers each hear an event, and a cancelled one hears no more" do
+  bus = PubSub(String).new
+  watch = Watch.new
+  first = request_of("subscription { heard }")
+  second = request_of("subscription { heard }")
+  got = [] of String
+  group do |g|
+    g.spawn do
+      got << shown(drive(Rig.new("Subscription", watch, bus), first))
+    end
+    g.spawn do
+      got << shown(drive(Rig.new("Subscription", watch, bus), second))
+    end
+    sleep(20)
+    assert_eq bus.publish("t", "news"), 2
+    sleep(20)
+    first.cancel.cancel
+    second.cancel.cancel
+  end
+  assert_eq got, [%([{"data":{"heard":"news"}}]), %([{"data":{"heard":"news"}}])]
+  assert_eq bus.subscribers("t"), 0
+  assert_eq bus.publish("t", "more"), 0
+end
+
+test "a stream that cannot start closes its source" do
+  watch = Watch.new
+  got = shown(drive(Rig.new(watch: watch), request_of("{ xs @stream(initialCount: -1) }")))
+  assert got.includes?("initialCount must be a positive integer")
+  assert_eq watch.closed, 1
+end
+
+test "a custom scalar literal is coerced for each field invocation" do
+  schema = schema_of("scalar Counted type Item { value(n: Counted): Int } type Query { item: Item }")
+  calls = [] of Int32
+  schema.types["Counted"].check = ->(v : Any) do
+    calls << 1
+    Any.new(calls.size.to_i64).as(Any | GraphQLError)
+  end
+  root = JSON.parse(%({"item":{"value":{"$arg":"n"}}}))
+  got = execute(schema, "{ left: item { ...Value } right: item { ...Value } } fragment Value on Item { value(n: 1) }", root, Incremental::Off)
+  assert_eq shown(got), %([{"data":{"left":{"value":1},"right":{"value":2}}}])
 end
 
 # ---- through the engine ----------------------------------------------------

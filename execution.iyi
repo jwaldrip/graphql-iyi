@@ -1799,7 +1799,8 @@ pub class Exec
     if stream
       open_stream(slot, picks, v, close, stream[0], stream[1])
     else
-      complete(slot, picks, async { collect_all(v) })
+      strict = slot.type.item.non_null?
+      complete(slot, picks, async { collect_all(v, strict) })
     end
   end
 
@@ -1807,12 +1808,15 @@ pub class Exec
     -> { v.close }
   end
 
-  private def collect_all(v : Source(T)) : Array(T) | GraphQLError forall T
+  # *strict*: the items may not be null, so a null or an error ends the reading:
+  # the list it would be part of is already lost.
+  private def collect_all(v : Source(T), strict : Bool) : Array(T) | GraphQLError forall T
     all = [] of T
     while true
       x = v.next
       break if x.is_a?(Finished)
       all << x
+      break if strict && (x.is_a?(GraphQLError) || x.nil?)
     end
     v.close
     v.failure || all
