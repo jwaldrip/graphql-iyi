@@ -1,0 +1,550 @@
+module ws_test
+
+import std/http
+import std/http::{Server, HTTP, Upgraded}
+import std/socket::{IyiSocket}
+import std/websocket::{WebSocket, Message}
+import std/json::{JSON, Any}
+import dsl::*
+import engine
+import execution::{Source, Later, Call}
+import pubsub::{PubSub}
+import ws
+import ws::{WSOptions, WSTransport}
+import wire::{Context, NoContext, Request, Payload, GraphQLError, Incremental, Service, Sink, stream}
+
+class Query
+  graphql_type
+
+  @[Field]
+  def hello(name : String = "you") : String
+    "hello, #{name}"
+  end
+
+  @[Field]
+  def slow(info : Call) : Later(String)
+    info.async do
+      sleep(20)
+      "late"
+    end
+  end
+end
+
+class Subscription
+  graphql_type
+
+  def initialize(@bus : PubSub(String))
+  end
+
+  @[Field]
+  def posts(topic : String) : Source(String)
+    @bus.subscribe(topic)
+  end
+end
+
+def admit(init : Any?) : Context | GraphQLError
+  return GraphQLError.new("No entry.", "FORBIDDEN") if init && init["token"]?
+  NoContext.new
+end
+
+# Runs *use* against a server with its default workers, and fails rather than hangs.
+def served(options : WSOptions, &use : String, PubSub(String) -> Nil) : Nil
+  bus = PubSub(String).new
+  engine = GraphqlIyi::Engine.build(query: Query.new, subscription: Subscription.new(bus))
+  socket = IyiSocket.listen("127.0.0.1", 0)
+  url = "ws://127.0.0.1:#{socket.local_port}/ws"
+  group do |g|
+    g.spawn do
+      Server.serve(socket) do |request|
+        GraphqlIyi::Ws.upgrade(engine, request, options) { |r, init| admit(init) }
+      end
+    end
+    g.spawn(unit: :same) do
+      raise "the test took over 20 s" if sleep(20000).nil?
+      nil
+    end
+    use.call(url, bus)
+    g.cancel_children
+  end
+  nil
+end
+
+def quiet : WSOptions
+  WSOptions.new(ping_ms: 0)
+end
+
+# A query that is refused before it runs when no variable is sent.
+def needs_name : String
+  "query Q($n: String!) { hello(name: $n) }"
+end
+
+def open(url : String, protocol : String = "graphql-transport-ws") : WebSocket
+  got = WebSocket.connect(url, protocols: [protocol])
+  raise "no socket: " + got.message unless got.is_a?(WebSocket)
+  got
+end
+
+def hear(socket : WebSocket) : String
+  got = socket.receive
+  got.is_a?(Message) ? got.data : "closed #{socket.close_code} #{socket.close_reason}"
+end
+
+def say(socket : WebSocket, text : String) : Nil
+  socket.send(text)
+  nil
+end
+
+def greeted(url : String) : WebSocket
+  socket = open(url)
+  say(socket, %({"type":"connection_init"}))
+  assert_eq %({"type":"connection_ack"}), hear(socket)
+  socket
+end
+
+def subscribe(socket : WebSocket, id : String, query : String) : Nil
+  say(socket, %({"id":"#{id}","type":"subscribe","payload":{"query":#{Any.new(query).to_json}}}))
+end
+
+def watch(socket : WebSocket, id : String, topic : String) : Nil
+  subscribe(socket, id, "subscription { posts(topic: \"#{topic}\") }")
+end
+
+def settle(bus : PubSub(String), topic : String, count : Int32) : Nil
+  while bus.subscribers(topic) != count
+    sleep(2)
+  end
+  nil
+end
+
+# Nothing else was waiting to be said: the next thing heard answers this.
+def nothing_more(socket : WebSocket) : Nil
+  say(socket, %({"type":"ping"}))
+  assert_eq %({"type":"pong"}), hear(socket)
+end
+
+def heard_close(socket : WebSocket, expected : String) : Nil
+  assert_eq "closed " + expected, hear(socket)
+end
+
+test "connection_init, ping, pong, subscribe, next, complete and error" do
+  served(quiet) do |url, bus|
+    socket = open(url)
+    say(socket, %({"type":"ping","payload":{"n":1}}))
+    assert_eq %({"type":"pong","payload":{"n":1}}), hear(socket)
+    say(socket, %({"type":"connection_init","payload":null}))
+    assert_eq %({"type":"connection_ack"}), hear(socket)
+    say(socket, %({"type":"pong"}))
+    subscribe(socket, "q", "{ hello }")
+    assert_eq %({"id":"q","type":"next","payload":{"data":{"hello":"hello, you"}}}), hear(socket)
+    assert_eq %({"id":"q","type":"complete"}), hear(socket)
+    say(socket, %({"id":"v","type":"subscribe","payload":{"query":"query Q($n: String!) { hello(name: $n) }","operationName":"Q","variables":{"n":"bo"},"extensions":{}}}))
+    assert_eq %({"id":"v","type":"next","payload":{"data":{"hello":"hello, bo"}}}), hear(socket)
+    assert_eq %({"id":"v","type":"complete"}), hear(socket)
+    # A request error is an `error` with an array, and no `complete` follows it.
+    subscribe(socket, "bad", needs_name)
+    assert_eq %({"id":"bad","type":"error","payload":[{"message":"Variable \\"$n\\" has invalid value: Expected a value of non-null type \\"String!\\" to be provided.","locations":[{"line":1,"column":9}],"extensions":{"code":"BAD_USER_INPUT"}}]}), hear(socket)
+    subscribe(socket, "bad", "{")
+    assert hear(socket).starts_with?(%({"id":"bad","type":"error","payload":[{"message":"Syntax Error:))
+    nothing_more(socket)
+    socket.close
+  end
+end
+
+test "a subscription's events are each a next, and complete from the client cancels it" do
+  served(quiet) do |url, bus|
+    socket = greeted(url)
+    watch(socket, "s", "a")
+    settle(bus, "a", 1)
+    bus.publish("a", "one")
+    assert_eq %({"id":"s","type":"next","payload":{"data":{"posts":"one"}}}), hear(socket)
+    bus.publish("a", "two")
+    assert_eq %({"id":"s","type":"next","payload":{"data":{"posts":"two"}}}), hear(socket)
+    say(socket, %({"id":"s","type":"complete"}))
+    settle(bus, "a", 0)
+    # Late and unknown ids are ignored.
+    say(socket, %({"id":"s","type":"complete"}))
+    say(socket, %({"id":"never","type":"complete"}))
+    nothing_more(socket)
+    socket.close
+  end
+end
+
+test "cancelling one of three operations leaves the other two running" do
+  served(quiet) do |url, bus|
+    socket = greeted(url)
+    watch(socket, "1", "a")
+    watch(socket, "2", "b")
+    watch(socket, "3", "c")
+    settle(bus, "a", 1)
+    settle(bus, "b", 1)
+    settle(bus, "c", 1)
+    bus.publish("a", "a1")
+    bus.publish("b", "b1")
+    bus.publish("c", "c1")
+    got = [hear(socket), hear(socket), hear(socket)].sorted
+    assert_eq %({"id":"1","type":"next","payload":{"data":{"posts":"a1"}}}), got[0]
+    assert_eq %({"id":"2","type":"next","payload":{"data":{"posts":"b1"}}}), got[1]
+    assert_eq %({"id":"3","type":"next","payload":{"data":{"posts":"c1"}}}), got[2]
+    say(socket, %({"id":"2","type":"complete"}))
+    settle(bus, "b", 0)
+    assert_eq 1, bus.subscribers("a")
+    assert_eq 1, bus.subscribers("c")
+    assert_eq 0, bus.publish("b", "b2")
+    bus.publish("a", "a2")
+    bus.publish("c", "c2")
+    after = [hear(socket), hear(socket)].sorted
+    assert_eq %({"id":"1","type":"next","payload":{"data":{"posts":"a2"}}}), after[0]
+    assert_eq %({"id":"3","type":"next","payload":{"data":{"posts":"c2"}}}), after[1]
+    socket.close
+    settle(bus, "a", 0)
+    settle(bus, "c", 0)
+  end
+end
+
+test "a stopped operation writes nothing under the id that replaces it" do
+  served(quiet) do |url, bus|
+    socket = greeted(url)
+    watch(socket, "x", "old")
+    settle(bus, "old", 1)
+    say(socket, %({"id":"x","type":"complete"}))
+    watch(socket, "x", "new")
+    settle(bus, "new", 1)
+    settle(bus, "old", 0)
+    bus.publish("new", "n")
+    assert_eq %({"id":"x","type":"next","payload":{"data":{"posts":"n"}}}), hear(socket)
+    nothing_more(socket)
+    socket.close
+  end
+end
+
+test "a socket dropped without a close frame ends its subscriptions" do
+  served(quiet) do |url, bus|
+    up = HTTP.upgrade(url.sub("ws://", "http://"), "websocket", {"Sec-WebSocket-Key" => "dGhlIHNhbXBsZSBub25jZQ==", "Sec-WebSocket-Version" => "13", "Sec-WebSocket-Protocol" => "graphql-transport-ws"})
+    raise "no upgrade: " + up.message unless up.is_a?(Upgraded)
+    up.socket.write(masked(%({"type":"connection_init"})))
+    up.socket.write(masked(%({"id":"1","type":"subscribe","payload":{"query":"subscription { posts(topic: \\"a\\") }"}})))
+    up.socket.write(masked(%({"id":"2","type":"subscribe","payload":{"query":"subscription { posts(topic: \\"a\\") }"}})))
+    settle(bus, "a", 2)
+    up.socket.close
+    settle(bus, "a", 0)
+    assert_eq 0, bus.subscribers("a")
+  end
+end
+
+# A client's text frame under 126 bytes, masked with zeros.
+def masked(text : String) : String
+  b = String::Builder.new
+  b.write_byte(129_u8)
+  b.write_byte((128 + text.bytesize).to_u8)
+  4.times { b.write_byte(0_u8) }
+  b << text
+  b.to_s
+end
+
+test "@defer arrives in the shape the options name" do
+  query = "{ hello ... on Query @defer(label: \"d\") { slow } }"
+  served(quiet) do |url, bus|
+    socket = greeted(url)
+    subscribe(socket, "1", query)
+    assert_eq %({"id":"1","type":"next","payload":{"data":{"hello":"hello, you"},"pending":[{"id":"0","path":[],"label":"d"}],"hasNext":true}}), hear(socket)
+    assert_eq %({"id":"1","type":"next","payload":{"incremental":[{"id":"0","data":{"slow":"late"}}],"completed":[{"id":"0"}],"hasNext":false}}), hear(socket)
+    assert_eq %({"id":"1","type":"complete"}), hear(socket)
+    socket.close
+  end
+  served(WSOptions.new(ping_ms: 0, incremental: Incremental::Legacy)) do |url, bus|
+    socket = greeted(url)
+    subscribe(socket, "1", query)
+    assert_eq %({"id":"1","type":"next","payload":{"data":{"hello":"hello, you"},"hasNext":true}}), hear(socket)
+    assert_eq %({"id":"1","type":"next","payload":{"incremental":[{"path":[],"label":"d","data":{"slow":"late"}}],"hasNext":false}}), hear(socket)
+    assert_eq %({"id":"1","type":"complete"}), hear(socket)
+    socket.close
+  end
+end
+
+test "close 4400: a message that is not one of the protocol's" do
+  served(quiet) do |url, bus|
+    ["not json", "[1]", %({"type":"next","id":"1"}), %({"type":"start","id":"1"}), %({"payload":{}}), %({"type":"connection_init","payload":3})].each do |text|
+      socket = open(url)
+      say(socket, text)
+      heard_close(socket, "4400 Invalid message")
+      nil
+    end
+    [%({"type":"subscribe","payload":{"query":"{ hello }"}}), %({"type":"subscribe","id":"","payload":{}}), %({"type":"subscribe","id":"1"}), %({"type":"complete"})].each do |text|
+      socket = greeted(url)
+      say(socket, text)
+      heard_close(socket, "4400 Invalid message")
+      nil
+    end
+    socket = greeted(url)
+    say(socket, %({"type":"subscribe","id":"1","payload":{"query":3}}))
+    heard_close(socket, "4400 \"query\" must be a string.")
+    binary = greeted(url)
+    binary.send_binary(%({"type":"ping"}))
+    heard_close(binary, "4400 Invalid message")
+  end
+end
+
+test "close 4401: subscribe before connection_ack" do
+  served(quiet) do |url, bus|
+    socket = open(url)
+    subscribe(socket, "1", "{ hello }")
+    heard_close(socket, "4401 Unauthorized")
+  end
+end
+
+test "close 4403: the context is refused" do
+  served(quiet) do |url, bus|
+    socket = open(url)
+    say(socket, %({"type":"connection_init","payload":{"token":"x"}}))
+    heard_close(socket, "4403 Forbidden")
+  end
+end
+
+test "close 4406: no subprotocol the server speaks" do
+  served(quiet) do |url, bus|
+    heard_close(open(url, "soap"), "4406 Subprotocol not acceptable")
+  end
+  served(WSOptions.new(legacy: false)) do |url, bus|
+    heard_close(open(url, "graphql-ws"), "4406 Subprotocol not acceptable")
+  end
+end
+
+test "close 4408: connection_init does not come in time" do
+  served(WSOptions.new(init_timeout_ms: 50, ping_ms: 0)) do |url, bus|
+    socket = open(url)
+    heard_close(socket, "4408 Connection initialisation timeout")
+    # One that came in time is left open.
+    kept = greeted(url)
+    sleep(120)
+    nothing_more(kept)
+    kept.close
+  end
+end
+
+test "close 4409: an id in use" do
+  served(quiet) do |url, bus|
+    socket = greeted(url)
+    watch(socket, "dup", "a")
+    settle(bus, "a", 1)
+    watch(socket, "dup", "a")
+    heard_close(socket, "4409 Subscriber for dup already exists")
+    settle(bus, "a", 0)
+    long = "0123456789" * 12
+    again = greeted(url)
+    watch(again, long, "a")
+    watch(again, long, "a")
+    heard_close(again, "4409 Subscriber already exists")
+  end
+end
+
+test "close 4429: a second connection_init" do
+  served(quiet) do |url, bus|
+    socket = greeted(url)
+    say(socket, %({"type":"connection_init"}))
+    heard_close(socket, "4429 Too many initialisation requests")
+  end
+end
+
+test "an acknowledged socket is pinged, and the older protocol kept alive" do
+  served(WSOptions.new(ping_ms: 20)) do |url, bus|
+    socket = greeted(url)
+    assert_eq %({"type":"ping"}), hear(socket)
+    assert_eq %({"type":"ping"}), hear(socket)
+    socket.close
+    old = open(url, "graphql-ws")
+    say(old, %({"type":"connection_init"}))
+    assert_eq %({"type":"connection_ack"}), hear(old)
+    assert_eq %({"type":"ka"}), hear(old)
+    assert_eq %({"type":"ka"}), hear(old)
+    old.close
+  end
+end
+
+test "the older protocol: start, data, error, stop, complete and connection_terminate" do
+  served(quiet) do |url, bus|
+    socket = open(url, "graphql-ws")
+    say(socket, %({"type":"connection_init"}))
+    assert_eq %({"type":"connection_ack"}), hear(socket)
+    say(socket, %({"id":"1","type":"start","payload":{"query":"{ hello ... on Query @defer { slow } }"}}))
+    assert_eq %({"id":"1","type":"data","payload":{"data":{"hello":"hello, you","slow":"late"}}}), hear(socket)
+    assert_eq %({"id":"1","type":"complete"}), hear(socket)
+    say(socket, %({"id":"2","type":"start","payload":{"query":#{Any.new(needs_name).to_json}}}))
+    assert hear(socket).starts_with?(%({"id":"2","type":"error","payload":[{"message":"Variable))
+    say(socket, %({"id":"3","type":"start","payload":{"query":"subscription { posts(topic: \\"a\\") }"}}))
+    settle(bus, "a", 1)
+    # Starting an id again replaces what ran under it.
+    say(socket, %({"id":"3","type":"start","payload":{"query":"subscription { posts(topic: \\"b\\") }"}}))
+    settle(bus, "a", 0)
+    settle(bus, "b", 1)
+    bus.publish("b", "x")
+    assert_eq %({"id":"3","type":"data","payload":{"data":{"posts":"x"}}}), hear(socket)
+    say(socket, %({"id":"3","type":"stop"}))
+    settle(bus, "b", 0)
+    say(socket, %({"type":"connection_terminate"}))
+    heard_close(socket, "1000 ")
+    refused = open(url, "graphql-ws")
+    say(refused, %({"type":"connection_init","payload":{"token":"x"}}))
+    assert_eq %({"type":"connection_error","payload":{"message":"No entry."}}), hear(refused)
+    heard_close(refused, "4403 Forbidden")
+    early = open(url, "graphql-ws")
+    say(early, %({"id":"1","type":"start","payload":{"query":"{ hello }"}}))
+    heard_close(early, "4401 Unauthorized")
+  end
+end
+
+# A service of one's own that fails for one query.
+class Fragile
+end
+
+impl Service for Fragile
+  def call(request : Request, sink : Sink) : Nil
+    raise "secret" if request.query == "boom"
+    sink.push(Payload.new(Any.new("fine"), true))
+    nil
+  end
+end
+
+def fragile_context(init : Any?) : Context | GraphQLError
+  raise "secret" if init && init["fail"]?
+  NoContext.new
+end
+
+test "a panic ends its operation or socket, not the server, and keeps the text in" do
+  socket = IyiSocket.listen("127.0.0.1", 0)
+  url = "ws://127.0.0.1:#{socket.local_port}/ws"
+  service = Fragile.new
+  group do |g|
+    g.spawn(unit: :same) do
+      Server.serve(socket, workers: 1) do |request|
+        GraphqlIyi::Ws.upgrade(service, request, quiet) { |r, init| fragile_context(init) }
+      end
+    end
+    broken = open(url)
+    say(broken, %({"type":"connection_init","payload":{"fail":true}}))
+    heard_close(broken, "4500 Internal server error")
+    client = greeted(url)
+    subscribe(client, "1", "boom")
+    assert_eq %({"id":"1","type":"error","payload":[{"message":"Internal server error.","extensions":{"code":"INTERNAL_SERVER_ERROR"}}]}), hear(client)
+    subscribe(client, "1", "calm")
+    assert_eq %({"id":"1","type":"next","payload":{"data":"fine"}}), hear(client)
+    assert_eq %({"id":"1","type":"complete"}), hear(client)
+    client.close
+    g.cancel_children
+  end
+end
+
+# --- the client ----------------------------------------------------------------------------------
+
+def connect(g : IyiGroup, url : String) : WSTransport
+  got = WSTransport.connect(g, url)
+  raise got.text unless got.is_a?(WSTransport)
+  got
+end
+
+def ask(client : WSTransport, request : Request) : String
+  got = [] of String
+  stream(client, request) do |p|
+    got << p.to_any.to_json
+    true
+  end
+  got.join(" ")
+end
+
+# Each in a def of its own, so that the task's locals are its own.
+def listen(g : IyiGroup, client : WSTransport, request : Request, heard : Array(String), limit : Int32) : Nil
+  g.spawn(unit: :same) do
+    count = 0
+    stream(client, request) do |p|
+      heard << p.to_any.to_json
+      count += 1
+      count < limit
+    end
+    heard << "over"
+    nil
+  end
+  nil
+end
+
+def posts(topic : String) : Request
+  Request.new("subscription { posts(topic: \"#{topic}\") }")
+end
+
+def reach(heard : Array(String), count : Int32) : Nil
+  while heard.size < count
+    sleep(2)
+  end
+  nil
+end
+
+test "one client socket runs many operations, and cancelling one leaves the others" do
+  served(quiet) do |url, bus|
+    group do |g|
+      client = connect(g, url)
+      assert_eq %({"data":{"hello":"hello, al"}}), ask(client, Request.new("{ hello(name: \"al\") }"))
+      a = [] of String
+      b = [] of String
+      c = [] of String
+      cancelled = posts("b")
+      listen(g, client, posts("a"), a, 100)
+      listen(g, client, cancelled, b, 100)
+      listen(g, client, posts("c"), c, 2)
+      settle(bus, "a", 1)
+      settle(bus, "b", 1)
+      settle(bus, "c", 1)
+      bus.publish("a", "a1")
+      bus.publish("b", "b1")
+      bus.publish("c", "c1")
+      reach(a, 1)
+      reach(b, 1)
+      reach(c, 1)
+      # A query runs beside three subscriptions.
+      assert_eq %({"data":{"hello":"hello, you"}}), ask(client, Request.new("{ hello }"))
+      cancelled.cancel.cancel
+      settle(bus, "b", 0)
+      reach(b, 2)
+      assert_eq 1, bus.subscribers("a")
+      assert_eq 1, bus.subscribers("c")
+      # A sink that says false ends its operation too.
+      bus.publish("c", "c2")
+      settle(bus, "c", 0)
+      bus.publish("a", "a2")
+      reach(a, 2)
+      assert_eq %({"data":{"posts":"a1"}}) + "," + %({"data":{"posts":"a2"}}), a.join(",")
+      assert_eq %({"data":{"posts":"b1"}}) + ",over", b.join(",")
+      assert_eq 3, c.size
+      client.close
+      reach(a, 4)
+      assert a[2].includes?("NETWORK_ERROR")
+      assert_eq "over", a[3]
+      settle(bus, "a", 0)
+      assert ask(client, Request.new("{ hello }")).includes?("The socket is closed.")
+    end
+  end
+end
+
+test "a client reads errors and increments, and hears why it was refused" do
+  served(quiet) do |url, bus|
+    group do |g|
+      client = connect(g, url)
+      assert ask(client, Request.new(needs_name)).starts_with?(%({"errors":[{"message":"Variable))
+      deferred = Request.new("{ hello ... on Query @defer(label: \"d\") { slow } }", incremental: Incremental::V2)
+      assert_eq %({"data":{"hello":"hello, you"},"pending":[{"id":"0","path":[],"label":"d"}],"hasNext":true} {"incremental":[{"id":"0","data":{"slow":"late"}}],"completed":[{"id":"0"}],"hasNext":false}), ask(client, deferred)
+      client.close
+      refused = WSTransport.connect(g, url, Any.new({"token" => Any.new("x")}))
+      assert refused.is_a?(GraphQLError)
+      assert_eq "The socket closed: 4403 Forbidden", refused.text if refused.is_a?(GraphQLError)
+      missing = WSTransport.connect(g, "ws://127.0.0.1:1/ws")
+      assert missing.is_a?(GraphQLError)
+    end
+  end
+  served(WSOptions.new(ping_ms: 10, incremental: Incremental::Legacy)) do |url, bus|
+    group do |g|
+      client = connect(g, url)
+      # The client answers the server's pings while it waits.
+      sleep(40)
+      got = ask(client, Request.new("{ hello ... on Query @defer(label: \"d\") { slow } }"))
+      assert_eq %({"data":{"hello":"hello, you"},"hasNext":true} {"pending":[{"id":"0","path":[],"label":"d"}],"incremental":[{"id":"0","data":{"slow":"late"}}],"completed":[{"id":"0"}],"hasNext":false}), got
+      client.close
+    end
+  end
+end

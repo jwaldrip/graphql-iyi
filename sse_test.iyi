@@ -1,0 +1,419 @@
+module sse_test
+
+import std/http
+import std/http::{Server, HTTP, Response}
+import std/sse::{EventParser}
+import std/socket::{IyiSocket}
+import std/json::{JSON, Any}
+import dsl::*
+import engine
+import execution::{Source, Later, Call}
+import pubsub::{PubSub}
+import sse
+import sse::{Streams, SSETransport}
+import wire::{Context, NoContext, Request, Payload, GraphQLError, Incremental, stream}
+
+class Query
+  graphql_type
+
+  @[Field]
+  def hello(name : String = "you") : String
+    "hello, #{name}"
+  end
+
+  @[Field]
+  def slow(info : Call) : Later(String)
+    info.async do
+      sleep(20)
+      "late"
+    end
+  end
+end
+
+class Mutation
+  graphql_type
+
+  @[Field]
+  def shout(word : String) : String
+    word + "!"
+  end
+end
+
+class Subscription
+  graphql_type
+
+  def initialize(@bus : PubSub(String))
+  end
+
+  @[Field]
+  def posts(topic : String) : Source(String)
+    @bus.subscribe(topic)
+  end
+end
+
+# Runs *use* against a server with its default workers, and fails rather than hangs. `/events` is
+# the single-connection mode; every other path the distinct one.
+def served(heartbeat_ms : Int32, &use : String, PubSub(String) -> Nil) : Nil
+  bus = PubSub(String).new
+  engine = GraphqlIyi::Engine.build(query: Query.new, mutation: Mutation.new, subscription: Subscription.new(bus))
+  streams = Streams.new(2, heartbeat_ms)
+  socket = IyiSocket.listen("127.0.0.1", 0)
+  url = "http://127.0.0.1:#{socket.local_port}"
+  group do |g|
+    g.spawn do
+      Server.serve(socket) do |request|
+        case request.path
+        when "/events" then streams.answer(engine, request) { |r| NoContext.new }
+        else                GraphqlIyi::Sse.answer(engine, request, heartbeat_ms) { |r| NoContext.new }
+        end
+      end
+    end
+    g.spawn(unit: :same) do
+      raise "the test took over 20 s" if sleep(20000).nil?
+      nil
+    end
+    use.call(url, bus)
+    g.cancel_children
+  end
+  nil
+end
+
+def settle(bus : PubSub(String), topic : String, count : Int32) : Nil
+  while bus.subscribers(topic) != count
+    sleep(2)
+  end
+  nil
+end
+
+# The events and comments of one stream, read in a task of their own.
+class Heard
+  getter status : Int32
+  getter events : Array(String)
+  getter comments : Int32
+  getter over : Bool
+
+  def initialize
+    @status = 0
+    @events = [] of String
+    @comments = 0
+    @over = false
+  end
+
+  def began(status : Int32) : Nil
+    @status = status
+  end
+
+  def add(piece : String, parser : EventParser) : Nil
+    piece.split('\n').each do |line|
+      @comments += 1 if line == ":"
+      nil
+    end
+    parser.feed(piece) do |event|
+      @events << "#{event.event} #{event.data}"
+      nil
+    end
+  end
+
+  def ended : Nil
+    @over = true
+  end
+
+  def await(count : Int32) : Nil
+    while @events.size < count && !@over
+      sleep(2)
+    end
+  end
+
+  def await_end : Nil
+    while !@over
+      sleep(2)
+    end
+  end
+
+  def await_status : Nil
+    while @status == 0 && !@over
+      sleep(2)
+    end
+  end
+end
+
+def read_stream(response : Response, heard : Heard) : Nil
+  heard.began(response.status)
+  reader = response.body_io
+  parser = EventParser.new
+  while true
+    piece = reader.read(4096)
+    break unless piece.is_a?(String) && piece.bytesize > 0
+    heard.add(piece, parser)
+  end
+  nil
+end
+
+# Opens a stream in *g*; cancelling *g* drops its connection.
+def open(g : IyiGroup, method : String, url : String, headers : Hash(String, String), body : String = "") : Heard
+  heard = Heard.new
+  g.spawn(unit: :same) do
+    HTTP.open(method, url, headers, body) { |response| read_stream(response, heard) }
+    heard.ended
+    nil
+  end
+  heard.await_status
+  heard
+end
+
+def post_headers : Hash(String, String)
+  {"Content-Type" => "application/json", "Accept" => "text/event-stream"}
+end
+
+def body_of(query : String, id : String? = nil) : String
+  h = {"query" => Any.new(query)}
+  h["extensions"] = Any.new({"operationId" => Any.new(id)}) if id
+  Any.new(h).to_json
+end
+
+def posts(topic : String) : String
+  "subscription { posts(topic: \"#{topic}\") }"
+end
+
+# A distinct-connection stream, read to its end.
+def whole(url : String, body : String, headers : Hash(String, String) = post_headers) : String
+  got = HTTP.request("POST", url, headers, body)
+  raise "no answer: " + got.message unless got.is_a?(Response)
+  "#{got.status} #{got.body}"
+end
+
+def status_of(method : String, url : String, headers : Hash(String, String) = {} of String => String, body : String = "") : String
+  got = HTTP.request(method, url, headers, body)
+  raise "no answer: " + got.message unless got.is_a?(Response)
+  "#{got.status} #{got.body}"
+end
+
+test "a distinct connection is next events, then an empty complete" do
+  served(0) do |url, bus|
+    assert_eq "200 :\nevent: next\ndata: {\"data\":{\"hello\":\"hello, you\"}}\n\nevent: complete\ndata:\n\n", whole(url, body_of("{ hello }"))
+    got = HTTP.request("GET", url + "/?query=%7Bhello%7D", {"Accept" => "text/event-stream"})
+    assert got.is_a?(Response)
+    if got.is_a?(Response)
+      assert_eq "text/event-stream", got.header("Content-Type")
+      assert_eq "no-cache", got.header("Cache-Control")
+      assert got.body.includes?(%(data: {"data":{"hello":"hello, you"}}))
+    end
+    # A refused document is a `next` with errors, then `complete`.
+    refused = whole(url, body_of("{"))
+    assert refused.starts_with?("200 :\nevent: next\ndata: {\"errors\":[{\"message\":\"Syntax Error:")
+    assert refused.ends_with?("\n\nevent: complete\ndata:\n\n")
+  end
+end
+
+test "a GET runs no mutation, and only JSON may be posted" do
+  served(0) do |url, bus|
+    got = status_of("GET", url + "/?query=mutation%7Bshout(word%3A%22a%22)%7D", {"Accept" => "text/event-stream"})
+    assert got.includes?("METHOD_NOT_ALLOWED")
+    assert whole(url, body_of("mutation { shout(word: \"a\") }")).includes?(%({"data":{"shout":"a!"}}))
+    assert status_of("POST", url, {"Content-Type" => "text/plain"}, body_of("{ hello }")).starts_with?("415 ")
+    assert status_of("POST", url, post_headers, "[1]").starts_with?("400 ")
+    assert status_of("GET", url + "/?query=%7Bhello%7D&variables=nope").starts_with?("400 ")
+    assert status_of("PUT", url).starts_with?("405 ")
+  end
+end
+
+test "@defer arrives as next events, in the Legacy shape when Accept asks for it" do
+  served(0) do |url, bus|
+    body = body_of("{ hello ... on Query @defer(label: \"d\") { slow } }")
+    got = whole(url, body)
+    assert got.includes?(%(data: {"data":{"hello":"hello, you"},"pending":[{"id":"0","path":[],"label":"d"}],"hasNext":true}\n\n))
+    assert got.includes?(%(data: {"incremental":[{"id":"0","data":{"slow":"late"}}],"completed":[{"id":"0"}],"hasNext":false}\n\n))
+    legacy = whole(url, body, {"Content-Type" => "application/json", "Accept" => "text/event-stream; deferSpec=20220824"})
+    assert legacy.includes?(%(data: {"incremental":[{"path":[],"label":"d","data":{"slow":"late"}}],"hasNext":false}\n\n))
+  end
+end
+
+test "a reader that leaves a quiet subscription is found by the heartbeat" do
+  served(20) do |url, bus|
+    group do |g|
+      heard = open(g, "POST", url, post_headers, body_of(posts("a")))
+      settle(bus, "a", 1)
+      bus.publish("a", "one")
+      heard.await(1)
+      assert_eq "next {\"data\":{\"posts\":\"one\"}}", heard.events[0]
+      while heard.comments < 3
+        sleep(5)
+      end
+      g.cancel_children
+    end
+    settle(bus, "a", 0)
+    assert_eq 0, bus.subscribers("a")
+  end
+end
+
+# --- single connection ---------------------------------------------------------------------------
+
+def reserve(url : String) : String
+  got = HTTP.request("PUT", url + "/events")
+  raise "no answer: " + got.message unless got.is_a?(Response)
+  assert_eq 201, got.status
+  assert_eq "text/plain; charset=utf-8", got.header("Content-Type")
+  got.body
+end
+
+def token_headers(token : String) : Hash(String, String)
+  {"Content-Type" => "application/json", "X-GraphQL-Event-Stream-Token" => token, "Accept" => "text/event-stream"}
+end
+
+def submit(url : String, token : String, id : String, query : String) : String
+  status_of("POST", url + "/events", token_headers(token), body_of(query, id))
+end
+
+def withdraw(url : String, token : String, id : String) : String
+  status_of("DELETE", url + "/events?operationId=#{id}", token_headers(token))
+end
+
+test "a reserved stream: PUT, GET, POST, DELETE" do
+  served(20) do |url, bus|
+    token = reserve(url)
+    assert_eq 32, token.bytesize
+    # What is posted before the stream opens waits for it.
+    assert_eq "202 ", submit(url, token, "q", "{ hello }")
+    group do |g|
+      heard = open(g, "GET", url + "/events?token=#{token}", {"Accept" => "text/event-stream"})
+      assert_eq 200, heard.status
+      heard.await(2)
+      assert_eq "next {\"id\":\"q\",\"payload\":{\"data\":{\"hello\":\"hello, you\"}}}", heard.events[0]
+      assert_eq "complete {\"id\":\"q\"}", heard.events[1]
+      assert status_of("GET", url + "/events", token_headers(token)).starts_with?("409 ")
+      assert_eq "202 ", submit(url, token, "1", posts("a"))
+      assert_eq "202 ", submit(url, token, "2", posts("b"))
+      assert_eq "202 ", submit(url, token, "3", posts("c"))
+      assert submit(url, token, "1", posts("a")).starts_with?("409 ")
+      settle(bus, "a", 1)
+      settle(bus, "b", 1)
+      settle(bus, "c", 1)
+      bus.publish("a", "a1")
+      heard.await(3)
+      bus.publish("b", "b1")
+      heard.await(4)
+      bus.publish("c", "c1")
+      heard.await(5)
+      assert_eq "next {\"id\":\"1\",\"payload\":{\"data\":{\"posts\":\"a1\"}}}", heard.events[2]
+      assert_eq "next {\"id\":\"2\",\"payload\":{\"data\":{\"posts\":\"b1\"}}}", heard.events[3]
+      assert_eq "next {\"id\":\"3\",\"payload\":{\"data\":{\"posts\":\"c1\"}}}", heard.events[4]
+      assert_eq "200 ", withdraw(url, token, "2")
+      settle(bus, "b", 0)
+      assert_eq 1, bus.subscribers("a")
+      assert_eq 1, bus.subscribers("c")
+      assert withdraw(url, token, "2").starts_with?("404 ")
+      bus.publish("a", "a2")
+      heard.await(6)
+      bus.publish("c", "c2")
+      heard.await(7)
+      assert_eq "next {\"id\":\"1\",\"payload\":{\"data\":{\"posts\":\"a2\"}}}", heard.events[5]
+      assert_eq "next {\"id\":\"3\",\"payload\":{\"data\":{\"posts\":\"c2\"}}}", heard.events[6]
+      # A cancelled id is free for a new operation, which the old one writes nothing under.
+      assert_eq "202 ", submit(url, token, "2", posts("d"))
+      settle(bus, "d", 1)
+      bus.publish("d", "d1")
+      heard.await(8)
+      assert_eq "next {\"id\":\"2\",\"payload\":{\"data\":{\"posts\":\"d1\"}}}", heard.events[7]
+      assert_eq 8, heard.events.size
+      g.cancel_children
+    end
+    # Dropping the stream ends what it ran, and its reservation.
+    settle(bus, "a", 0)
+    settle(bus, "c", 0)
+    settle(bus, "d", 0)
+    assert submit(url, token, "9", "{ hello }").starts_with?("404 ")
+    assert status_of("GET", url + "/events", token_headers(token)).starts_with?("404 ")
+  end
+end
+
+test "a reserved stream refuses what it cannot run" do
+  served(0) do |url, bus|
+    token = reserve(url)
+    assert submit(url, "nobody", "1", "{ hello }").starts_with?("404 ")
+    assert status_of("POST", url + "/events", token_headers(token), body_of("{ hello }")).includes?("Operation ID is missing.")
+    assert status_of("POST", url + "/events", {"X-GraphQL-Event-Stream-Token" => token, "Content-Type" => "text/plain"}, "x").starts_with?("415 ")
+    assert status_of("DELETE", url + "/events", token_headers(token)).starts_with?("400 ")
+    assert status_of("DELETE", url + "/events?operationId=1").starts_with?("400 ")
+    assert status_of("PATCH", url + "/events", token_headers(token)).starts_with?("405 ")
+    # With no token the request is its own stream.
+    assert status_of("POST", url + "/events", post_headers, body_of("{ hello }")).includes?("event: complete")
+    # The capacity is 2: the oldest reservation nobody opened makes room.
+    second = reserve(url)
+    third = reserve(url)
+    assert submit(url, token, "1", "{ hello }").starts_with?("404 ")
+    assert_eq "202 ", submit(url, second, "1", "{ hello }")
+    assert_eq "202 ", submit(url, third, "1", "{ hello }")
+  end
+end
+
+# --- the client ----------------------------------------------------------------------------------
+
+def ask(client : SSETransport, request : Request) : String
+  got = [] of String
+  stream(client, request) do |p|
+    got << p.to_any.to_json
+    true
+  end
+  got.join(" ")
+end
+
+def listen(g : IyiGroup, client : SSETransport, request : Request, heard : Array(String), limit : Int32) : Nil
+  g.spawn(unit: :same) do
+    count = 0
+    stream(client, request) do |p|
+      heard << p.to_any.to_json
+      count += 1
+      count < limit
+    end
+    heard << "over"
+    nil
+  end
+  nil
+end
+
+def reach(heard : Array(String), count : Int32) : Nil
+  while heard.size < count
+    sleep(2)
+  end
+  nil
+end
+
+test "the transport reads answers, increments and events, and cancels by leaving" do
+  served(20) do |url, bus|
+    client = SSETransport.new(url + "/graphql")
+    assert_eq %({"data":{"hello":"hello, al"}}), ask(client, Request.new("{ hello(name: \"al\") }"))
+    assert ask(client, Request.new("{")).starts_with?(%({"errors":[{"message":"Syntax Error:))
+    deferred = "{ hello ... on Query @defer(label: \"d\") { slow } }"
+    assert_eq %({"data":{"hello":"hello, you"},"pending":[{"id":"0","path":[],"label":"d"}],"hasNext":true} {"incremental":[{"id":"0","data":{"slow":"late"}}],"completed":[{"id":"0"}],"hasNext":false}), ask(client, Request.new(deferred, incremental: Incremental::V2))
+    assert_eq %({"data":{"hello":"hello, you"},"hasNext":true} {"pending":[{"id":"0","path":[],"label":"d"}],"incremental":[{"id":"0","data":{"slow":"late"}}],"completed":[{"id":"0"}],"hasNext":false}), ask(client, Request.new(deferred, incremental: Incremental::Legacy))
+    assert ask(SSETransport.new("http://127.0.0.1:1/graphql"), Request.new("{ hello }")).includes?("NETWORK_ERROR")
+    # An answer that is not an event stream is read for its errors.
+    assert_eq %({"errors":[{"message":"Operation ID is missing.","extensions":{"code":"BAD_REQUEST"}}]}), ask(SSETransport.new(url + "/events", {"X-GraphQL-Event-Stream-Token" => "nobody"}), Request.new("{ hello }"))
+    group do |g|
+      a = [] of String
+      b = [] of String
+      c = [] of String
+      cancelled = Request.new(posts("b"))
+      listen(g, client, Request.new(posts("a")), a, 100)
+      listen(g, client, cancelled, b, 100)
+      listen(g, client, Request.new(posts("c")), c, 1)
+      settle(bus, "a", 1)
+      settle(bus, "b", 1)
+      settle(bus, "c", 1)
+      cancelled.cancel.cancel
+      reach(b, 1)
+      settle(bus, "b", 0)
+      assert_eq "over", b.join(",")
+      # A sink that says false leaves too.
+      bus.publish("c", "c1")
+      reach(c, 2)
+      settle(bus, "c", 0)
+      bus.publish("a", "a1")
+      reach(a, 1)
+      assert_eq %({"data":{"posts":"a1"}}), a[0]
+      assert_eq 1, bus.subscribers("a")
+      g.cancel_children
+    end
+    settle(bus, "a", 0)
+  end
+end

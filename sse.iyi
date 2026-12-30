@@ -1,24 +1,517 @@
 module sse
 
 import std/http
-import std/http::{Response}
-import wire::{Service, Sink, Request, Context}
+import std/http::{HTTP, Response, BodyWriter}
+import std/sse::{EventWriter, EventParser}
+import std/json::{JSON, Any}
+import std/mutex::{Mutex}
+import std/random::{Random}
+import std/text
+import wire::{Service, Sink, Request, Payload, Context, GraphQLError, Incremental, BlockSink}
+import encoding::{Encoder}
+import ws::{request_of, payload_of, contained, Incoming}
 
-# graphql-sse, distinct connections: the request's own response is the event stream.
-pub def answer(service : Service, request : ::Std::Http::Request, &context : ::Std::Http::Request -> Context) : Response
-  Response.new(501, "slice S", {"Content-Type" => "text/plain"})
+# graphql-sse, distinct connections: the request's own response is the event stream. `POST` a
+# JSON body, or `GET` a query. A comment goes out every *heartbeat_ms* (0: never), which is how a
+# reader that left a quiet subscription is found.
+pub def answer(service : Service, request : ::Std::Http::Request, heartbeat_ms : Int32 = 12000, &context : ::Std::Http::Request -> Context) : Response
+  distinct_answer(service, request, heartbeat_ms, context)
+end
+
+def distinct_answer(service : Service, request : ::Std::Http::Request, heartbeat_ms : Int32, context : Proc(::Std::Http::Request, Context)) : Response
+  r = incoming(request)
+  return r if r.is_a?(Response)
+  r.context = context.call(request)
+  r.incremental = wanted(request)
+  Response.stream(200, stream_headers) do |writer|
+    distinct(service, r, Events.new(writer), heartbeat_ms)
+  end
+end
+
+def distinct(service : Service, request : Request, events : Events, heartbeat_ms : Int32) : Nil
+  group do |g|
+    # A first comment sends the head before anything has happened.
+    events.comment
+    if heartbeat_ms > 0
+      g.spawn(unit: :same) do
+        request.cancel.cancel unless events.beat(heartbeat_ms)
+        nil
+      end
+    end
+    encoder = Encoder.new(request.incremental)
+    sink = BlockSink.new(->(p : Payload) { events.payload(encoder, p, nil) })
+    unless contained { service.call(request, sink) }
+      events.payload(encoder, internal_error, nil)
+    end
+    events.send("", "complete", nil)
+    events.seal
+    g.cancel_children
+  end
+  nil
+end
+
+def internal_error : Payload
+  Payload.new(errors: [GraphQLError.new("Internal server error.", "INTERNAL_SERVER_ERROR")])
+end
+
+def stream_headers : Hash(String, String)
+  {"Content-Type" => "text/event-stream", "Cache-Control" => "no-cache", "Vary" => "Accept", "X-Accel-Buffering" => "no"}
+end
+
+def refused(status : Int32, message : String, code : String = "BAD_REQUEST", headers : Hash(String, String) = {} of String => String) : Response
+  headers["Content-Type"] = "application/json; charset=utf-8"
+  Response.new(status, Payload.new(errors: [GraphQLError.new(message, code)]).to_any.to_json, headers)
+end
+
+# The Legacy shape of @defer and @stream for a reader that asks for it, else V2.
+def wanted(request : ::Std::Http::Request) : Incremental
+  accept = request.header("Accept") || ""
+  accept.includes?("deferSpec=20220824") ? Incremental::Legacy : Incremental::V2
+end
+
+# A browser may post a `text/plain` body across origins without asking first; JSON it may not.
+def json_body?(request : ::Std::Http::Request) : Bool
+  content_type = request.header("Content-Type")
+  content_type ? content_type.split(';')[0].strip.downcase == "application/json" : false
+end
+
+def json_object(text : String) : Hash(String, Any)?
+  parsed = JSON.parse?(text)
+  parsed ? parsed.as_h? : nil
+end
+
+# The request a `GET` or `POST` describes, or the response that refuses it.
+def incoming(request : ::Std::Http::Request) : Request | Response
+  case request.method
+  when "GET" then from_query(request)
+  when "POST"
+    return refused(415, "The content type must be application/json.") unless json_body?(request)
+    h = json_object(request.body)
+    return refused(400, "The body must be a JSON object.") unless h
+    r = request_of(h)
+    r.is_a?(GraphQLError) ? refused(400, r.text) : r
+  else
+    refused(405, "Only GET and POST are served.", "METHOD_NOT_ALLOWED", {"Allow" => "GET, POST"})
+  end
+end
+
+def from_query(request : ::Std::Http::Request) : Request | Response
+  form = request.form
+  h = {} of String => Any
+  if query = form["query"]?
+    h["query"] = Any.new(query)
+  end
+  if name = form["operationName"]?
+    h["operationName"] = Any.new(name)
+  end
+  if document = form["documentId"]? || form["doc_id"]? || form["id"]?
+    h["documentId"] = Any.new(document)
+  end
+  if variables = form["variables"]?
+    parsed = JSON.parse?(variables)
+    return refused(400, "\"variables\" must be an object.") unless parsed
+    h["variables"] = parsed
+  end
+  if extensions = form["extensions"]?
+    parsed = JSON.parse?(extensions)
+    return refused(400, "\"extensions\" must be an object.") unless parsed
+    h["extensions"] = parsed
+  end
+  r = request_of(h)
+  return refused(400, r.text) if r.is_a?(GraphQLError)
+  # Queries only: a `GET` needs no preflight.
+  r.read_only = true
+  r
+end
+
+# One operation of an event stream. Stopped or finished, it writes nothing more.
+class Operation
+  getter seq : Int32
+  getter request : Request
+  property live : Bool
+
+  def initialize(@seq : Int32, @request : Request)
+    @live = true
+  end
+
+  def stop : Nil
+    @live = false
+    @request.cancel.cancel
+  end
+end
+
+# The event stream of one response, written by one task at a time: operations and the heartbeat
+# share it.
+class Events
+  # A reserved stream's reader asked for the Legacy shape.
+  property legacy : Bool
+
+  def initialize(writer : BodyWriter)
+    @writer = EventWriter.new(writer)
+    @busy = false
+    @sealed = false
+    @legacy = false
+  end
+
+  # False when the reader is gone, or *op* has been stopped: that is asked once it is this
+  # task's turn, so nothing of a stopped operation follows a newer one under its id.
+  def send(data : String, event : String, op : Operation?) : Bool
+    return false unless claim
+    return false if op && !op.live
+    @busy = true
+    sent = @writer.send(data, event: event)
+    @busy = false
+    sent.nil?
+  end
+
+  def comment : Bool
+    return false unless claim
+    @busy = true
+    sent = @writer.comment
+    @busy = false
+    sent.nil?
+  end
+
+  # Each object of *payload* as a `next`, inside `{"id":...,"payload":...}` when *id* is given.
+  def payload(encoder : Encoder, payload : Payload, id : String?, op : Operation? = nil) : Bool
+    values = encoder.encode(payload)
+    i = 0
+    while i < values.size
+      value = id ? Any.new({"id" => Any.new(id), "payload" => values[i]}) : values[i]
+      return false unless send(value.to_json, "next", op)
+      i += 1
+    end
+    true
+  end
+
+  # Comments until cancelled or sealed; false when one could not be written.
+  def beat(ms : Int32) : Bool
+    while sleep(ms).nil?
+      return @sealed unless comment
+    end
+    true
+  end
+
+  # Nothing more is written.
+  def seal : Nil
+    claim
+    @sealed = true
+  end
+
+  private def claim : Bool
+    while @busy
+      return false unless sleep(1).nil?
+    end
+    !@sealed
+  end
+end
+
+# --- single connection ---------------------------------------------------------------------------
+
+# What a request asks of the task that holds a reserved stream. Every request may arrive on
+# another worker, so this crosses threads and holds only text.
+struct Job
+  getter id : String
+  getter seq : Int32
+  getter cancels : Bool
+  getter method : String
+  getter path : String
+  getter query : String?
+  getter headers : String
+  getter body : String
+  getter remote : String?
+
+  def initialize(@id : String, @seq : Int32, @cancels : Bool, @method : String, @path : String, @query : String?, @headers : String, @body : String, @remote : String?)
+  end
+
+  def numbered(seq : Int32) : Job
+    Job.new(@id, seq, @cancels, @method, @path, @query, @headers, @body, @remote)
+  end
+end
+
+# A reserved stream, only ever touched inside the registry's lock.
+class Reservation
+  getter jobs : Channel(Job)
+  # The operations accepted and not over, by id; the number tells a reused id's apart.
+  getter ops : Hash(String, Int32)
+  property open : Bool
+  property seq : Int32
+
+  def initialize
+    @jobs = Channel(Job).new(256)
+    @ops = {} of String => Int32
+    @open = false
+    @seq = 0
+  end
+end
+
+# Drops the oldest reservation nobody has opened; false when every one is in use.
+def evict(held : Hash(String, Reservation)) : Bool
+  idle = held.keys.find { |k| !held[k].open }
+  return false if idle.nil?
+  if gone = held[idle]?
+    held.delete(idle)
+    gone.jobs.close
+  end
+  true
+end
+
+def accept_job(held : Hash(String, Reservation), token : String, job : Job) : Int32
+  r = held[token]?
+  return 404 unless r
+  return 409 if r.ops.has_key?(job.id)
+  return 429 unless r.jobs.send_ready?
+  r.seq += 1
+  r.ops[job.id] = r.seq
+  r.jobs.send(job.numbered(r.seq))
+  202
+end
+
+def revoke_job(held : Hash(String, Reservation), token : String, id : String) : Int32
+  r = held[token]?
+  return 404 unless r
+  seq = r.ops[id]?
+  return 404 unless seq
+  return 429 unless r.jobs.send_ready?
+  r.ops.delete(id)
+  r.jobs.send(Job.new(id, seq, true, "", "", nil, "", "", nil))
+  200
+end
+
+def headers_text(headers : Hash(String, String)) : String
+  h = {} of String => Any
+  headers.each do |k, v|
+    h[k] = Any.new(v)
+    nil
+  end
+  Any.new(h).to_json
+end
+
+def headers_of(text : String) : Hash(String, String)
+  headers = {} of String => String
+  if h = json_object(text)
+    h.each do |k, v|
+      if s = v.as_s?
+        headers[k] = s
+      end
+      nil
+    end
+  end
+  headers
 end
 
 # graphql-sse, single connection: the reservations a server holds. Share; one per process.
+# `PUT` reserves a stream, `GET` opens it, `POST` runs an operation whose results go to it, and
+# `DELETE ?operationId=` stops one. A request with no token is served as `answer` serves it.
+# At *capacity* the oldest reservation nobody opened makes room.
 pub class Streams
-  def initialize(@capacity : Int32 = 10000)
+  def initialize(@capacity : Int32 = 10000, @heartbeat_ms : Int32 = 12000)
+    @held = Mutex(Hash(String, Reservation)).new { {} of String => Reservation }
   end
 
+  # Answers one request of the protocol; the block makes each operation's context from the
+  # request that asked for it.
   def answer(service : Service, request : ::Std::Http::Request, &context : ::Std::Http::Request -> Context) : Response
-    Response.new(501, "slice S", {"Content-Type" => "text/plain"})
+    token = request.header("X-GraphQL-Event-Stream-Token") || request.form["token"]?
+    return reserve if request.method == "PUT"
+    if token.nil?
+      return distinct_answer(service, request, @heartbeat_ms, context) if request.method == "GET" || request.method == "POST"
+      return refused(400, "The stream token is missing.")
+    end
+    case request.method
+    when "GET"    then connect(service, request, token, context)
+    when "POST"   then submit(request, token)
+    when "DELETE" then revoke(request, token)
+    else               refused(405, "Only PUT, GET, POST and DELETE are served.", "METHOD_NOT_ALLOWED", {"Allow" => "PUT, GET, POST, DELETE"})
+    end
+  end
+
+  private def reserve : Response
+    token = Random::Secure.hex(16)
+    capacity = @capacity
+    made = @held.get do |h|
+      room = h.size < capacity || evict(h)
+      h[token] = Reservation.new if room
+      room
+    end
+    return refused(503, "Too many event streams are reserved.") unless made == true
+    Response.new(201, token, {"Content-Type" => "text/plain; charset=utf-8"})
+  end
+
+  private def connect(service : Service, request : ::Std::Http::Request, token : String, context : Proc(::Std::Http::Request, Context)) : Response
+    status = @held.get { |h| (r = h[token]?) ? (r.open ? 409 : 200) : 404 }
+    return refused(404, "Stream not found.") if status == 404
+    return refused(409, "The stream is already open.") unless status == 200
+    legacy = wanted(request).legacy?
+    Response.stream(200, stream_headers) do |writer|
+      events = Events.new(writer)
+      events.legacy = legacy
+      serve(service, token, events, context)
+    end
+  end
+
+  # The task that writes the stream runs its operations too: a `Request` and its context belong
+  # to one thread.
+  private def serve(service : Service, token : String, events : Events, context : Proc(::Std::Http::Request, Context)) : Nil
+    jobs = @held.get do |h|
+      r = h[token]?
+      if r && !r.open
+        r.open = true
+        r.jobs
+      end
+    end
+    return unless jobs.is_a?(Channel(Job))
+    events.comment
+    attend(service, token, jobs, events, context)
+    release(token)
+    nil
+  end
+
+  private def attend(service : Service, token : String, jobs : Channel(Job), events : Events, context : Proc(::Std::Http::Request, Context)) : Nil
+    live = {} of String => Operation
+    group do |g|
+      ms = @heartbeat_ms
+      if ms > 0
+        g.spawn(unit: :same) do
+          jobs.close unless events.beat(ms)
+          nil
+        end
+      end
+      while true
+        job = jobs.receive
+        break unless job.is_a?(Job)
+        job.cancels ? withdraw(live, job) : begin_job(g, service, token, jobs, events, context, live, job)
+      end
+      live.values.each do |op|
+        op.stop
+        nil
+      end
+      events.seal
+      g.cancel_children
+    end
+    nil
+  end
+
+  private def withdraw(live : Hash(String, Operation), job : Job) : Nil
+    if (op = live[job.id]?) && op.seq == job.seq
+      live.delete(job.id)
+      op.stop
+    end
+    nil
+  end
+
+  # A def of its own: a local captured inside a loop body is one variable for every turn of it.
+  private def begin_job(g : IyiGroup, service : Service, token : String, jobs : Channel(Job), events : Events, context : Proc(::Std::Http::Request, Context), live : Hash(String, Operation), job : Job) : Nil
+    h = json_object(job.body)
+    return unless h
+    request = request_of(h)
+    return if request.is_a?(GraphQLError)
+    op = Operation.new(job.seq, request)
+    live[job.id] = op
+    g.spawn(unit: :same) do
+      ran = contained { perform(service, jobs, events, context, job, op) }
+      finish(token, jobs, events, live, job.id, op, ran)
+    end
+    nil
+  end
+
+  private def perform(service : Service, jobs : Channel(Job), events : Events, context : Proc(::Std::Http::Request, Context), job : Job, op : Operation) : Nil
+    return unless op.live
+    http = ::Std::Http::Request.new(job.method, job.path, job.query, headers_of(job.headers), job.body, remote_address: job.remote)
+    request = op.request
+    request.context = context.call(http)
+    # The stream's reader or the operation's sender may ask for Legacy.
+    request.incremental = events.legacy || wanted(http).legacy? ? Incremental::Legacy : Incremental::V2
+    return unless op.live
+    encoder = Encoder.new(request.incremental)
+    sink = BlockSink.new(->(p : Payload) { deliver(jobs, events, encoder, p, job.id, op) })
+    service.call(request, sink)
+    nil
+  end
+
+  # An operation is over: its `complete`, unless it was stopped.
+  private def finish(token : String, jobs : Channel(Job), events : Events, live : Hash(String, Operation), id : String, op : Operation, ran : Bool) : Nil
+    return unless op.live
+    deliver(jobs, events, Encoder.new(Incremental::V2), internal_error, id, op) unless ran
+    # The id is free before the reader hears that it is.
+    forget(token, id, op.seq)
+    events.send(Any.new({"id" => Any.new(id)}).to_json, "complete", op)
+    op.live = false
+    if (held = live[id]?) && held.object_id == op.object_id
+      live.delete(id)
+    end
+    nil
+  end
+
+  private def deliver(jobs : Channel(Job), events : Events, encoder : Encoder, payload : Payload, id : String, op : Operation) : Bool
+    return false unless op.live
+    return true if events.payload(encoder, payload, id, op)
+    # A write that failed for a stopped operation says nothing about the reader.
+    jobs.close if op.live
+    false
+  end
+
+  private def submit(request : ::Std::Http::Request, token : String) : Response
+    return refused(415, "The content type must be application/json.") unless json_body?(request)
+    text = request.body
+    h = json_object(text)
+    return refused(400, "The body must be a JSON object.") unless h
+    extensions = (x = h["extensions"]?) ? x.as_h? : nil
+    id = extensions && (i = extensions["operationId"]?) ? i.as_s? : nil
+    return refused(400, "Operation ID is missing.") if id.nil? || id.empty?
+    checked = request_of(h)
+    return refused(400, checked.text) if checked.is_a?(GraphQLError)
+    job = Job.new(id, 0, false, request.method, request.path, request.query, headers_text(request.headers), text, request.remote_address)
+    status = @held.get { |held| accept_job(held, token, job) }
+    case status
+    when 202 then Response.new(202, "")
+    when 404 then refused(404, "Stream not found.")
+    when 409 then refused(409, "Operation with ID already exists.")
+    else          refused(429, "The stream has too many operations waiting.")
+    end
+  end
+
+  private def revoke(request : ::Std::Http::Request, token : String) : Response
+    id = request.form["operationId"]?
+    return refused(400, "Operation ID is missing.") unless id
+    status = @held.get { |held| revoke_job(held, token, id) }
+    case status
+    when 200 then Response.new(200, "")
+    when 404 then refused(404, "Stream or operation not found.")
+    else          refused(429, "The stream has too many operations waiting.")
+    end
+  end
+
+  private def forget(token : String, id : String, seq : Int32) : Nil
+    @held.lock do |h|
+      if (r = h[token]?) && r.ops[id]? == seq
+        r.ops.delete(id)
+      end
+      nil
+    end
+    nil
+  end
+
+  private def release(token : String) : Nil
+    # Asked again when a cancelled task is refused the lock, or the reservation would stay.
+    while true
+      done = @held.lock do |h|
+        if r = h[token]?
+          h.delete(token)
+          r.jobs.close
+        end
+        nil
+      end
+      break if done.nil?
+    end
+    nil
   end
 end
 
+# --- the client ----------------------------------------------------------------------------------
+
+# A graphql-sse server as a Service, one connection per operation. `request.cancel` and a sink
+# that says false close it, which is how the server learns.
 pub class SSETransport
   def initialize(@url : String, @headers : Hash(String, String) = {} of String => String)
   end
@@ -26,5 +519,62 @@ end
 
 impl Service for SSETransport
   def call(request : Request, sink : Sink) : Nil
+    return if request.cancel.cancelled
+    group do |g|
+      request.cancel.on_cancel { g.cancel_children }
+      g.spawn(unit: :same) { read(request, sink) }
+      nil
+    end
+    nil
+  end
+
+  private def read(request : Request, sink : Sink) : Nil
+    accept = request.incremental.legacy? ? "text/event-stream; deferSpec=20220824" : "text/event-stream"
+    headers = {"Content-Type" => "application/json", "Accept" => accept}
+    @headers.each do |k, v|
+      headers[k] = v
+      nil
+    end
+    got = HTTP.open("POST", @url, headers, Any.new(payload_of(request)).to_json) { |response| follow(response, sink) }
+    return if request.cancel.cancelled || got.nil?
+    failure = got.is_a?(GraphQLError) ? got : GraphQLError.new(got.message, "NETWORK_ERROR")
+    sink.push(Payload.new(errors: [failure]))
+    nil
+  end
+
+  private def follow(response : Response, sink : Sink) : GraphQLError?
+    content_type = response.header("Content-Type")
+    reader = response.body_io
+    unless response.status == 200 && content_type && content_type.includes?("text/event-stream")
+      whole = reader.read_all
+      parsed = whole.is_a?(String) ? JSON.parse?(whole) : nil
+      payload = parsed ? Payload.from_any(parsed) : nil
+      return GraphQLError.new("HTTP #{response.status}: not a GraphQL event stream.", "BAD_RESPONSE") unless payload
+      sink.push(payload)
+      return nil
+    end
+    parser = EventParser.new
+    answers = Incoming.new
+    over = false
+    unreadable = false
+    while !over
+      piece = reader.read(65536)
+      return GraphQLError.new(piece.message, "NETWORK_ERROR") unless piece.is_a?(String)
+      return GraphQLError.new("The stream ended before it completed.", "NETWORK_ERROR") if piece.bytesize == 0
+      parser.feed(piece) do |event|
+        if !over && event.event == "complete"
+          over = true
+        elsif !over && event.event == "next"
+          if value = JSON.parse?(event.data)
+            over = true unless sink.push(answers.read(value))
+          else
+            unreadable = true
+            over = true
+          end
+        end
+        nil
+      end
+    end
+    unreadable ? GraphQLError.new("An event was not JSON.", "BAD_RESPONSE") : nil
   end
 end
