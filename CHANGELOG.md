@@ -11,3 +11,4 @@
 - Execution: panics are contained, depth is bounded, sources stream as they arrive, a reader that leaves or a cancel stops every task and source; graphql-js 17.2.0 execution cases ported.
 - Introspection: `__schema`, `__type` and `__typename` answer with the September 2026 schema, deprecations and `includeDeprecated` included; two fields may now default an argument of the same name.
 - APQ evicts the least recently used query; trusted documents accept an APQ hash as an id and load from a manifest file (`Documents.manifest`); `CacheHints` turns `@cacheControl` hints into a `Cache-Control` value.
+- Relay: connections follow the specification's algorithm; every connection has `totalCount`, computed only when selected; `client_mutation_id`; types listed in `node_field` are in the schema.
