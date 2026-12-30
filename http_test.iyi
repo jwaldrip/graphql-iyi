@@ -525,6 +525,14 @@ test "a batch that is too long, empty, malformed or not served is 400" do
   end
 end
 
+test "multipart/mixed with no format named is answered in the legacy one" do
+  served do |url|
+    body = post(url, query(QUICK), "multipart/mixed").body
+    assert_eq true, body.includes?(%("incremental":[{"path":[],"label":"l",))
+    assert_eq false, body.includes?(%("pending":))
+  end
+end
+
 # What urql sends with every query and mutation.
 URQL = "application/graphql-response+json, application/graphql+json, application/json, text/event-stream, multipart/mixed"
 

@@ -7,6 +7,7 @@ The server implements both incremental delivery formats in use and picks one fro
 |---|---|
 | `multipart/mixed;incrementalSpec=v0.2` | V2, as graphql-js 17 writes it |
 | `multipart/mixed;deferSpec=20220824` | Legacy, as Apollo Router writes it |
+| `multipart/mixed` alone | Legacy: urql sends this |
 
 The code on this page has not been run against Relay or Apollo Client.
 
