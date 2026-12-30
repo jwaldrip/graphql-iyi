@@ -14,3 +14,4 @@
 - Relay: connections follow the specification's algorithm; every connection has `totalCount`, computed only when selected; `client_mutation_id`; types listed in `node_field` are in the schema.
 - Schema and SDL: type system rules with graphql-js 17 messages, SDL rules and extensions, `Sdl.print`, `Sdl.from_introspection` and `Sdl::INTROSPECTION_QUERY`; `@cacheControl` is defined when a schema uses it.
 - Client: V2 and Legacy folding, `Client#subscribe`, deferred fragments that never read early, decode errors that name the path, `Testing.client`, and a docs page on Relay and Apollo network layers.
+- HTTP: `Http.answer` serves GET and POST with `Accept` negotiation, V2 and Legacy multipart, Apollo multipart subscriptions and `Cache-Control`; `HTTPTransport` reads all three, with APQ, GET, headers, a timeout and a kept connection.
