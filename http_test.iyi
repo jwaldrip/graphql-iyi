@@ -1,0 +1,108 @@
+module http_test
+
+import std/http
+import std/http::{Server, HTTP, Response}
+import std/socket::{IyiSocket}
+import std/json::{JSON, Any}
+import dsl::*
+import engine
+import http
+import http::{HTTPTransport}
+import testing
+import wire::{NoContext, Payload, GraphQLError, PendingEntry, IncrementalEntry, CompletedEntry}
+
+class Query
+  graphql_type
+  @[Field]
+  def hello(name : String) : String
+    "hello, " + name
+  end
+end
+
+# Serves *block*'s engine on a free port for the length of *use*.
+def served(&use : String -> Nil) : Nil
+  engine = GraphqlIyi::Engine.build(query: Query.new)
+  socket = IyiSocket.listen("127.0.0.1", 0)
+  url = "http://127.0.0.1:#{socket.local_port}/graphql"
+  group do |g|
+    g.spawn do
+      Server.serve(socket) do |request|
+        GraphqlIyi::Http.answer(engine, request) { |r| NoContext.new }
+      end
+    end
+    use.call(url)
+    g.cancel_children
+  end
+  nil
+end
+
+def post(url : String, body : String, type : String = "application/json") : String
+  got = HTTP.request("POST", url, {"Content-Type" => type}, body)
+  got.is_a?(Response) ? "#{got.status} #{got.body}" : got.message
+end
+
+test "a POST is answered with one JSON response" do
+  served do |url|
+    assert_eq %(200 {"data":{"hello":"hello, ada"}}), post(url, %({"query":"{ hello(name: \\"ada\\") }"}))
+    assert_eq %(200 {"data":{"hello":"hello, bo"}}), post(url, %({"query":"query Q($n: String!) { hello(name: $n) }","operationName":"Q","variables":{"n":"bo"}}), "application/json; charset=utf-8")
+  end
+end
+
+test "requests that are not JSON posts are refused" do
+  served do |url|
+    assert_eq "415", post(url, "{ hello }", "text/plain")[0, 3]
+    assert_eq %(400 {"errors":[{"message":"The body must be a JSON object.","extensions":{"code":"BAD_REQUEST"}}]}), post(url, "[1]")
+    assert_eq %(400 {"errors":[{"message":"\\"variables\\" must be an object.","extensions":{"code":"BAD_REQUEST"}}]}), post(url, %({"query":"{ hello }","variables":1}))
+    got = HTTP.get(url)
+    assert got.is_a?(Response)
+    if got.is_a?(Response)
+      assert_eq 405, got.status
+    end
+  end
+end
+
+test "a deeply nested query from the network does not take the server down" do
+  served do |url|
+    deep = "{ hello(name: " + "{a:" * 199 + "1" + "}" * 199 + ") }"
+    assert_eq "200", post(url, %({"query":"#{deep}"}))[0, 3]
+    assert_eq "200", post(url, %({"query":"#{"{a" * 5000}"}))[0, 3]
+    assert_eq %(200 {"data":{"hello":"hello, x"}}), post(url, %({"query":"{ hello(name: \\"x\\") }"}))
+  end
+end
+
+test "the transport reads the server's answer and reports its own failures" do
+  served do |url|
+    over = HTTPTransport.new(url)
+    assert_eq %({"data":{"hello":"hello, al"}}), GraphqlIyi::Testing.run(over, %({ hello(name: "al") })).json
+    missed = GraphqlIyi::Testing.run(over, "{ nope }")
+    assert_eq %(Cannot query field "nope" on type "Query".), missed.errors[0].text
+  end
+  gone = GraphqlIyi::Testing.run(HTTPTransport.new("http://127.0.0.1:1/graphql"), "{ a }")
+  assert_eq "NETWORK_ERROR", gone.errors[0].code
+  socket = IyiSocket.listen("127.0.0.1", 0)
+  port = socket.local_port
+  group do |g|
+    g.spawn do
+      Server.serve(socket) { |request| Response.new(502, "<html>bad gateway</html>") }
+    end
+    wrong = GraphqlIyi::Testing.run(HTTPTransport.new("http://127.0.0.1:#{port}/graphql"), "{ a }")
+    assert_eq "BAD_RESPONSE", wrong.errors[0].code
+    g.cancel_children
+  end
+end
+
+test "a payload reads back as it was written" do
+  error = GraphQLError.new("boom", "X", [] of GraphqlIyi::Wire::Location, [Any.new("a"), Any.new(0_i64)], {"k" => Any.new(true)})
+  p = Payload.new(JSON.parse(%({"a":null})), true, [error], true)
+  p.pending << PendingEntry.new("0", [Any.new("a")], "later")
+  p.incremental << IncrementalEntry.new("0", [Any.new("b")], JSON.parse(%({"c":1})), nil, [error])
+  p.incremental << IncrementalEntry.new("1", [] of Any, nil, [Any.new(2_i64)], [] of GraphQLError)
+  p.completed << CompletedEntry.new("0", [error])
+  text = p.to_any.to_json
+  again = Payload.from_any(JSON.parse(text))
+  assert again.is_a?(Payload)
+  if again.is_a?(Payload)
+    assert_eq text, again.to_any.to_json
+  end
+  assert Payload.from_any(JSON.parse(%({"message":"no"}))).nil?
+end

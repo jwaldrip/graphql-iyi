@@ -43,6 +43,34 @@ pub struct GraphQLError
     h["extensions"] = Any.new(ext) unless ext.empty?
     Any.new(h)
   end
+
+  # The inverse of `to_any`, for an error another server wrote.
+  def self.from_any(v : Any) : GraphQLError
+    h = v.as_h? || {} of String => Any
+    code : String? = nil
+    extensions : Hash(String, Any)? = nil
+    if (x = h["extensions"]?) && (given = x.as_h?)
+      rest = {} of String => Any
+      given.each do |k, value|
+        k == "code" && (s = value.as_s?) ? (code = s) : (rest[k] = value)
+        nil
+      end
+      extensions = rest unless rest.empty?
+    end
+    locations = list(h["locations"]?).map do |l|
+      line = (x = l["line"]?) ? x.as_i? : nil
+      column = (y = l["column"]?) ? y.as_i? : nil
+      Location.new(line || 0, column || 0)
+    end
+    text = (m = h["message"]?) ? m.as_s? : nil
+    path = (p = h["path"]?) ? p.as_a? : nil
+    GraphQLError.new(text || "Unknown error.", code, locations, path, extensions)
+  end
+end
+
+# The elements of a JSON list that may be absent.
+def list(v : Any?) : Array(Any)
+  (v ? v.as_a? : nil) || [] of Any
 end
 
 impl Error for GraphQLError
@@ -238,6 +266,38 @@ pub class Payload
     n = @has_next
     h["hasNext"] = Any.new(n) unless n.nil?
     Any.new(h)
+  end
+
+  # The inverse of `to_any`: nil when *v* is not a response.
+  def self.from_any(v : Any) : Payload?
+    h = v.as_h?
+    return nil unless h && (h.has_key?("data") || h.has_key?("errors") || h.has_key?("hasNext"))
+    more = (n = h["hasNext"]?) ? n.as_bool? : nil
+    errors = list(h["errors"]?).map { |e| GraphQLError.from_any(e) }
+    payload = Payload.new(h["data"]?, h.has_key?("data"), errors, more)
+    if (x = h["extensions"]?) && (given = x.as_h?)
+      payload.extensions = given
+    end
+    list(h["pending"]?).each do |e|
+      id = (i = e["id"]?) ? i.as_s? : nil
+      label = (l = e["label"]?) ? l.as_s? : nil
+      payload.pending << PendingEntry.new(id || "", list(e["path"]?), label)
+      nil
+    end
+    list(h["incremental"]?).each do |e|
+      id = (i = e["id"]?) ? i.as_s? : nil
+      items = (l = e["items"]?) ? l.as_a? : nil
+      found = list(e["errors"]?).map { |x| GraphQLError.from_any(x) }
+      payload.incremental << IncrementalEntry.new(id || "", list(e["subPath"]?), e["data"]?, items, found)
+      nil
+    end
+    list(h["completed"]?).each do |e|
+      id = (i = e["id"]?) ? i.as_s? : nil
+      found = list(e["errors"]?).map { |x| GraphQLError.from_any(x) }
+      payload.completed << CompletedEntry.new(id || "", found)
+      nil
+    end
+    payload
   end
 end
 

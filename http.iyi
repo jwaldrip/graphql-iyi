@@ -1,28 +1,116 @@
 module http
 
 import std/http
-import std/http::{Response}
+import std/http::{Response, HTTP}
+import std/json::{JSON, Any}
+import std/text
 import http/options::{HTTPOptions}
-import wire::{Service, Sink, Request, Payload, Context, GraphQLError}
+import wire::{Service, Sink, Request, Payload, Context, GraphQLError, stream}
 
-# Answers one HTTP request: preflight, GET, POST, batch, upload, incremental and subscription streams.
+# Answers one HTTP request. So far that is `POST application/json` with one
+# JSON answer; a subscription, which has no single answer, is refused.
 pub def answer(service : Service, request : ::Std::Http::Request, options : HTTPOptions = HTTPOptions.new, &context : ::Std::Http::Request -> Context | Response) : Response
+  return refusal(405, "Only POST is served.", "METHOD_NOT_ALLOWED", {"Allow" => "POST"}) unless request.method == "POST"
+  return refusal(415, "The content type must be application/json.", "BAD_REQUEST") unless json?(request.header("Content-Type"))
+  text = request.body
+  return refusal(413, "The body is over #{options.max_body} bytes.", "BAD_REQUEST") if text.bytesize > options.max_body
+  r = decode(text)
+  return refusal(400, r.text, "BAD_REQUEST") if r.is_a?(GraphQLError)
   c = context.call(request)
   return c if c.is_a?(Response)
-  Response.new(501, "slice H", {"Content-Type" => "text/plain"})
+  r.context = c
+  return refusal(406, "A subscription needs a streaming transport.", "BAD_REQUEST") if service.shape(r).events?
+  got = [] of Payload
+  stream(service, r) do |p|
+    got << p
+    true
+  end
+  return refusal(500, "Internal server error.", "INTERNAL_SERVER_ERROR") if got.empty?
+  json(200, got[0].to_any)
 end
 
-# A server somewhere else, as a Service.
+def json?(content_type : String?) : Bool
+  content_type ? content_type.split(';')[0].strip.downcase == "application/json" : false
+end
+
+def json(status : Int32, body : Any, headers : Hash(String, String) = {} of String => String) : Response
+  headers["Content-Type"] = "application/json; charset=utf-8"
+  headers["Vary"] = "Accept"
+  Response.new(status, body.to_json, headers)
+end
+
+def refusal(status : Int32, message : String, code : String, headers : Hash(String, String) = {} of String => String) : Response
+  json(status, Payload.new(errors: [GraphQLError.new(message, code)]).to_any, headers)
+end
+
+# The request a JSON body describes, or why it is not one.
+def decode(text : String) : Request | GraphQLError
+  parsed = JSON.parse?(text)
+  h = parsed ? parsed.as_h? : nil
+  return GraphQLError.new("The body must be a JSON object.") unless h
+  r = Request.new
+  r.query = member(h, "query")!
+  r.operation_name = member(h, "operationName")!
+  r.document_id = member(h, "documentId")!
+  r.variables = object(h, "variables")!
+  r.extensions = object(h, "extensions")!
+  r
+end
+
+# An optional string: absent and null are the same.
+def member(h : Hash(String, Any), name : String) : String? | GraphQLError
+  v = h[name]?
+  return nil if v.nil? || v.raw.nil?
+  v.as_s? || GraphQLError.new("\"#{name}\" must be a string.")
+end
+
+def object(h : Hash(String, Any), name : String) : Hash(String, Any) | GraphQLError
+  v = h[name]?
+  return {} of String => Any if v.nil? || v.raw.nil?
+  v.as_h? || GraphQLError.new("\"#{name}\" must be an object.")
+end
+
+# A server somewhere else, as a Service. It posts JSON and reads one answer;
+# `persisted` and `use_get` are not honored yet.
 pub class HTTPTransport
   getter url : String
 
   def initialize(@url : String, @headers : Hash(String, String) = {} of String => String, @persisted : Bool = false, @use_get : Bool = false, @timeout_ms : Int32 = 0)
   end
+
+  def post(request : Request) : Payload
+    body = {} of String => Any
+    if q = request.query
+      body["query"] = Any.new(q)
+    end
+    if id = request.document_id
+      body["documentId"] = Any.new(id)
+    end
+    if name = request.operation_name
+      body["operationName"] = Any.new(name)
+    end
+    body["variables"] = Any.new(request.variables) unless request.variables.empty?
+    body["extensions"] = Any.new(request.extensions) unless request.extensions.empty?
+    headers = {"Content-Type" => "application/json", "Accept" => "application/json"}
+    @headers.each do |k, v|
+      headers[k] = v
+      nil
+    end
+    got = HTTP.request("POST", @url, headers, Any.new(body).to_json, timeout_ms: @timeout_ms)
+    return failed(got.message, "NETWORK_ERROR") unless got.is_a?(Response)
+    parsed = JSON.parse?(got.body)
+    payload = parsed ? Payload.from_any(parsed) : nil
+    payload || failed("HTTP #{got.status}: not a GraphQL response.", "BAD_RESPONSE")
+  end
+
+  private def failed(message : String, code : String) : Payload
+    Payload.new(errors: [GraphQLError.new(message, code)])
+  end
 end
 
 impl Service for HTTPTransport
   def call(request : Request, sink : Sink) : Nil
-    sink.push(Payload.new(errors: [GraphQLError.new("slice H", "NETWORK_ERROR")]))
+    sink.push(post(request))
     nil
   end
 end
