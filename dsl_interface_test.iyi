@@ -1,0 +1,53 @@
+module dsl_interface_test
+
+import dsl::*
+import engine
+import sdl
+import testing
+import execution::{ObjectType}
+
+trait Named : ObjectType
+  graphql_interface
+  @[Field]
+  abstract def name : String
+end
+
+trait Titled : Named
+  graphql_interface implements: [Named]
+  @[Field]
+  abstract def name : String
+end
+
+class Film
+  graphql_type implements: [Named, Titled]
+end
+
+impl Named for Film
+  @[Field]
+  def name : String
+    "up"
+  end
+end
+
+impl Titled for Film
+end
+
+class Query
+  graphql_type
+  @[Field]
+  def titled : Titled
+    Film.new
+  end
+
+  # A type reached only through an interface is not in the schema.
+  @[Field]
+  def film : Film
+    Film.new
+  end
+end
+
+test "an interface implements an interface" do
+  server = GraphqlIyi::Engine.build(query: Query.new)
+  assert_eq true, GraphqlIyi::Sdl.print(server.schema).includes?("interface Titled implements Named {")
+  assert_eq %({"data":{"titled":{"__typename":"Film","name":"up"}}}), GraphqlIyi::Testing.run(server, "{ titled { __typename ... on Named { name } } }").json
+end

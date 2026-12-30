@@ -814,7 +814,8 @@ pub macro graphql_interface(name = nil, description = nil, implements = nil)
         \{% unless {{ i }}.class.has_method?("gql_describe") %}
           \{% raise "#{@type}: `{{ i }}` in `implements:` has no `graphql_interface`: add it to the trait" %}
         \{% end %}
-        \{% unless @type <= {{ i }} %}
+        # A trait's supertraits are not its macro ancestors, so ask its implementers.
+        \{% unless @type.includers.all? { |c| c <= {{ i }} } %}
           \{% raise "#{@type} says `implements: [{{ i }}]` and does not implement it: write `trait #{@type.name.split("::").last.id} : {{ i }}`" %}
         \{% end %}
         t.interfaces << reg.describe({{ i }})
