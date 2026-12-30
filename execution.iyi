@@ -1606,11 +1606,10 @@ pub class Exec
   private def mismatch(slot : Slot, runtime : String) : GraphQLError?
     name = slot.type.name
     return internal("Expected a list for type \"#{slot.type.to_s}\" but got: #{runtime}.") if slot.type.list?
-    return nil if name == runtime
     declared = @schema.type?(name)
     return nil if declared.nil?
     unless declared.kind.union? || declared.kind.interface?
-      return internal("Expected value of type \"#{name}\" but got: #{runtime}.")
+      return name == runtime ? nil : internal("Expected value of type \"#{name}\" but got: #{runtime}.")
     end
     actual = @schema.type?(runtime)
     if actual.nil?
