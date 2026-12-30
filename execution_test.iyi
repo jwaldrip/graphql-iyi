@@ -145,6 +145,10 @@ def value_of(call : Call, v : Any?, type : TypeRef, world : World) : Val
       key = call.path.last.as_s? || ""
       return value_of(call, marker(m, key), type, world)
     end
+    if m = h["$sized"]?
+      n = call.args[m.as_s? || ""]?
+      return "Pic of size: " + (n ? n.to_json : "none")
+    end
     if m = h["$passed"]?
       a = call.args[m.as_s? || ""]?
       return "Passed: " + ((a ? a.as_s? : nil) || "null")
@@ -958,6 +962,17 @@ test "a custom scalar literal is coerced for each field invocation" do
   root = JSON.parse(%({"item":{"value":{"$arg":"n"}}}))
   got = execute(schema, "{ left: item { ...Value } right: item { ...Value } } fragment Value on Item { value(n: 1) }", root, Incremental::Off)
   assert_eq shown(got), %([{"data":{"left":{"value":1},"right":{"value":2}}}])
+end
+
+test "a deferred resolver runs only after the payload before it has left" do
+  watch = Watch.new
+  spy = Spy.new(watch)
+  spy.react = ->(p : Payload) {
+    watch.seen << "payload"
+    nil
+  }
+  drive(Rig.new(watch: watch), request_of("{ ok ... @defer { me { ok } } }", spy))
+  assert_eq watch.seen, ["Query.ok", "payload", "Query.me", "Query.ok", "payload"]
 end
 
 # ---- through the engine ----------------------------------------------------
