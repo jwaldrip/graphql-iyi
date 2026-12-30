@@ -78,6 +78,7 @@ pub class HTTPTransport
   def initialize(@url : String, @headers : Hash(String, String) = {} of String => String, @persisted : Bool = false, @use_get : Bool = false, @timeout_ms : Int32 = 0)
   end
 
+  # Sends *request* and answers what came back, failures included.
   def post(request : Request) : Payload
     body = {} of String => Any
     if q = request.query
