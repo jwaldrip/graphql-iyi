@@ -1,0 +1,582 @@
+module client_test
+
+import std/http
+import std/http::{Server}
+import std/socket::{IyiSocket}
+import std/json::{JSON, Any}
+import dsl::*
+import engine
+import execution::{Call, Later, Source, ID}
+import http
+import http::{HTTPTransport}
+import encoding::{Encoder, Decoder}
+import testing
+import client
+import client::{Client, Result, Assembler}
+import wire::{Service, Sink, Request, Payload, GraphQLError, Context, NoContext, Incremental, PendingEntry, IncrementalEntry, CompletedEntry, BlockSink, stream}
+
+# ---- the server -------------------------------------------------------------
+
+class Actor
+  graphql_type
+  field name : String
+  field motto : String?
+
+  def initialize(@name : String, @motto : String? = nil)
+  end
+end
+
+class Film
+  graphql_type
+  field title : String
+  field tagline : String?
+  field rating : Float64?
+
+  def initialize(@title : String)
+    @tagline = nil
+    @rating = nil
+  end
+
+  @[Field]
+  def cast : Array(Actor)
+    [Actor.new("ann", "go"), Actor.new("bo")]
+  end
+
+  # Slow, nullable, null: what reads as arrived if absence and null are not told apart.
+  @[Field]
+  def slow(info : Call) : Later(String?)
+    info.async { sleep(20); nil.as(String?) }
+  end
+
+  @[Field]
+  def soft : String? | GraphQLError
+    GraphQLError.new("soft", "SOFT")
+  end
+
+  @[Field]
+  def hard : String | GraphQLError
+    GraphQLError.new("boom", "BOOM")
+  end
+end
+
+class AppCtx
+  getter viewer : String
+
+  def initialize(@viewer : String)
+  end
+end
+
+impl Context for AppCtx
+end
+
+class Query
+  graphql_type
+
+  @[Field]
+  def film(id : ID) : Film?
+    id.value == "0" ? nil : Film.new("film " + id.value)
+  end
+
+  @[Field]
+  def films : Array(Film)
+    [Film.new("a"), Film.new("b"), Film.new("c")]
+  end
+
+  @[Field]
+  def viewer(ctx : AppCtx) : String
+    ctx.viewer
+  end
+end
+
+class Tick
+  graphql_type
+  field n : Int32
+
+  def initialize(@n : Int32)
+  end
+
+  @[Field]
+  def odd : String? | GraphQLError
+    @n % 2 == 1 ? GraphQLError.new("odd #{@n}") : "even"
+  end
+end
+
+class Subscription
+  graphql_type
+
+  @[Field]
+  def ticks : Source(Tick)
+    c = Channel(Tick).new(3)
+    c.send(Tick.new(1))
+    c.send(Tick.new(2))
+    c.send(Tick.new(3))
+    c.close
+    Source(Tick).new(c) { }
+  end
+end
+
+def server
+  GraphqlIyi::Engine.build(query: Query.new, subscription: Subscription.new)
+end
+
+# A service as a remote caller sees it in one incremental format: every payload is written by the
+# server's encoder, sent as text, and read back by the client's decoder.
+class Remote
+  def initialize(@service : Service, @format : Incremental)
+  end
+end
+
+impl Service for Remote
+  def call(request : Request, sink : Sink) : Nil
+    request.incremental = @format
+    encoder = Encoder.new(@format)
+    decoder = Decoder.new(@format)
+    stream(@service, request) do |p|
+      go = true
+      encoder.encode(p).each do |v|
+        text = JSON.parse?(v.to_json)
+        if text.is_a?(Any)
+          read = decoder.decode(text)
+          go = sink.push(read) if go && read.is_a?(Payload)
+        end
+        nil
+      end
+      go
+    end
+  end
+end
+
+# Answers with the payloads it was given.
+class Canned
+  def initialize(@payloads : Array(Payload))
+  end
+end
+
+impl Service for Canned
+  def call(request : Request, sink : Sink) : Nil
+    @payloads.each do |p|
+      sink.push(p)
+      nil
+    end
+    nil
+  end
+end
+
+# ---- what gqlgen would write ------------------------------------------------
+
+pub struct FilmQuery
+  DOCUMENT = "query Film($id: ID!) { film(id: $id) { title cast { name } ... @defer(label: \"extra\") { tagline rating } ... @defer(label: \"outer\") { cast { motto } ... @defer(label: \"inner\") { slow } } } }"
+  getter id : ID
+
+  def initialize(@id : ID)
+  end
+
+  def request : Request
+    Request.new(DOCUMENT, variables: {"id" => Encode.from(@id)}, operation_name: "Film", incremental: Incremental::V2)
+  end
+
+  def run(client : Client) : Result(FilmData)
+    client.call(request, FilmData)
+  end
+
+  # Every state as text, with what `has_next` said.
+  def states(client : Client) : Array(String)
+    seen = [] of String
+    client.each(request, FilmData) do |r|
+      seen << "#{r.has_next} #{show(r)}"
+      true
+    end
+    seen
+  end
+end
+
+pub struct FilmData
+  graphql_data
+  field film : FilmDataFilm?
+end
+
+pub struct FilmDataFilm
+  field title : String
+  field cast : Array(FilmDataFilmCast)
+  getter extra : Extra?
+  getter outer : Outer?
+
+  def initialize(@title : String, @cast : Array(FilmDataFilmCast), @extra : Extra?, @outer : Outer?)
+  end
+
+  def self.gql_input(v : Any?) : FilmDataFilm | GraphQLError
+    h = v ? v.as_h? : nil
+    return GraphQLError.new("Expected an object.") unless v && h
+    title = GraphqlIyi::Dsl::Coerce.to(String, h["title"]?)
+    return title if title.is_a?(GraphQLError)
+    cast = GraphqlIyi::Dsl::Coerce.to(Array(FilmDataFilmCast), h["cast"]?)
+    return cast if cast.is_a?(GraphQLError)
+    FilmDataFilm.new(title, cast, GraphqlIyi::Client.deferred(Extra, v, "extra"), GraphqlIyi::Client.deferred(Outer, v, "outer"))
+  end
+end
+
+pub struct FilmDataFilmCast
+  graphql_data
+  field name : String
+end
+
+# Every field may be null, so only their presence tells an arrival.
+pub struct Extra
+  graphql_data
+  field tagline : String?
+  field rating : Float64?
+end
+
+pub struct Outer
+  field cast : Array(OuterCast)
+  getter inner : Inner?
+
+  def initialize(@cast : Array(OuterCast), @inner : Inner?)
+  end
+
+  def self.gql_input(v : Any?) : Outer | GraphQLError
+    h = v ? v.as_h? : nil
+    return GraphQLError.new("Expected an object.") unless v && h
+    cast = GraphqlIyi::Dsl::Coerce.to(Array(OuterCast), h["cast"]?)
+    return cast if cast.is_a?(GraphQLError)
+    Outer.new(cast, GraphqlIyi::Client.deferred(Inner, v, "inner"))
+  end
+end
+
+pub struct OuterCast
+  graphql_data
+  field motto : String?
+end
+
+pub struct Inner
+  graphql_data
+  field slow : String?
+end
+
+def show(r : Result(FilmData)) : String
+  data = r.data
+  film = data ? data.film : nil
+  return "- #{said(r.errors)}" unless film
+  names = film.cast.map { |c| c.name }
+  extra = (x = film.extra) ? "#{x.tagline}|#{x.rating}" : "..."
+  outer = "..."
+  inner = "..."
+  if o = film.outer
+    outer = o.cast.map { |c| c.motto || "" }.join(",")
+    inner = (i = o.inner) ? "#{i.slow}|" : "..."
+  end
+  "#{film.title} #{names.join(",")} extra=#{extra} outer=#{outer} inner=#{inner} #{said(r.errors)}"
+end
+
+def said(errors : Array(GraphQLError)) : String
+  errors.map { |e| "#{e.text} #{(p = e.path) ? Any.new(p).to_json : ""}" }.sorted.join(";")
+end
+
+# ---- in process and over HTTP -----------------------------------------------
+
+def served(&use : String -> Nil) : Nil
+  engine = server
+  socket = IyiSocket.listen("127.0.0.1", 0)
+  url = "http://127.0.0.1:#{socket.local_port}/graphql"
+  group do |g|
+    g.spawn do
+      Server.serve(socket) do |request|
+        GraphqlIyi::Http.answer(engine, request) { |r| NoContext.new }
+      end
+    end
+    use.call(url)
+    g.cancel_children
+  end
+  nil
+end
+
+test "the same typed operation gives equal results in process and over HTTP" do
+  served do |url|
+    here = Client.new(server)
+    there = Client.new(HTTPTransport.new(url))
+    {"1", "0"}.each do |id|
+      mine = FilmQuery.new(ID.new(id)).run(here)
+      theirs = FilmQuery.new(ID.new(id)).run(there)
+      assert_eq show(mine), show(theirs)
+      assert_eq mine.has_next, theirs.has_next
+    end
+    assert_eq "film 1 ann,bo extra=| outer=go, inner=| ", show(FilmQuery.new(ID.new("1")).run(there))
+    assert_eq "- ", show(FilmQuery.new(ID.new("0")).run(there))
+  end
+end
+
+# ---- the states of a deferred response --------------------------------------
+
+test "in process, V2 shows each fragment only once it has arrived" do
+  assert_eq [
+    "true film 1 ann,bo extra=... outer=... inner=... ",
+    "true film 1 ann,bo extra=| outer=go, inner=... ",
+    "false film 1 ann,bo extra=| outer=go, inner=| ",
+  ], FilmQuery.new(ID.new("1")).states(Client.new(server))
+end
+
+test "the V2 wire format gives the states of the in-process response" do
+  assert_eq FilmQuery.new(ID.new("1")).states(Client.new(server)), FilmQuery.new(ID.new("1")).states(Client.new(Remote.new(server, Incremental::V2)))
+end
+
+# Legacy announces nothing ahead, so an all-nullable fragment must not read from an empty object.
+test "the Legacy wire format does not show a fragment early" do
+  seen = FilmQuery.new(ID.new("1")).states(Client.new(Remote.new(server, Incremental::Legacy)))
+  assert_eq "true film 1 ann,bo extra=... outer=... inner=... ", seen[0]
+  assert_eq "false film 1 ann,bo extra=| outer=go, inner=| ", seen[seen.size - 1]
+  # The inner fragment is slow: it is missing from every state but the last.
+  i = 0
+  while i < seen.size - 1
+    assert seen[i].includes?("inner=...")
+    i += 1
+  end
+end
+
+# ---- decode failures --------------------------------------------------------
+
+pub struct WrongData
+  graphql_data
+  field film : WrongFilm?
+end
+
+pub struct WrongFilm
+  graphql_data
+  field cast : Array(WrongActor)
+end
+
+pub struct WrongActor
+  graphql_data
+  field name : Int32
+end
+
+pub struct Strict
+  graphql_data
+  field tagline : String
+end
+
+pub struct LateData
+  graphql_data
+  field film : LateFilm?
+end
+
+pub struct LateFilm
+  field title : String
+  getter extra : Strict?
+
+  def initialize(@title : String, @extra : Strict?)
+  end
+
+  def self.gql_input(v : Any?) : LateFilm | GraphQLError
+    h = v ? v.as_h? : nil
+    return GraphQLError.new("Expected an object.") unless v && h
+    title = GraphqlIyi::Dsl::Coerce.to(String, h["title"]?)
+    return title if title.is_a?(GraphQLError)
+    LateFilm.new(title, GraphqlIyi::Client.deferred(Strict, v, "extra"))
+  end
+end
+
+test "a decode failure names the path" do
+  r = Client.new(server).call(Request.new("{ film(id: 1) { cast { name } } }"), WrongData)
+  assert r.data.nil?
+  assert_eq "Cannot read data.film.cast[0].name: Expected Int. [\"film\",\"cast\",0,\"name\"]", said(r.errors)
+  assert_eq "BAD_RESPONSE", r.errors[0].code
+end
+
+test "a fragment that does not decode names its path, and the rest still reads" do
+  r = Client.new(server).call(Request.new("{ film(id: 1) { title ... @defer(label: \"extra\") { tagline } } }", incremental: Incremental::V2), LateData)
+  data = r.data
+  film = data ? data.film : nil
+  assert !film.nil?
+  if film
+    assert_eq "film 1", film.title
+    assert film.extra.nil?
+  end
+  assert_eq "In fragment \"extra\": Cannot read data.film.tagline: Expected String. [\"film\",\"tagline\"]", said(r.errors)
+end
+
+# ---- failed fragments, streams, inline fragments ----------------------------
+
+test "a failed fragment never reads and its error is reported, in both formats" do
+  query = "{ film(id: 1) { title ... @defer(label: \"extra\") { tagline hard } } }"
+  {Incremental::V2, Incremental::Legacy}.each do |format|
+    r = Client.new(Remote.new(server, format)).call(Request.new(query), LateData)
+    data = r.data
+    film = data ? data.film : nil
+    assert !film.nil?
+    if film
+      assert film.extra.nil?
+    end
+    assert_eq false, r.has_next
+    assert_eq "boom [\"film\",\"hard\"]", said(r.errors)
+  end
+end
+
+pub struct TitleData
+  graphql_data
+  field films : Array(TitleFilm)
+end
+
+pub struct TitleFilm
+  graphql_data
+  field title : String
+end
+
+test "stream items grow the list, in both formats" do
+  query = "{ films @stream(initialCount: 1) { title } }"
+  {Incremental::V2, Incremental::Legacy}.each do |format|
+    seen = [] of String
+    Client.new(Remote.new(server, format)).each(Request.new(query), TitleData) do |r|
+      titles = (d = r.data) ? d.films.map { |f| f.title }.join(",") : "-"
+      seen << "#{r.has_next} #{titles} #{said(r.errors)}"
+      true
+    end
+    assert_eq "true a ", seen[0]
+    assert_eq "false a,b,c ", seen[seen.size - 1]
+  end
+end
+
+pub struct MaybeExtra
+  graphql_data
+  field tagline : String?
+  field rating : Maybe(Float64?)
+end
+
+pub struct BareExtra
+  getter seen : Bool
+
+  def initialize(@seen : Bool)
+  end
+
+  def self.gql_input(v : Any?) : BareExtra | GraphQLError
+    BareExtra.new(true)
+  end
+end
+
+pub struct InlineData
+  graphql_data
+  field film : InlineFilm?
+end
+
+pub struct InlineFilm
+  getter maybe : MaybeExtra?
+  getter bare : BareExtra?
+
+  def initialize(@maybe : MaybeExtra?, @bare : BareExtra?)
+  end
+
+  def self.gql_input(v : Any?) : InlineFilm | GraphQLError
+    return GraphQLError.new("Expected an object.") unless v
+    InlineFilm.new(GraphqlIyi::Client.deferred(MaybeExtra, v, "extra"), GraphqlIyi::Client.deferred(BareExtra, v, "extra"))
+  end
+end
+
+test "a fragment run inline reads from its keys; a left-out field is a Maybe; no field means wait to be told" do
+  query = "{ film(id: 1) { ... @defer(label: \"extra\") { tagline rating @include(if: false) } } }"
+  {Incremental::Off, Incremental::V2}.each do |format|
+    r = Client.new(server).call(Request.new(query, incremental: format), InlineData)
+    data = r.data
+    film = data ? data.film : nil
+    assert !film.nil?
+    if film
+      assert !film.maybe.nil?
+      if m = film.maybe
+        assert !m.rating.given
+      end
+      # `BareExtra` declares nothing to look for: only V2 says it arrived.
+      assert_eq format.v2?, !film.bare.nil?
+    end
+  end
+end
+
+# A Legacy server may send a deferred field again, whole: list members merge, none is lost.
+test "a field sent again merges into the list it repeats" do
+  query = "{ film(id: 1) { cast { name } ... @defer(label: \"extra\") { cast { motto } } } }"
+  answer = GraphqlIyi::Testing.run(Remote.new(server, Incremental::Legacy), query)
+  assert_eq %({"film":{"cast":[{"name":"ann","motto":"go"},{"name":"bo","motto":null}]}}), (d = answer.data) ? d.to_json : "nil"
+  # Folding does not write into what it was given.
+  assert_eq %({"data":{"film":{"cast":[{"name":"ann"},{"name":"bo"}]}},"hasNext":true}), answer.json
+end
+
+# ---- subscriptions, broken responses, testing helpers -----------------------
+
+pub struct TickData
+  graphql_data
+  field ticks : TickDataTicks
+end
+
+pub struct TickDataTicks
+  graphql_data
+  field n : Int32
+  field odd : String?
+end
+
+def ticks(take : Int32) : Array(String)
+  seen = [] of String
+  Client.new(server).subscribe(Request.new("subscription { ticks { n odd } }"), TickData) do |r|
+    seen << ((d = r.data) ? "#{d.ticks.n} #{d.ticks.odd || "-"} #{said(r.errors)}" : said(r.errors))
+    seen.size < take
+  end
+  seen
+end
+
+test "subscribe gives every event by itself" do
+  assert_eq ["1 - odd 1 [\"ticks\",\"odd\"]", "2 even ", "3 - odd 3 [\"ticks\",\"odd\"]"], ticks(10)
+  assert_eq ["1 - odd 1 [\"ticks\",\"odd\"]", "2 even "], ticks(2)
+end
+
+def first_of_two : Payload
+  Payload.new(JSON.parse(%({"films":[{"title":"a"}]})), true, [] of GraphQLError, true)
+end
+
+def told(service : Service, request : Request = Request.new("{ films { title } }")) : Array(String)
+  seen = [] of String
+  Client.new(service).each(request, TitleData) do |r|
+    seen << "#{r.has_next} #{(d = r.data) ? d.films.size : 0} #{said(r.errors)}"
+    true
+  end
+  seen
+end
+
+test "a response that stops short says so, and a lost connection keeps what arrived" do
+  assert_eq ["true 1 ", "false 1 The response ended before it was complete. "], told(Canned.new([first_of_two]))
+  lost = Payload.new(errors: [GraphQLError.new("reset", "NETWORK_ERROR")])
+  assert_eq ["true 1 ", "false 1 reset "], told(Canned.new([first_of_two, lost]))
+  cancelled = Request.new("{ films { title } }")
+  cancelled.cancel.cancel
+  assert_eq ["true 1 "], told(Canned.new([first_of_two]), cancelled)
+end
+
+test "a result that fits nowhere is an error" do
+  stray = Payload.new
+  stray.has_next = false
+  stray.incremental << IncrementalEntry.new("9", [] of Any, JSON.parse(%({"a":1})), nil, [] of GraphQLError)
+  all = Assembler.new
+  all.add(first_of_two)
+  all.add(stray)
+  assert_eq "An incremental result has no place in the response. []", said(all.errors)
+  assert_eq "BAD_RESPONSE", all.errors[0].code
+end
+
+pub struct ViewerData
+  graphql_data
+  field viewer : String
+end
+
+test "typed operations run against the engine with a context of their own" do
+  made = [] of String
+  typed = GraphqlIyi::Testing.client(server) do
+    made << "x"
+    AppCtx.new("ada #{made.size}")
+  end
+  {"ada 1", "ada 2"}.each do |expected|
+    r = typed.call(Request.new("{ viewer }"), ViewerData)
+    assert_eq "", said(r.errors)
+    assert_eq expected, (d = r.data) ? d.viewer : "-"
+  end
+end
+
+test "Testing.run sees the errors of the deferred parts" do
+  answer = GraphqlIyi::Testing.run(server, "{ film(id: 1) { title ... @defer { soft } } }", incremental: Incremental::V2)
+  assert_eq "soft [\"film\",\"soft\"]", said(answer.errors)
+  assert_eq %({"film":{"title":"film 1","soft":null}}), (d = answer.data) ? d.to_json : "nil"
+end
