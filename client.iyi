@@ -54,6 +54,11 @@ pub class Assembler
       @data = p.data
     end
     @errors.concat(p.errors)
+    # Places first: an entry may name an id this same payload announces.
+    p.pending.each do |e|
+      @places[e.id] = {e.path, e.label}
+      nil
+    end
     p.incremental.each do |e|
       @errors.concat(e.errors)
       if place = @places[e.id]?
@@ -65,8 +70,8 @@ pub class Assembler
         end
       end
     end
+    # Marks after the entries: the object a mark goes on may have just arrived.
     p.pending.each do |e|
-      @places[e.id] = {e.path, e.label}
       mark(e.path, e.label, true)
     end
     p.completed.each do |e|
