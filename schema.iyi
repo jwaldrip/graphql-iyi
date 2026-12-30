@@ -173,31 +173,25 @@ pub class Schema
   end
 
   # The five scalars and the seven directives every schema has. A name already
-  # defined keeps its definition. Descriptions are graphql-js's.
+  # defined keeps its definition.
   def add_builtins : Nil
-    add_scalar("Int", "The `Int` scalar type represents non-fractional signed whole numeric values. Int can represent values between -(2^31) and 2^31 - 1.")
-    add_scalar("Float", "The `Float` scalar type represents signed double-precision fractional values as specified by [IEEE 754](https://en.wikipedia.org/wiki/IEEE_floating_point).")
-    add_scalar("String", "The `String` scalar type represents textual data, represented as UTF-8 character sequences. The String type is most often used by GraphQL to represent free-form human-readable text.")
-    add_scalar("Boolean", "The `Boolean` scalar type represents `true` or `false`.")
-    add_scalar("ID", "The `ID` scalar type represents a unique identifier, often used to refetch an object or as key for a cache. The ID type appears in a JSON response as a String; however, it is not intended to be human-readable. When expected as an input type, any string (such as `\"4\"`) or integer (such as `4`) input value will be accepted as an ID.")
+    ["Int", "Float", "String", "Boolean", "ID"].each do |n|
+      @types[n] = TypeDef.new(TypeKind::Scalar, n) unless @types.has_key?(n)
+      nil
+    end
     yes = [BooleanValue.new(true)] of Value
     zero = [IntValue.new("0")] of Value
     reason = [StringValue.new("No longer supported")] of Value
     flag = TypeRef.named("Boolean").non_null
     text = TypeRef.named("String")
     on_use = ["FIELD", "FRAGMENT_SPREAD", "INLINE_FRAGMENT"]
-    fragments = ["FRAGMENT_SPREAD", "INLINE_FRAGMENT"]
-    builtin DirectiveDef.new("skip", [InputValueDef.new("if", flag, description: "Skipped when true.")], on_use, description: "Directs the executor to skip this field or fragment when the `if` argument is true.")
-    builtin DirectiveDef.new("include", [InputValueDef.new("if", flag, description: "Included when true.")], on_use, description: "Directs the executor to include this field or fragment only when the `if` argument is true.")
-    builtin DirectiveDef.new("defer", [InputValueDef.new("if", flag, yes[0], "Deferred when true or undefined."), InputValueDef.new("label", text, description: "Unique name")], fragments, description: "Directs the executor to defer this fragment when the `if` argument is true or undefined.")
-    builtin DirectiveDef.new("stream", [InputValueDef.new("if", flag, yes[0], "Stream when true or undefined."), InputValueDef.new("label", text, description: "Unique name"), InputValueDef.new("initialCount", TypeRef.named("Int").non_null, zero[0], "Number of items to return immediately")], ["FIELD"], description: "Directs the executor to stream plural fields when the `if` argument is true or undefined.")
-    builtin DirectiveDef.new("deprecated", [InputValueDef.new("reason", text.non_null, reason[0], "Explains why this element was deprecated, usually also including a suggestion for how to access supported similar data. Formatted using the Markdown syntax, as specified by [CommonMark](https://commonmark.org/).")], ["FIELD_DEFINITION", "ARGUMENT_DEFINITION", "INPUT_FIELD_DEFINITION", "ENUM_VALUE", "DIRECTIVE_DEFINITION"], description: "Marks an element of a GraphQL schema as no longer supported.")
-    builtin DirectiveDef.new("specifiedBy", [InputValueDef.new("url", text.non_null, description: "The URL that specifies the behavior of this scalar.")], ["SCALAR"], description: "Exposes a URL that specifies the behavior of this scalar.")
-    builtin DirectiveDef.new("oneOf", [] of InputValueDef, ["INPUT_OBJECT"], description: "Indicates exactly one field must be supplied and this field must not be `null`.")
-  end
-
-  private def add_scalar(name : String, description : String) : Nil
-    @types[name] = TypeDef.new(TypeKind::Scalar, name, description) unless @types.has_key?(name)
+    builtin DirectiveDef.new("skip", [InputValueDef.new("if", flag)], on_use)
+    builtin DirectiveDef.new("include", [InputValueDef.new("if", flag)], on_use)
+    builtin DirectiveDef.new("defer", [InputValueDef.new("if", flag, yes[0]), InputValueDef.new("label", text)], ["FRAGMENT_SPREAD", "INLINE_FRAGMENT"])
+    builtin DirectiveDef.new("stream", [InputValueDef.new("if", flag, yes[0]), InputValueDef.new("label", text), InputValueDef.new("initialCount", TypeRef.named("Int").non_null, zero[0])], ["FIELD"])
+    builtin DirectiveDef.new("deprecated", [InputValueDef.new("reason", text.non_null, reason[0])], ["FIELD_DEFINITION", "ARGUMENT_DEFINITION", "INPUT_FIELD_DEFINITION", "ENUM_VALUE", "DIRECTIVE_DEFINITION"])
+    builtin DirectiveDef.new("specifiedBy", [InputValueDef.new("url", text.non_null)], ["SCALAR"])
+    builtin DirectiveDef.new("oneOf", [] of InputValueDef, ["INPUT_OBJECT"])
   end
 
   private def builtin(d : DirectiveDef) : Nil
