@@ -1,0 +1,21 @@
+module bad/undescribed
+
+# A resolver answers a class that has no `graphql_type`.
+import graphql/dsl::*
+import graphql/engine
+
+class User
+  def initialize
+  end
+end
+
+class Query
+  graphql_type
+
+  @[Field]
+  def me : User?
+    User.new
+  end
+end
+
+GraphqlIyi::Engine.build(query: Query.new)

@@ -1,0 +1,16 @@
+module bad/unsupported
+
+# A field of a type GraphQL has no name for.
+import graphql/dsl::*
+import graphql/engine
+
+class Query
+  graphql_type
+
+  @[Field]
+  def initial(name : String) : Char
+    name[0]
+  end
+end
+
+GraphqlIyi::Engine.build(query: Query.new)

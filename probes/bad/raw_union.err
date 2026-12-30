@@ -1,0 +1,1 @@
+Query.search is the union `(Probes::Bad::RawUnion::Post | Probes::Bad::RawUnion::User)`, and GraphQL needs one named type: declare a struct with `graphql_union Probes::Bad::RawUnion::Post, Probes::Bad::RawUnion::User` and use that
