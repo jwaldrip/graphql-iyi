@@ -1,0 +1,271 @@
+module introspection_test
+
+# The cases in fixtures/introspection are ported from graphql-js v17.2.0
+# (fixtures/introspection/LICENSE-graphql-js): type/introspection and
+# utilities/introspectionFromSchema.
+import dsl::*
+import engine
+import testing
+import sdl
+import language
+import introspection
+import std/json::{JSON, Any}
+import std/file
+import ast::{Document, OperationDefinition}
+import execution::{Exec, ObjectType, AddedField, Call, ID, Loader, Later, Source}
+import schema::{Schema}
+import wire::{Request, Payload, Sink, Context, Hooks}
+import relay::{Node, GlobalID, Connection, node_field, expose}
+import pubsub::{PubSub}
+
+# The root of a schema built from SDL: every field answers null.
+class Nothing
+  def initialize(@name : String)
+  end
+end
+
+impl ObjectType for Nothing
+  def gql_type : String
+    @name
+  end
+
+  def gql_resolve(call : Call) : Nil
+    call.complete(nil)
+  end
+end
+
+class Collect
+  getter payloads : Array(Payload)
+
+  def initialize
+    @payloads = [] of Payload
+  end
+end
+
+impl Sink for Collect
+  def push(payload : Payload) : Bool
+    @payloads << payload
+    true
+  end
+end
+
+# Errors as a case states them: by place and code, since their wording belongs
+# to coercion and validation.
+def unworded(errors : Any) : Any
+  Any.new(errors.as_a.map do |e|
+    r = {} of String => Any
+    e.as_h.each do |k, v|
+      r[k] = v unless k == "message"
+      nil
+    end
+    Any.new(r)
+  end)
+end
+
+# The `data` and `errors` of one query against a schema written in SDL.
+def ask(sdl : String, query : String) : Any
+  schema = Sdl.parse(sdl)
+  raise "bad schema: " + sdl unless schema.is_a?(Schema)
+  Introspection.add_types(schema)
+  document = Language.parse(query)
+  raise "bad query: " + query unless document.is_a?(Document)
+  op = document.definitions.find { |d| d.is_a?(OperationDefinition) }
+  raise "no operation: " + query unless op.is_a?(OperationDefinition)
+  e = Exec.new(schema, document, Request.new(query), {} of String => Any, {} of String => AddedField, Introspection.root(schema))
+  sink = Collect.new
+  e.run(Nothing.new(schema.query), op, sink)
+  sink.payloads[0].to_any
+end
+
+def fixture(name : String) : String
+  text = File.read?("fixtures/introspection/" + name)
+  raise "no fixture " + name unless text.is_a?(String)
+  text
+end
+
+# JSON with object keys in order, so that two results compare as values.
+def canonical(v : Any) : String
+  if h = v.as_h?
+    "{" + h.keys.sorted.map { |k| k + ":" + canonical(h[k]) }.join(",") + "}"
+  elsif a = v.as_a?
+    "[" + a.map { |x| canonical(x) }.join(",") + "]"
+  else
+    v.to_json
+  end
+end
+
+test "graphql-js introspection cases" do
+  cases = JSON.parse(fixture("cases.json")).as_a
+  assert_eq 18, cases.size
+  cases.each do |c|
+    name = c["name"].as_s
+    got = ask(c["schema"].as_s, c["query"].as_s)
+    assert_eq name + " " + canonical(c["data"]), name + " " + canonical(got["data"])
+    want = c.as_h["errors"]?
+    errors = got.as_h["errors"]?
+    assert_eq name + " " + (want ? canonical(want) : "no errors"), name + " " + (errors ? canonical(unworded(errors)) : "no errors")
+    nil
+  end
+end
+
+# The expected result of graphql-js's "executes an introspection query": it
+# spells out every introspection type, so ours must equal it type by type.
+# Compared by name, since graphql-js orders its types and directives otherwise
+# and has no `Int`, `Float`, `ID`, `@defer` or `@stream` in this schema.
+test "the introspection schema is graphql-js's" do
+  query = "query IntrospectionQuery { __schema { queryType { name kind } mutationType { name kind } subscriptionType { name kind } types { ...FullType } directives { name isRepeatable locations args { ...InputValue } } } } fragment FullType on __Type { kind name specifiedByURL fields(includeDeprecated: true) { name args { ...InputValue } type { ...TypeRef } isDeprecated deprecationReason } inputFields { ...InputValue } interfaces { ...TypeRef } enumValues(includeDeprecated: true) { name isDeprecated deprecationReason } possibleTypes { ...TypeRef } } fragment InputValue on __InputValue { name type { ...TypeRef } defaultValue } fragment TypeRef on __Type { kind name ofType { kind name ofType { kind name ofType { kind name ofType { kind name ofType { kind name ofType { kind name ofType { kind name ofType { kind name ofType { kind name } } } } } } } } } }"
+  got = ask("type SomeObject { someField: String } schema { query: SomeObject }", query)["data"]["__schema"]
+  want = JSON.parse(fixture("schema.json"))["__schema"]
+  assert_eq canonical(want["queryType"]), canonical(got["queryType"])
+  meta = 0
+  ["types", "directives"].each do |list|
+    found = {} of String => Any
+    got[list].as_a.each do |x|
+      found[x["name"].as_s] = x
+      meta += 1 if x["name"].as_s.starts_with?("__")
+      nil
+    end
+    want[list].as_a.each do |x|
+      name = x["name"].as_s
+      assert_eq canonical(x), canonical(found[name])
+      nil
+    end
+    nil
+  end
+  assert_eq 8, meta
+end
+
+# ---- probes/doc.iyi's schema ----------------------------------------------
+
+class AppCtx
+  getter admin : Bool
+  getter viewer : User?
+  getter users : Loader(String, User)
+
+  def initialize(@viewer : User?, @admin : Bool)
+    @users = Loader(String, User).new { |keys| h = {} of String => User; keys.each { |k| h[k] = User.new(k, Role::Admin); nil }; h }
+  end
+
+  def posts_of(key : String) : Array(Post)
+    [Post.new("p1", "Hello")]
+  end
+end
+
+impl Context for AppCtx
+end
+
+enum Role
+  Admin
+  PendingApproval
+end
+
+class Post
+  graphql_type implements: [Node]
+  field title : String
+
+  def initialize(@key : String, @title : String)
+  end
+
+  def self.find(key : String, ctx : AppCtx) : Post?
+    Post.new(key, "found")
+  end
+end
+
+impl Node for Post
+  @[Field]
+  def id : ID
+    GlobalID.new("Post", @key).to_id
+  end
+end
+
+class User
+  graphql_type "User", implements: [Node], description: "A person"
+  authorize AppCtx do |ctx, user|
+    ctx.admin ? Access.all : Access.only("id", "nickName")
+  end
+  field nick_name : String?, description: "Shown on posts"
+  field role : Role
+
+  def initialize(@key : String, @role : Role, @nick_name : String? = nil)
+  end
+
+  def self.find(key : String, ctx : AppCtx) : User?
+    User.new(key, Role::Admin)
+  end
+
+  @[Field(description: "Newest first", complexity: 5)]
+  def posts(ctx : AppCtx, page : Page, role : Role? = nil) : Connection(Post)
+    Connection(Post).of(ctx.posts_of(@key), page)
+  end
+
+  @[Field]
+  def manager(ctx : AppCtx) : Later(User?)
+    ctx.users.load(@key)
+  end
+
+  @[Field]
+  def score(info : Call) : Later(Int32)
+    key = @key
+    info.async { key.size }
+  end
+end
+
+impl Node for User
+  @[Field]
+  def id : ID
+    GlobalID.new("User", @key).to_id
+  end
+end
+
+struct PostAdded
+  graphql_type
+  field title : String
+
+  def initialize(@title : String)
+  end
+end
+
+class Query
+  graphql_type
+  node_field AppCtx, User, Post
+  expose User, AppCtx, user, id : ID
+
+  @[Field]
+  def me(ctx : AppCtx) : User?
+    ctx.viewer
+  end
+end
+
+class Subscription
+  graphql_type
+
+  def initialize(@bus : PubSub(PostAdded))
+  end
+
+  @[Field]
+  def post_added(topic : String) : Source(PostAdded)
+    @bus.subscribe(topic)
+  end
+end
+
+# The reviewed result without the introspection types and the built-in
+# directives, which the test above checks.
+def own(data : Any) : Any
+  s = data["__schema"].as_h
+  types = s["types"].as_a.reject { |t| t["name"].as_s.starts_with?("__") }
+  r = {} of String => Any
+  s.each do |k, v|
+    r[k] = v unless k == "types" || k == "directives"
+    nil
+  end
+  r["types"] = Any.new(types)
+  Any.new(r)
+end
+
+test "the full introspection query passes the default limits and reads the schema" do
+  engine = Engine.build(query: Query.new, subscription: Subscription.new(PubSub(PostAdded).new))
+  answer = Testing.run(engine, fixture("full_query.graphql"))
+  assert_eq 0, answer.errors.size
+  data = answer.payloads[0].to_any["data"]
+  assert_eq canonical(JSON.parse(fixture("doc.json"))), canonical(own(data))
+end

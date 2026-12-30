@@ -1,0 +1,22 @@
+The cases here are ported from graphql-js v17.2.0 (LICENSE-graphql-js).
+
+schema.json     type/__tests__/introspection-test, "executes an introspection query"
+cases.json      the other cases of that file, one entry each, under their names
+doc.json        not ported: our own result for the schema of probes/doc.iyi
+full_query      utilities/getIntrospectionQuery with every option on
+
+Changed from graphql-js:
+
+- schema.json has no `FRAGMENT_VARIABLE_DEFINITION`: fragment arguments are not
+  in the grammar.
+- Directives are listed in this library's order, with `@defer` and `@stream`.
+- "fails as expected on the __type root field without an arg" expects the
+  executor's error, without its wording. graphql-js reports it from a
+  validation rule, whose message the validation tests hold.
+
+Not ported:
+
+- "executes an introspection query without calling global resolvers": there are
+  no global resolvers here.
+- utilities/__tests__/introspectionFromSchema: it prints a client schema built
+  from an introspection result, which is `Sdl.from_introspection`.

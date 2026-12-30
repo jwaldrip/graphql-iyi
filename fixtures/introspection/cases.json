@@ -1,0 +1,152 @@
+[
+  {
+    "name": "introspects on input object",
+    "schema": "input SomeInputObject { a: String = \"tes\\t de\\fault\" b: [String] c: String = null } type Query { someField(someArg: SomeInputObject): String }",
+    "query": "{ __type(name: \"SomeInputObject\") { kind name inputFields { name type { ...TypeRef } defaultValue } } } fragment TypeRef on __Type { kind name ofType { kind name ofType { kind name ofType { kind name } } } }",
+    "data": {"__type": {"kind": "INPUT_OBJECT", "name": "SomeInputObject", "inputFields": [
+      {"name": "a", "type": {"kind": "SCALAR", "name": "String", "ofType": null}, "defaultValue": "\"tes\\t de\\fault\""},
+      {"name": "b", "type": {"kind": "LIST", "name": null, "ofType": {"kind": "SCALAR", "name": "String", "ofType": null}}, "defaultValue": null},
+      {"name": "c", "type": {"kind": "SCALAR", "name": "String", "ofType": null}, "defaultValue": "null"}
+    ]}}
+  },
+  {
+    "name": "introspects any default value",
+    "schema": "input InputObjectWithDefaultValues { a: String = \"Emoji: \\u{1F600}\" b: Complex = { x: [\"abc\"], y: 123 } } input Complex { x: [String] y: Int } type Query { someField(someArg: InputObjectWithDefaultValues): String }",
+    "query": "{ __type(name: \"InputObjectWithDefaultValues\") { inputFields { name defaultValue } } }",
+    "data": {"__type": {"inputFields": [
+      {"name": "a", "defaultValue": "\"Emoji: 😀\""},
+      {"name": "b", "defaultValue": "{ x: [\"abc\"], y: 123 }"}
+    ]}}
+  },
+  {
+    "name": "supports the __type root field",
+    "schema": "type Query { someField: String }",
+    "query": "{ __type(name: \"Query\") { name } missing: __type(name: \"Nothing\") { name } }",
+    "data": {"__type": {"name": "Query"}, "missing": null}
+  },
+  {
+    "name": "identifies deprecated fields",
+    "schema": "type Query { nonDeprecated: String deprecated: String @deprecated(reason: \"Removed in 1.0\") deprecatedWithEmptyReason: String @deprecated(reason: \"\") }",
+    "query": "{ __type(name: \"Query\") { fields(includeDeprecated: true) { name isDeprecated, deprecationReason } } }",
+    "data": {"__type": {"fields": [
+      {"name": "nonDeprecated", "isDeprecated": false, "deprecationReason": null},
+      {"name": "deprecated", "isDeprecated": true, "deprecationReason": "Removed in 1.0"},
+      {"name": "deprecatedWithEmptyReason", "isDeprecated": true, "deprecationReason": ""}
+    ]}}
+  },
+  {
+    "name": "respects the includeDeprecated parameter for fields",
+    "schema": "type Query { nonDeprecated: String deprecated: String @deprecated(reason: \"Removed in 1.0\") }",
+    "query": "{ __type(name: \"Query\") { trueFields: fields(includeDeprecated: true) { name } falseFields: fields(includeDeprecated: false) { name } omittedFields: fields { name } } }",
+    "data": {"__type": {"trueFields": [{"name": "nonDeprecated"}, {"name": "deprecated"}], "falseFields": [{"name": "nonDeprecated"}], "omittedFields": [{"name": "nonDeprecated"}]}}
+  },
+  {
+    "name": "identifies deprecated args",
+    "schema": "type Query { someField(nonDeprecated: String deprecated: String @deprecated(reason: \"Removed in 1.0\") deprecatedWithEmptyReason: String @deprecated(reason: \"\")): String }",
+    "query": "{ __type(name: \"Query\") { fields { args(includeDeprecated: true) { name isDeprecated, deprecationReason } } } }",
+    "data": {"__type": {"fields": [{"args": [
+      {"name": "nonDeprecated", "isDeprecated": false, "deprecationReason": null},
+      {"name": "deprecated", "isDeprecated": true, "deprecationReason": "Removed in 1.0"},
+      {"name": "deprecatedWithEmptyReason", "isDeprecated": true, "deprecationReason": ""}
+    ]}]}}
+  },
+  {
+    "name": "respects the includeDeprecated parameter for args",
+    "schema": "type Query { someField(nonDeprecated: String deprecated: String @deprecated(reason: \"Removed in 1.0\")): String }",
+    "query": "{ __type(name: \"Query\") { fields { trueArgs: args(includeDeprecated: true) { name } falseArgs: args(includeDeprecated: false) { name } omittedArgs: args { name } } } }",
+    "data": {"__type": {"fields": [{"trueArgs": [{"name": "nonDeprecated"}, {"name": "deprecated"}], "falseArgs": [{"name": "nonDeprecated"}], "omittedArgs": [{"name": "nonDeprecated"}]}]}}
+  },
+  {
+    "name": "identifies deprecated enum values",
+    "schema": "enum SomeEnum { NON_DEPRECATED DEPRECATED @deprecated(reason: \"Removed in 1.0\") ALSO_NON_DEPRECATED } type Query { someField(someArg: SomeEnum): String }",
+    "query": "{ __type(name: \"SomeEnum\") { enumValues(includeDeprecated: true) { name isDeprecated, deprecationReason } } }",
+    "data": {"__type": {"enumValues": [
+      {"name": "NON_DEPRECATED", "isDeprecated": false, "deprecationReason": null},
+      {"name": "DEPRECATED", "isDeprecated": true, "deprecationReason": "Removed in 1.0"},
+      {"name": "ALSO_NON_DEPRECATED", "isDeprecated": false, "deprecationReason": null}
+    ]}}
+  },
+  {
+    "name": "respects the includeDeprecated parameter for enum values",
+    "schema": "enum SomeEnum { NON_DEPRECATED DEPRECATED @deprecated(reason: \"Removed in 1.0\") DEPRECATED_WITH_EMPTY_REASON @deprecated(reason: \"\") ALSO_NON_DEPRECATED } type Query { someField(someArg: SomeEnum): String }",
+    "query": "{ __type(name: \"SomeEnum\") { trueValues: enumValues(includeDeprecated: true) { name } falseValues: enumValues(includeDeprecated: false) { name } omittedValues: enumValues { name } } }",
+    "data": {"__type": {"trueValues": [{"name": "NON_DEPRECATED"}, {"name": "DEPRECATED"}, {"name": "DEPRECATED_WITH_EMPTY_REASON"}, {"name": "ALSO_NON_DEPRECATED"}], "falseValues": [{"name": "NON_DEPRECATED"}, {"name": "ALSO_NON_DEPRECATED"}], "omittedValues": [{"name": "NON_DEPRECATED"}, {"name": "ALSO_NON_DEPRECATED"}]}}
+  },
+  {
+    "name": "identifies deprecated for input fields",
+    "schema": "input SomeInputObject { nonDeprecated: String deprecated: String @deprecated(reason: \"Removed in 1.0\") deprecatedWithEmptyReason: String @deprecated(reason: \"\") } type Query { someField(someArg: SomeInputObject): String }",
+    "query": "{ __type(name: \"SomeInputObject\") { inputFields(includeDeprecated: true) { name isDeprecated, deprecationReason } } }",
+    "data": {"__type": {"inputFields": [
+      {"name": "nonDeprecated", "isDeprecated": false, "deprecationReason": null},
+      {"name": "deprecated", "isDeprecated": true, "deprecationReason": "Removed in 1.0"},
+      {"name": "deprecatedWithEmptyReason", "isDeprecated": true, "deprecationReason": ""}
+    ]}}
+  },
+  {
+    "name": "respects the includeDeprecated parameter for input fields",
+    "schema": "input SomeInputObject { nonDeprecated: String deprecated: String @deprecated(reason: \"Removed in 1.0\") } type Query { someField(someArg: SomeInputObject): String }",
+    "query": "{ __type(name: \"SomeInputObject\") { trueFields: inputFields(includeDeprecated: true) { name } falseFields: inputFields(includeDeprecated: false) { name } omittedFields: inputFields { name } } }",
+    "data": {"__type": {"trueFields": [{"name": "nonDeprecated"}, {"name": "deprecated"}], "falseFields": [{"name": "nonDeprecated"}], "omittedFields": [{"name": "nonDeprecated"}]}}
+  },
+  {
+    "name": "identifies oneOf for input objects",
+    "schema": "input SomeInputObject @oneOf { a: String } input AnotherInputObject { a: String b: String } type Query { someField(someArg: SomeInputObject): String anotherField(anotherArg: AnotherInputObject): String }",
+    "query": "{ oneOfInputObject: __type(name: \"SomeInputObject\") { isOneOf } inputObject: __type(name: \"AnotherInputObject\") { isOneOf } }",
+    "data": {"oneOfInputObject": {"isOneOf": true}, "inputObject": {"isOneOf": false}}
+  },
+  {
+    "name": "returns null for oneOf for other types",
+    "schema": "type SomeObject implements SomeInterface { fieldA: String } enum SomeEnum { SomeObject } interface SomeInterface { fieldA: String } union SomeUnion = SomeObject type Query { someField(enum: SomeEnum): SomeUnion anotherField(enum: SomeEnum): SomeInterface }",
+    "query": "{ object: __type(name: \"SomeObject\") { isOneOf } enum: __type(name: \"SomeEnum\") { isOneOf } interface: __type(name: \"SomeInterface\") { isOneOf } scalar: __type(name: \"String\") { isOneOf } union: __type(name: \"SomeUnion\") { isOneOf } }",
+    "data": {"object": {"isOneOf": null}, "enum": {"isOneOf": null}, "interface": {"isOneOf": null}, "scalar": {"isOneOf": null}, "union": {"isOneOf": null}}
+  },
+  {
+    "name": "fails as expected on the __type root field without an arg",
+    "schema": "type Query { someField: String }",
+    "query": "{\n  __type {\n    name\n  }\n}",
+    "data": {"__type": null},
+    "errors": [{"locations": [{"line": 2, "column": 3}], "path": ["__type"], "extensions": {"code": "BAD_USER_INPUT"}}]
+  },
+  {
+    "name": "exposes descriptions",
+    "schema": "\"\"\"Enum description\"\"\" enum SomeEnum { \"\"\"Value description\"\"\" VALUE } \"\"\"Object description\"\"\" type SomeObject { \"\"\"Field description\"\"\" someField(arg: SomeEnum): String } \"\"\"Schema description\"\"\" schema { query: SomeObject }",
+    "query": "{ Schema: __schema { description } SomeObject: __type(name: \"SomeObject\") { description, fields { name description } } SomeEnum: __type(name: \"SomeEnum\") { description enumValues { name description } } }",
+    "data": {"Schema": {"description": "Schema description"}, "SomeEnum": {"description": "Enum description", "enumValues": [{"name": "VALUE", "description": "Value description"}]}, "SomeObject": {"description": "Object description", "fields": [{"name": "someField", "description": "Field description"}]}}
+  },
+  {
+    "name": "returns null for descriptions of wrapping types",
+    "schema": "\"\"\"Object description\"\"\" type SomeObject { listField: [SomeObject] nonNullField: SomeObject! } schema { query: SomeObject }",
+    "query": "{ __type(name: \"SomeObject\") { description fields { name type { kind description ofType { description } } } } }",
+    "data": {"__type": {"description": "Object description", "fields": [
+      {"name": "listField", "type": {"kind": "LIST", "description": null, "ofType": {"description": "Object description"}}},
+      {"name": "nonNullField", "type": {"kind": "NON_NULL", "description": null, "ofType": {"description": "Object description"}}}
+    ]}}
+  },
+  {
+    "name": "identifies deprecated directives",
+    "schema": "type Query { someField: String } directive @isNotDeprecated on FIELD_DEFINITION directive @isDeprecated @deprecated(reason: \"No longer supported\") on FIELD_DEFINITION directive @isDeprecatedWithEmptyReason @deprecated(reason: \"\") on FIELD_DEFINITION",
+    "query": "{ __schema { directives(includeDeprecated: true) { name isDeprecated deprecationReason } } }",
+    "data": {"__schema": {"directives": [
+      {"name": "isNotDeprecated", "isDeprecated": false, "deprecationReason": null},
+      {"name": "isDeprecated", "isDeprecated": true, "deprecationReason": "No longer supported"},
+      {"name": "isDeprecatedWithEmptyReason", "isDeprecated": true, "deprecationReason": ""},
+      {"name": "skip", "isDeprecated": false, "deprecationReason": null},
+      {"name": "include", "isDeprecated": false, "deprecationReason": null},
+      {"name": "defer", "isDeprecated": false, "deprecationReason": null},
+      {"name": "stream", "isDeprecated": false, "deprecationReason": null},
+      {"name": "deprecated", "isDeprecated": false, "deprecationReason": null},
+      {"name": "specifiedBy", "isDeprecated": false, "deprecationReason": null},
+      {"name": "oneOf", "isDeprecated": false, "deprecationReason": null}
+    ]}}
+  },
+  {
+    "name": "respects the includeDeprecated parameter for directives",
+    "schema": "type Query { someField: String } directive @isNotDeprecated on FIELD_DEFINITION directive @isDeprecated @deprecated(reason: \"No longer supported\") on FIELD_DEFINITION",
+    "query": "{ __schema { trueDirectives: directives(includeDeprecated: true) { name } falseDirectives: directives(includeDeprecated: false) { name } omittedDirectives: directives { name } } }",
+    "data": {"__schema": {
+      "trueDirectives": [{"name": "isNotDeprecated"}, {"name": "isDeprecated"}, {"name": "skip"}, {"name": "include"}, {"name": "defer"}, {"name": "stream"}, {"name": "deprecated"}, {"name": "specifiedBy"}, {"name": "oneOf"}],
+      "falseDirectives": [{"name": "isNotDeprecated"}, {"name": "skip"}, {"name": "include"}, {"name": "defer"}, {"name": "stream"}, {"name": "deprecated"}, {"name": "specifiedBy"}, {"name": "oneOf"}],
+      "omittedDirectives": [{"name": "isNotDeprecated"}, {"name": "skip"}, {"name": "include"}, {"name": "defer"}, {"name": "stream"}, {"name": "deprecated"}, {"name": "specifiedBy"}, {"name": "oneOf"}]
+    }}
+  }
+]

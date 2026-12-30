@@ -1,13 +1,423 @@
+# The introspection schema of section 4.2, written with the library's own DSL.
+# Names, order and descriptions are graphql-js 17.2.0's, under its MIT notice in
+# fixtures/introspection/LICENSE-graphql-js.
 module introspection
 
-import schema::{Schema}
-import execution::{ObjectType}
+import dsl::*
+import std/json::{Any}
+import language
+import schema::{Schema, TypeDef, TypeRef, FieldDef, InputValueDef, EnumValueDef, DirectiveDef}
+import execution::{ObjectType, Call, Values}
+
+@[Values(name: "__TypeKind", description: "An enum describing what kind of type a given `__Type` is.", descriptions: {
+  "Scalar"      => "Indicates this type is a scalar.",
+  "Object"      => "Indicates this type is an object. `fields` and `interfaces` are valid fields.",
+  "Interface"   => "Indicates this type is an interface. `fields`, `interfaces`, and `possibleTypes` are valid fields.",
+  "Union"       => "Indicates this type is a union. `possibleTypes` is a valid field.",
+  "Enum"        => "Indicates this type is an enum. `enumValues` is a valid field.",
+  "InputObject" => "Indicates this type is an input object. `inputFields` is a valid field.",
+  "List"        => "Indicates this type is a list. `ofType` is a valid field.",
+  "NonNull"     => "Indicates this type is a non-null. `ofType` is a valid field.",
+})]
+enum MetaKind
+  Scalar
+  Object
+  Interface
+  Union
+  Enum
+  InputObject
+  List
+  NonNull
+end
+
+@[Values(name: "__DirectiveLocation", description: "A Directive can be adjacent to many parts of the GraphQL language, a __DirectiveLocation describes one such possible adjacencies.", descriptions: {
+  "Query"                => "Location adjacent to a query operation.",
+  "Mutation"             => "Location adjacent to a mutation operation.",
+  "Subscription"         => "Location adjacent to a subscription operation.",
+  "Field"                => "Location adjacent to a field.",
+  "FragmentDefinition"   => "Location adjacent to a fragment definition.",
+  "FragmentSpread"       => "Location adjacent to a fragment spread.",
+  "InlineFragment"       => "Location adjacent to an inline fragment.",
+  "VariableDefinition"   => "Location adjacent to an operation variable definition.",
+  "Schema"               => "Location adjacent to a schema definition.",
+  "Scalar"               => "Location adjacent to a scalar definition.",
+  "Object"               => "Location adjacent to an object type definition.",
+  "FieldDefinition"      => "Location adjacent to a field definition.",
+  "ArgumentDefinition"   => "Location adjacent to an argument definition.",
+  "Interface"            => "Location adjacent to an interface definition.",
+  "Union"                => "Location adjacent to a union definition.",
+  "Enum"                 => "Location adjacent to an enum definition.",
+  "EnumValue"            => "Location adjacent to an enum value definition.",
+  "InputObject"          => "Location adjacent to an input object type definition.",
+  "InputFieldDefinition" => "Location adjacent to an input object field definition.",
+  "DirectiveDefinition"  => "Location adjacent to a directive definition.",
+})]
+enum MetaLocation
+  Query
+  Mutation
+  Subscription
+  Field
+  FragmentDefinition
+  FragmentSpread
+  InlineFragment
+  VariableDefinition
+  Schema
+  Scalar
+  Object
+  FieldDefinition
+  ArgumentDefinition
+  Interface
+  Union
+  Enum
+  EnumValue
+  InputObject
+  InputFieldDefinition
+  DirectiveDefinition
+end
+
+def location(name : String) : MetaLocation
+  case name
+  when "QUERY"                  then MetaLocation::Query
+  when "MUTATION"               then MetaLocation::Mutation
+  when "SUBSCRIPTION"           then MetaLocation::Subscription
+  when "FIELD"                  then MetaLocation::Field
+  when "FRAGMENT_DEFINITION"    then MetaLocation::FragmentDefinition
+  when "FRAGMENT_SPREAD"        then MetaLocation::FragmentSpread
+  when "INLINE_FRAGMENT"        then MetaLocation::InlineFragment
+  when "VARIABLE_DEFINITION"    then MetaLocation::VariableDefinition
+  when "SCHEMA"                 then MetaLocation::Schema
+  when "SCALAR"                 then MetaLocation::Scalar
+  when "OBJECT"                 then MetaLocation::Object
+  when "FIELD_DEFINITION"       then MetaLocation::FieldDefinition
+  when "ARGUMENT_DEFINITION"    then MetaLocation::ArgumentDefinition
+  when "INTERFACE"              then MetaLocation::Interface
+  when "UNION"                  then MetaLocation::Union
+  when "ENUM"                   then MetaLocation::Enum
+  when "ENUM_VALUE"             then MetaLocation::EnumValue
+  when "INPUT_OBJECT"           then MetaLocation::InputObject
+  when "INPUT_FIELD_DEFINITION" then MetaLocation::InputFieldDefinition
+  when "DIRECTIVE_DEFINITION"   then MetaLocation::DirectiveDefinition
+  else                               raise "unknown directive location " + name
+  end
+end
+
+def input_values(schema : Schema, defs : Array(InputValueDef), include_deprecated : Bool) : Array(MetaInputValue)
+  shown = include_deprecated ? defs : defs.select { |d| d.deprecated.nil? }
+  shown.map { |d| MetaInputValue.new(schema, d) }
+end
+
+def named_type(schema : Schema, name : String) : MetaType
+  MetaType.new(schema, TypeRef.named(name))
+end
+
+class MetaSchema
+  graphql_type "__Schema", description: "A GraphQL Schema defines the capabilities of a GraphQL server. It exposes all available types and directives on the server, as well as the entry points for query, mutation, and subscription operations."
+
+  def initialize(@schema : Schema)
+  end
+
+  @[Field]
+  def description : String?
+    @schema.description
+  end
+
+  @[Field(description: "A list of all types supported by this server.")]
+  def types : Array(MetaType)
+    @schema.types.keys.map { |n| named_type(@schema, n) }
+  end
+
+  @[Field(description: "The type that query operations will be rooted at.")]
+  def query_type : MetaType
+    named_type(@schema, @schema.query)
+  end
+
+  @[Field(description: "If this server supports mutation, the type that mutation operations will be rooted at.")]
+  def mutation_type : MetaType?
+    n = @schema.mutation
+    n ? named_type(@schema, n) : nil
+  end
+
+  @[Field(description: "If this server support subscription, the type that subscription operations will be rooted at.")]
+  def subscription_type : MetaType?
+    n = @schema.subscription
+    n ? named_type(@schema, n) : nil
+  end
+
+  @[Field(description: "A list of all directives supported by this server.")]
+  def directives(include_deprecated : Bool = false) : Array(MetaDirective)
+    all = @schema.directives.values
+    shown = include_deprecated ? all : all.select { |d| d.deprecated.nil? }
+    shown.map { |d| MetaDirective.new(@schema, d) }
+  end
+end
+
+# A named type, or the list or non-null wrapping one.
+class MetaType
+  graphql_type "__Type", description: "The fundamental unit of any GraphQL Schema is the type. There are many kinds of types in GraphQL as represented by the `__TypeKind` enum.\n\nDepending on the kind of a type, certain fields describe information about that type. Scalar types provide no information beyond a name, description and optional `specifiedByURL`, while Enum types provide their values. Object and Interface types provide the fields they describe. Abstract types, Union and Interface, provide the Object types possible at runtime. List and NonNull types compose other types."
+
+  def initialize(@schema : Schema, @ref : TypeRef)
+  end
+
+  # The definition of a named type; nil for a wrapper.
+  private def definition : TypeDef?
+    @ref.wrap.named? ? @schema.types[@ref.name] : nil
+  end
+
+  @[Field]
+  def kind : MetaKind
+    d = definition
+    return @ref.wrap.list? ? MetaKind::List : MetaKind::NonNull if d.nil?
+    case d.kind
+    when .scalar?    then MetaKind::Scalar
+    when .object?    then MetaKind::Object
+    when .interface? then MetaKind::Interface
+    when .union?     then MetaKind::Union
+    when .enum?      then MetaKind::Enum
+    else                  MetaKind::InputObject
+    end
+  end
+
+  @[Field]
+  def name : String?
+    definition ? @ref.name : nil
+  end
+
+  @[Field]
+  def description : String?
+    d = definition
+    d ? d.description : nil
+  end
+
+  @[Field(name: "specifiedByURL")]
+  def specified_by_url : String?
+    d = definition
+    d ? d.specified_by : nil
+  end
+
+  @[Field]
+  def fields(include_deprecated : Bool = false) : Array(MetaField)?
+    d = definition
+    return nil unless d && (d.kind.object? || d.kind.interface?)
+    shown = include_deprecated ? d.fields : d.fields.select { |f| f.deprecated.nil? }
+    shown.map { |f| MetaField.new(@schema, f) }
+  end
+
+  @[Field]
+  def interfaces : Array(MetaType)?
+    d = definition
+    return nil unless d && (d.kind.object? || d.kind.interface?)
+    d.interfaces.map { |n| named_type(@schema, n) }
+  end
+
+  @[Field]
+  def possible_types : Array(MetaType)?
+    d = definition
+    return nil unless d && (d.kind.interface? || d.kind.union?)
+    @schema.possible(d.name).map { |n| named_type(@schema, n) }
+  end
+
+  @[Field]
+  def enum_values(include_deprecated : Bool = false) : Array(MetaEnumValue)?
+    d = definition
+    return nil unless d && d.kind.enum?
+    shown = include_deprecated ? d.values : d.values.select { |v| v.deprecated.nil? }
+    shown.map { |v| MetaEnumValue.new(v) }
+  end
+
+  @[Field]
+  def input_fields(include_deprecated : Bool = false) : Array(MetaInputValue)?
+    d = definition
+    return nil unless d && d.kind.input_object?
+    input_values(@schema, d.input_fields, include_deprecated)
+  end
+
+  @[Field]
+  def of_type : MetaType?
+    of = @ref.of
+    of ? MetaType.new(@schema, of) : nil
+  end
+
+  @[Field]
+  def is_one_of : Bool?
+    d = definition
+    d && d.kind.input_object? ? d.one_of : nil
+  end
+end
+
+class MetaField
+  graphql_type "__Field", description: "Object and Interface types are described by a list of Fields, each of which has a name, potentially a list of arguments, and a return type."
+
+  def initialize(@schema : Schema, @field : FieldDef)
+  end
+
+  @[Field]
+  def name : String
+    @field.name
+  end
+
+  @[Field]
+  def description : String?
+    @field.description
+  end
+
+  @[Field]
+  def args(include_deprecated : Bool = false) : Array(MetaInputValue)
+    input_values(@schema, @field.args, include_deprecated)
+  end
+
+  @[Field]
+  def type : MetaType
+    MetaType.new(@schema, @field.type)
+  end
+
+  @[Field]
+  def is_deprecated : Bool
+    !@field.deprecated.nil?
+  end
+
+  @[Field]
+  def deprecation_reason : String?
+    @field.deprecated
+  end
+end
+
+class MetaInputValue
+  graphql_type "__InputValue", description: "Arguments provided to Fields or Directives and the input fields of an InputObject are represented as Input Values which describe their type and optionally a default value."
+
+  def initialize(@schema : Schema, @input : InputValueDef)
+  end
+
+  @[Field]
+  def name : String
+    @input.name
+  end
+
+  @[Field]
+  def description : String?
+    @input.description
+  end
+
+  @[Field]
+  def type : MetaType
+    MetaType.new(@schema, @input.type)
+  end
+
+  @[Field(description: "A GraphQL-formatted string representing the default value for this input value.")]
+  def default_value : String?
+    v = @input.default
+    v ? Language.print_value(v) : nil
+  end
+
+  @[Field]
+  def is_deprecated : Bool
+    !@input.deprecated.nil?
+  end
+
+  @[Field]
+  def deprecation_reason : String?
+    @input.deprecated
+  end
+end
+
+class MetaEnumValue
+  graphql_type "__EnumValue", description: "One possible value for a given Enum. Enum values are unique values, not a placeholder for a string or numeric value. However an Enum value is returned in a JSON response as a string."
+
+  def initialize(@value : EnumValueDef)
+  end
+
+  @[Field]
+  def name : String
+    @value.name
+  end
+
+  @[Field]
+  def description : String?
+    @value.description
+  end
+
+  @[Field]
+  def is_deprecated : Bool
+    !@value.deprecated.nil?
+  end
+
+  @[Field]
+  def deprecation_reason : String?
+    @value.deprecated
+  end
+end
+
+class MetaDirective
+  graphql_type "__Directive", description: "A Directive provides a way to describe alternate runtime execution and type validation behavior in a GraphQL document.\n\nIn some cases, you need to provide options to alter GraphQL's execution behavior in ways field arguments will not suffice, such as conditionally including or skipping a field. Directives provide this by describing additional information to the executor."
+
+  def initialize(@schema : Schema, @directive : DirectiveDef)
+  end
+
+  @[Field]
+  def name : String
+    @directive.name
+  end
+
+  @[Field]
+  def description : String?
+    @directive.description
+  end
+
+  @[Field]
+  def is_repeatable : Bool
+    @directive.repeatable
+  end
+
+  @[Field]
+  def locations : Array(MetaLocation)
+    @directive.locations.map { |l| location(l) }
+  end
+
+  @[Field]
+  def args(include_deprecated : Bool = false) : Array(MetaInputValue)
+    input_values(@schema, @directive.args, include_deprecated)
+  end
+
+  @[Field]
+  def is_deprecated : Bool
+    !@directive.deprecated.nil?
+  end
+
+  @[Field]
+  def deprecation_reason : String?
+    @directive.deprecated
+  end
+end
+
+# The query root as `__schema` and `__type` see it.
+class MetaRoot
+  def initialize(@schema : Schema)
+  end
+end
+
+impl ObjectType for MetaRoot
+  def gql_type : String
+    @schema.query
+  end
+
+  def gql_resolve(call : Call) : Nil
+    if call.name == "__schema"
+      call.complete(MetaSchema.new(@schema))
+    else
+      # `name: String!`, coerced by the executor before this runs.
+      name = call.args["name"].as_s
+      call.complete(@schema.types.has_key?(name) ? named_type(@schema, name) : nil)
+    end
+  end
+end
 
 # Adds `__Schema`, `__Type`, `__Field`, `__InputValue`, `__EnumValue`, `__Directive` and the two enums.
+# Panics when the schema already has a type of one of those names.
 pub def add_types(schema : Schema) : Nil
+  Registry.new(schema).ref(MetaSchema)
+  nil
 end
 
 # Resolves the query root's `__schema` and `__type`: Exec hands it those two fields.
 pub def root(schema : Schema) : ObjectType?
-  nil
+  MetaRoot.new(schema)
 end
