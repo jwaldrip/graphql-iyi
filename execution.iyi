@@ -1882,6 +1882,13 @@ pub class Exec
     if c.groups.size != 1
       return emit(sink, Payload.new(errors: [sealed(GraphQLError.new("Subscription must select exactly one top level field.", "GRAPHQL_VALIDATION_FAILED"))]))
     end
+    key = c.groups.keys[0]
+    picks = c.groups[key]
+    locations = picks.details.map { |d| Location.new(d.node.loc.line, d.node.loc.column) }
+    unless @schema.field_on(root.gql_type, picks.node.name)
+      text = "The subscription field \"#{picks.node.name}\" is not defined."
+      return emit(sink, Payload.new(errors: [sealed(GraphQLError.new(text, "GRAPHQL_VALIDATION_FAILED", locations))]))
+    end
     fill_object(top, root, c, [] of DeferUsage)
     release(work)
     finish(work)
@@ -1889,7 +1896,7 @@ pub class Exec
     feed = @feed
     if feed.nil? || !work.errors.empty?
       errors = work.errors
-      errors = [sealed(internal("Subscription field must return a Source."))] if errors.empty?
+      errors = [sealed(internal("Subscription field must return a Source.").at([Any.new(key)], locations))] if errors.empty?
       return emit(sink, Payload.new(errors: errors))
     end
     while !stopped?

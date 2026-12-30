@@ -173,7 +173,8 @@ def item_of(v : Any, type : TypeRef, world : World) : Item
   end
 end
 
-# A source already holding every item, closed.
+# A source already holding every item, closed. *item* is what a list of them
+# holds, or the field's own type for a subscription's events.
 def source_of(call : Call, items : Array(Any), item : TypeRef, world : World) : Source(Item)
   c = Channel(Item).new(items.size + 1)
   items.each { |x| c.send(item_of(x, item, world)); nil }
