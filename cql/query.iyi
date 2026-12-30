@@ -36,8 +36,11 @@ pub class Plan
 
   # Also *more*, a condition of the code's own: authorization does not apply to it.
   def restrict(more : Where) : Plan
-    parts = [@where, more] of Where
-    Plan.new(@table, all_of(parts), @order, @access, @limit)
+    held = @where
+    parts = [] of Where
+    held.is_a?(All) ? held.parts.each { |p| parts << p; nil } : parts << held
+    parts << more
+    Plan.new(@table, parts.size == 1 ? more : all_of(parts), @order, @access, @limit)
   end
 
   # *name* is one of *values*: what a batched relationship asks. Split *values*
@@ -297,13 +300,16 @@ pub class Paged
   end
 
   # The connection of *rows*, which `query` answered in its order.
-  def connection(rows : Array(T), total : Int32? = nil) : Connection(T) forall T
+  #
+  # Neither form writes its return type: on iyi 0.22.0, `: Connection(T)` on a
+  # `forall T` method outside `relay` leaves `@edges` of a new `T` uninferred.
+  def connection(rows : Array(T), total : Int32? = nil) forall T
     edges, info = cut(rows)
     Connection(T).new(edges, info, total)
   end
 
   # The same, counting only when `totalCount` is selected.
-  def connection(rows : Array(T), &total_count : -> Int32) : Connection(T) forall T
+  def connection(rows : Array(T), &total_count : -> Int32) forall T
     edges, info = cut(rows)
     Connection(T).new(edges, info, &total_count)
   end

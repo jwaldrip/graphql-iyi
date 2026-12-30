@@ -518,6 +518,6 @@ pub def connection(items : Array(T), info : Call, page : Page, where : Filter(T)
   counted(paged, items)
 end
 
-private def counted(paged : Paged, items : Array(T)) : Connection(T) forall T
+private def counted(paged : Paged, items : Array(T)) forall T
   paged.connection(paged.apply(items)) { paged.plan.matches(items).size }
 end
