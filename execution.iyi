@@ -1520,7 +1520,8 @@ pub class Exec
     return if slot.dead? || slot.work.failed
     locs = picks.details.map { |d| Location.new(d.node.loc.line, d.node.loc.column) }
     err = e.is_a?(GraphQLError) ? e : GraphQLError.new(e.message)
-    err = sealed(err.at(slot.path, locs))
+    # One that says where it is (a bad argument at its literal) keeps that.
+    err = sealed(err.at(slot.path, err.locations.empty? ? locs : err.locations))
     slot.error = err
     slot.work.errors << err
     null(slot)

@@ -145,6 +145,10 @@ def value_of(call : Call, v : Any?, type : TypeRef, world : World) : Val
       key = call.path.last.as_s? || ""
       return value_of(call, marker(m, key), type, world)
     end
+    if m = h["$passed"]?
+      a = call.args[m.as_s? || ""]?
+      return "Passed: " + ((a ? a.as_s? : nil) || "null")
+    end
     if m = h["$arg"]?
       return value_of(call, call.args[m.as_s? || ""]?, type, world)
     end
