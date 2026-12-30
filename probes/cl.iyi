@@ -103,7 +103,7 @@ frag = [InlineFragment.new(nil, [Directive.new("defer", [Argument.new("label", S
 op = OperationDefinition.new(OperationKind::Query, "Films", [] of VariableDefinition, [] of Directive, [fd("films", [fd("nodes", [fd("title"), fd("id"), frag[0]]), fd("pageInfo", [fd("hasNextPage"), fd("endCursor")])], [Argument.new("first", IntValue.new("2"))])])
 e = GraphqlIyi::Engine.build(query: Query.new)
 ({"films" => Document.new([op] of Definition)}).each { |k, v| e.remember(k, v); nil }
-e.schema.types.each { |k, t| puts "#{k} #{t.interfaces} #{t.fields.map { |f| "#{f.name}(#{f.args.map { |a| a.name }.join(",")}): #{f.type}" }}" }
+e.schema.types.each { |k, t| puts "#{k} #{t.interfaces} #{t.fields.map { |f| "#{f.name}(#{f.args.map { |a| a.name }.join(",")}): #{f.type}" }}" unless k.starts_with?("__") }
 puts e.shape(FilmsQuery.new.request)
 c = Client.new(e)
 FilmsQuery.new.each(c) do |r|

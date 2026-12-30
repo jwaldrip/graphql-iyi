@@ -162,6 +162,7 @@ docs = {
 e = GraphqlIyi::Engine.build(query: Query.new, mutation: Mutation.new, subscription: Subscription.new)
 docs.each { |k, v| e.remember(k, v); nil }
 e.schema.types.each do |n, t|
+  next if n.starts_with?("__")
   puts "#{t.kind} #{n} #{t.interfaces} #{t.members} #{t.values.map { |v| v.name }}"
   t.fields.each { |f| puts "  #{f.name}(#{f.args.map { |a| "#{a.name}: #{a.type} default=#{!a.default.nil?}" }.join(", ")}): #{f.type}" }
   t.input_fields.each { |f| puts "  #{f.name}: #{f.type} default=#{!f.default.nil?}" }
