@@ -1,0 +1,337 @@
+module cql/query
+
+import std/base64::{Base64}
+import std/json::{JSON, Any}
+import std/text
+import wire::{GraphQLError}
+import dsl::{Access, Page}
+import relay::{Connection, Edge, PageInfo}
+import cql/tree::{Datum, Op, Where, Compare, All, Record, compare, all_of, any_of}
+import cql/model::{Table, OrderKey, Kind, input, json}
+import cql/sql::{Dialect, Sql, Statement}
+import cql/memory::{holds, arrange}
+
+# A query that has passed authorization: which rows, in which order, how many.
+# A database package runs its statements; the in-memory adapter applies it.
+
+pub enum Aggregate
+  Count
+  Sum
+  Avg
+  Min
+  Max
+end
+
+pub class Plan
+  getter table : Table
+  getter where : Where
+  # Ends with the key, so no two rows tie.
+  getter order : Array(OrderKey)
+  # What the viewer may read, for `aggregate`.
+  getter access : Access
+  getter limit : Int32?
+
+  def initialize(@table : Table, @where : Where, @order : Array(OrderKey), @access : Access, @limit : Int32? = nil)
+  end
+
+  # Also *more*, a condition of the code's own: authorization does not apply to it.
+  def restrict(more : Where) : Plan
+    parts = [@where, more] of Where
+    Plan.new(@table, all_of(parts), @order, @access, @limit)
+  end
+
+  # *name* is one of *values*: what a batched relationship asks. Split *values*
+  # by the dialect's `max_in`.
+  def restrict(name : String, values : Array(Datum)) : Plan
+    c = @table.column?(name)
+    raise "cql: `#{name}` is no stored field of #{@table.name}" unless c
+    one = [Compare.new(name, Op::In, values, c.column)] of Where
+    restrict(one[0])
+  end
+
+  # At most *n* rows.
+  def take(n : Int32) : Plan
+    held = @limit
+    Plan.new(@table, @where, @order, @access, held && held < n ? held : n)
+  end
+
+  # `select` of every column, then the columns of *also*, which only code names.
+  def statement(dialect : Dialect, also : Array(String) = [] of String) : Statement | GraphQLError
+    s = Sql.new(dialect)
+    s.text("select ")
+    s.names(@table.columns.map { |c| c.column } + also)
+    from(s)
+    s.order_by(@order)
+    if n = @limit
+      s.text(" limit " + n.to_s)
+    end
+    s.statement
+  end
+
+  # `select count(*)` of the rows, or one `(by, count)` per value of the column *by*.
+  def count(dialect : Dialect, by : String? = nil) : Statement | GraphQLError
+    grouped(dialect, "count(*)", nil, by)
+  end
+
+  # `sum`, `min` and the like of the stored field *name*, per value of the column
+  # *by* when given. A field the viewer may not read is `FORBIDDEN`.
+  def aggregate(dialect : Dialect, function : Aggregate, name : String, by : String? = nil) : Statement | GraphQLError
+    return GraphQLError.new("Not allowed to read " + name + ".", "FORBIDDEN") unless @access.allows?(name)
+    c = @table.column?(name)
+    fits = c && case function
+    when Aggregate::Count then true
+    when Aggregate::Sum, Aggregate::Avg
+      c.kind.integer? || c.kind.decimal? || c.kind.long?
+    else
+      c.kind.integer? || c.kind.decimal? || c.kind.long? || c.kind.instant? || c.kind.day? || c.kind.words?
+    end
+    return GraphQLError.new("`" + name + "` cannot be aggregated that way.", "BAD_USER_INPUT") unless c && fits
+    word = case function
+           when Aggregate::Count then "count("
+           when Aggregate::Sum   then "sum("
+           when Aggregate::Avg   then "avg("
+           when Aggregate::Min   then "min("
+           else                       "max("
+           end
+    grouped(dialect, word, c.column, by)
+  end
+
+  # The page `first`, `after`, `last` and `before` name, by keyset.
+  def page(page : Page) : Paged | GraphQLError
+    keys = @order
+    key = @table.key
+    # A cursor holds the key, so a viewer who may not read it gets no cursors.
+    return GraphQLError.new("Not allowed to read " + key + ".", "FORBIDDEN") unless @access.allows?(key)
+    query = self
+    if text = page.after
+      w = beyond(text, keys)
+      return w if w.is_a?(GraphQLError)
+      query = query.restrict(w)
+    end
+    if text = page.before
+      w = beyond(text, keys, backward: true)
+      return w if w.is_a?(GraphQLError)
+      query = query.restrict(w)
+    end
+    first = page.first
+    last = page.last
+    # A `Page` built by hand; `Page.from` refuses these from a client.
+    raise "`first` and `last` must not be negative." if (first && first < 0) || (last && last < 0)
+    backward = first.nil? && !last.nil?
+    query = query.ordered(keys.map { |k| k.reversed }) if backward
+    if n = first || last
+      # One more than asked, to know whether there is another page.
+      query = query.take(n == 2147483647 ? n : n + 1)
+    end
+    Paged.new(self, query, page, backward)
+  end
+
+  # :nodoc:
+  def ordered(order : Array(OrderKey)) : Plan
+    Plan.new(@table, @where, order, @access, @limit)
+  end
+
+  # The rows of *items* this query keeps, ordered and cut.
+  def apply(items : Array(T)) : Array(T) forall T
+    kept = matches(items)
+    kept = arrange(kept, @order)
+    n = @limit
+    n && kept.size > n ? kept.first(n) : kept
+  end
+
+  # The rows of *items* the condition keeps, unordered and uncut.
+  def matches(items : Array(T)) : Array(T) forall T
+    kept = [] of T
+    items.each do |item|
+      kept << item if holds(@where, item, @table) == true
+      nil
+    end
+    kept
+  end
+
+  private def grouped(dialect : Dialect, call : String, column : String?, by : String?) : Statement | GraphQLError
+    s = Sql.new(dialect)
+    s.text("select ")
+    if by
+      s.name(by)
+      s.text(", ")
+    end
+    s.text(call)
+    if column
+      s.name(column)
+      s.text(")")
+    end
+    from(s)
+    if by
+      s.text(" group by ")
+      s.name(by)
+    end
+    s.statement
+  end
+
+  private def from(s : Sql) : Nil
+    s.text(" from ")
+    s.table(@table.name)
+    w = @where
+    return if w.is_a?(All) && w.parts.empty?
+    s.text(" where ")
+    s.condition(w)
+  end
+
+  # The condition "after the row this cursor names", or before it.
+  private def beyond(text : String, keys : Array(OrderKey), backward : Bool = false) : Where | GraphQLError
+    values = read_cursor(text, keys)
+    return values if values.is_a?(GraphQLError)
+    options = [] of Where
+    i = 0
+    while i < keys.size
+      k = backward ? keys[i].reversed : keys[i]
+      if past = past(k, values[i])
+        parts = [] of Where
+        j = 0
+        while j < i
+          parts << same(keys[j], values[j])
+          j += 1
+        end
+        parts << past
+        options << all_of(parts)
+      end
+      i += 1
+    end
+    any_of(options)
+  end
+
+  private def same(k : OrderKey, v : Datum) : Where
+    v.nil? ? test(k, Op::IsNil, true) : test(k, Op::Eq, v)
+  end
+
+  # What sorts after *v*; nil when nothing can.
+  private def past(k : OrderKey, v : Datum) : Where?
+    return k.nulls_first ? test(k, Op::IsNil, false) : nil if v.nil?
+    further = test(k, k.descending ? Op::Lt : Op::Gt, v)
+    return further if k.nulls_first || !k.nilable
+    either = [further, test(k, Op::IsNil, true)] of Where
+    any_of(either)
+  end
+
+  private def test(k : OrderKey, op : Op, v : Datum) : Where
+    values = [] of Datum
+    values << v
+    one = [Compare.new(k.name, op, values, k.column)] of Where
+    one[0]
+  end
+end
+
+# The most a cursor may be, far above what one holds.
+MAX_CURSOR = 8192
+
+private def specs(keys : Array(OrderKey)) : Array(String)
+  keys.map { |k| k.to_s }
+end
+
+# The cursor of *row* under *keys*.
+pub def cursor(keys : Array(OrderKey), row : Record) : String
+  body = {} of String => Any
+  body["k"] = Any.new(specs(keys).map { |s| Any.new(s) })
+  body["v"] = Any.new(keys.map { |k| json(row.gql_datum(k.name)) })
+  Base64.encode(Any.new(body).to_json)
+end
+
+# A cursor's values. A cursor of another ordering, or not ours, is refused; the
+# values are input, and are read by each column's kind.
+pub def read_cursor(text : String, keys : Array(OrderKey)) : Array(Datum) | GraphQLError
+  return bad_cursor if text.bytesize > MAX_CURSOR
+  plain = Base64.decode?(text)
+  return bad_cursor unless plain.is_a?(String)
+  parsed = JSON.parse?(plain)
+  return bad_cursor unless parsed.is_a?(Any)
+  h = parsed.as_h?
+  return bad_cursor unless h
+  named = (x = h["k"]?) ? x.as_a? : nil
+  held = (y = h["v"]?) ? y.as_a? : nil
+  return bad_cursor unless named && held && named.size == keys.size && held.size == keys.size
+  values = [] of Datum
+  i = 0
+  while i < keys.size
+    k = keys[i]
+    return bad_cursor unless named[i].as_s? == k.to_s
+    x = held[i]
+    if x.raw.nil?
+      return bad_cursor unless k.nilable
+      values << nil
+    else
+      d = input(k.kind, x)
+      return bad_cursor if d.is_a?(GraphQLError)
+      values << d
+    end
+    i += 1
+  end
+  values
+end
+
+private def bad_cursor : GraphQLError
+  GraphQLError.new("Not a cursor of this list.", "BAD_USER_INPUT")
+end
+
+# One page of a `Plan`. Run `statement`, or `apply` in memory, then give the rows
+# to `connection`.
+pub class Paged
+  # The query without cursors and limit: what `totalCount` counts.
+  getter plan : Plan
+  # What to run for this page: one row more than asked, reversed for `last`.
+  getter query : Plan
+
+  def initialize(@plan : Plan, @query : Plan, @page : Page, @backward : Bool)
+  end
+
+  def statement(dialect : Dialect, also : Array(String) = [] of String) : Statement | GraphQLError
+    @query.statement(dialect, also)
+  end
+
+  def count(dialect : Dialect) : Statement | GraphQLError
+    @plan.count(dialect)
+  end
+
+  def apply(items : Array(T)) : Array(T) forall T
+    @query.apply(items)
+  end
+
+  # The connection of *rows*, which `query` answered in its order.
+  def connection(rows : Array(T), total : Int32? = nil) : Connection(T) forall T
+    edges, info = cut(rows)
+    Connection(T).new(edges, info, total)
+  end
+
+  # The same, counting only when `totalCount` is selected.
+  def connection(rows : Array(T), &total_count : -> Int32) : Connection(T) forall T
+    edges, info = cut(rows)
+    Connection(T).new(edges, info, &total_count)
+  end
+
+  private def cut(rows : Array(T)) : {Array(Edge(T)), PageInfo} forall T
+    first = @page.first
+    last = @page.last
+    asked = @backward ? last : first
+    more = asked ? rows.size > asked : false
+    kept = asked && more ? rows.first(asked) : rows
+    following = false
+    previous = false
+    if @backward
+      kept = kept.reversed
+      previous = more
+      following = !@page.before.nil?
+    else
+      following = first ? more : !@page.before.nil?
+      previous = !@page.after.nil?
+      # `last` beside `first` keeps the tail of what `first` kept.
+      if last && kept.size > last
+        kept = kept[kept.size - last, last]
+        previous = true
+      end
+    end
+    keys = @plan.order
+    edges = kept.map { |row| Edge(T).new(row, cursor(keys, row)) }
+    info = PageInfo.new(following, previous, edges.empty? ? nil : edges[0].cursor, edges.empty? ? nil : edges[edges.size - 1].cursor)
+    {edges, info}
+  end
+end

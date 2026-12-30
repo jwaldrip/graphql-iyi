@@ -1,0 +1,523 @@
+module cql
+
+pub import std/json
+pub import execution
+pub import wire
+pub import schema
+pub import ast
+pub import dsl
+pub import relay
+pub import cql/tree
+pub import cql/model
+pub import cql/sql
+pub import cql/query
+pub import cql/memory
+import std/json::{Any}
+import std/enum
+import std/text
+import ast::{TypeKind}
+import wire::{GraphQLError}
+import schema::{TypeRef, InputValueDef}
+import execution::{Call, Values}
+import dsl::{Registry, Coerce, Access, Page}
+import relay::{Connection}
+import cql/tree::{Datum, Op, op_named, op_name, Where, Compare, All, AnyOf, Not, Raw}
+import cql/model::{Table, Column, Custom, OrderKey, ops, filterable?, input}
+import cql/sql::{Dialect, Statement}
+import cql/query::{Plan, Paged}
+
+# Filtering and ordering from a type's stored fields, GreenFairy's CQL:
+#
+#     class User
+#       graphql_type
+#       graphql_table "users"
+#       field id : ID
+#       field nick_name : String?
+#     end
+#
+#     @[Field]
+#     def users(info : Call, where : Filter(User)? = nil, order_by : Array(Order(User))? = nil) : Array(User) | GraphQLError
+#       list(@users, info, where, order_by)
+#     end
+#
+# No database is imported. `list` and `connection` answer from an array; `plan`
+# answers the same query for a database package to run through a `Store`.
+
+# Says where a type's rows are kept: a column per stored field (`field x : T`),
+# named as the field is in iyi. `columns:` renames by GraphQL name
+# (`{"nickName" => "display_name"}`), `key:` names the field that tells rows
+# apart. Table and column names come from here and nowhere else.
+pub macro graphql_table(name, key = "id", columns = nil)
+  def self.gql_table : ::GraphqlIyi::Cql::Model::Table
+    list_ = [] of ::GraphqlIyi::Cql::Model::Column
+    renames_ = {{ columns || "{} of ::String => ::String".id }}
+    \{% for m in @type.methods %}
+      \{% if (ann = m.annotation(::GraphqlIyi::Dsl::Field)) && ann[:stored] %}
+        ::GraphqlIyi::Cql::Model.add(list_, renames_, \{{ ann[:name] || m.name.stringify.camelcase(lower: true) }}, \{{ m.name.stringify }}, ::GraphqlIyi::Cql::Model.kind_of(\{{ m.return_type }}), \{{ m.return_type.resolve.nilable? }}, ::GraphqlIyi::Cql::Model.type_name_of(\{{ m.return_type }}))
+      \{% end %}
+    \{% end %}
+    customs_ = [] of ::GraphqlIyi::Cql::Model::Custom
+    \{% for m in @type.class.methods %}
+      \{% if m.annotation(::GraphqlIyi::Cql::CustomFilter) %}
+        customs_ << \{{ m.name }}
+      \{% end %}
+    \{% end %}
+    ::GraphqlIyi::Cql::Model::Table.new({{ name }}, {{ key }}, list_, customs_, renames_)
+  end
+  impl ::GraphqlIyi::Cql::Tree::Record for {{ @type.name.split("::").last.id }}
+    def gql_datum(name : String) : ::GraphqlIyi::Cql::Tree::Datum
+      \{% for m in @type.methods %}
+        \{% if (ann = m.annotation(::GraphqlIyi::Dsl::Field)) && ann[:stored] %}
+          if name == \{{ ann[:name] || m.name.stringify.camelcase(lower: true) }}
+            v = @\{{ m.name }}
+            return v.nil? ? nil : ::GraphqlIyi::Cql::Model.datum_of(v)
+          end
+        \{% end %}
+      \{% end %}
+      nil
+    end
+  end
+end
+
+# Writes `self.gql_record(values)`, which builds the type from a row in
+# `gql_table.columns` order: what a database package calls. Every other instance
+# variable of the type needs a default.
+pub macro graphql_row
+  def initialize(*, gql_row : V) forall V
+    \{% begin %}
+    \{% i = 0 %}
+    \{% for m in @type.methods %}
+      \{% if (ann = m.annotation(::GraphqlIyi::Dsl::Field)) && ann[:stored] %}
+        @\{{ m.name }} = gql_row[\{{ i }}]
+        \{% i = i + 1 %}
+      \{% end %}
+    \{% end %}
+    \{% end %}
+  end
+  def self.gql_record(values : ::Array(::GraphqlIyi::Cql::Tree::Datum)) : {{ @type.name.split("::").last.id }} | ::GraphqlIyi::Wire::GraphQLError
+    \{% begin %}
+    \{% i = 0 %}
+    \{% for m in @type.methods %}
+      \{% if (ann = m.annotation(::GraphqlIyi::Dsl::Field)) && ann[:stored] %}
+        \{% t = m.return_type.resolve %}
+        \{% if t.union? %}
+          \{% t = t.union_types.find { |u| u.stringify != "Nil" } %}
+        \{% end %}
+        \{% unless t < ::Enum || t <= ::GraphqlIyi::Execution::ScalarType || ["Int32", "Int64", "Float64", "Bool", "String", "GraphqlIyi::Execution::ID", "Std::Time::Time", "Std::Uuid::UUID", "Std::Json::Any"].includes?(t.stringify) %}
+          \{% raise "#{@type}.#{m.name}: `graphql_row` cannot read a `#{m.return_type}` from a column" %}
+        \{% end %}
+        \{{ m.name }}_ = ::GraphqlIyi::Cql::Model.read(\{{ m.return_type }}, values[\{{ i }}])
+        if \{{ m.name }}_.is_a?(::GraphqlIyi::Wire::GraphQLError)
+          return \{{ m.name }}_
+        end
+        \{% i = i + 1 %}
+      \{% end %}
+    \{% end %}
+    \{% end %}
+    \{% begin %}
+    new(gql_row: { \{% for m in @type.methods %}\{% if (ann = m.annotation(::GraphqlIyi::Dsl::Field)) && ann[:stored] %}\{{ m.name }}_, \{% end %}\{% end %} })
+    \{% end %}
+  end
+end
+
+# Marks the class methods `custom_filter` writes.
+pub annotation CustomFilter
+end
+
+# A filter of your own, on a `graphql_table` type:
+#
+#     custom_filter "handle", String, ["eq", "starts_with"] do |op, values|
+#       any_of([compare("firstName", op, values), compare("nickName", op, values)] of Where)
+#     end
+#
+# The block rewrites one operator and its values into conditions on stored fields,
+# or `raw` SQL. The viewer needs *name* and every field the answer reads.
+pub macro custom_filter(name, type, operators, &block)
+  @[::GraphqlIyi::Cql::CustomFilter]
+  def self.gql_cql_custom_{{ name.id }} : ::GraphqlIyi::Cql::Model::Custom
+    ::GraphqlIyi::Cql::Model::Custom.new({{ name }}, ::GraphqlIyi::Cql::Model.kind_of({{ type }}), {{ operators }}, ->(op : ::GraphqlIyi::Cql::Tree::Op, values : ::Array(::GraphqlIyi::Cql::Tree::Datum)) { gql_cql_where_{{ name.id }}(op, values) })
+  end
+  def self.gql_cql_where_{{ name.id }}({{ block.args[0] }} : ::GraphqlIyi::Cql::Tree::Op, {{ block.args[1] }} : ::Array(::GraphqlIyi::Cql::Tree::Datum)) : ::GraphqlIyi::Cql::Tree::Where
+    {{ block.body }}
+  end
+end
+
+# What runs statements: a database package implements it.
+pub trait Store
+  abstract def dialect : Dialect
+  # The statement's rows, each value in the statement's column order.
+  abstract def rows(statement : Statement) : Array(Array(Datum)) | GraphQLError
+end
+
+# Runs *statement* and builds each row, for a type with `graphql_row`.
+pub def fetch(store : Store, statement : Statement, t : T.class) : Array(T) | GraphQLError forall T
+  got = store.rows(statement)
+  return got if got.is_a?(GraphQLError)
+  found = [] of T
+  got.each do |values|
+    r = T.gql_record(values)
+    return r if r.is_a?(GraphQLError)
+    found << r
+    nil
+  end
+  found
+end
+
+# ---- the filter input --------------------------------------------------------
+
+# Levels of `_and`, `_or` and `_not` a filter may nest, and conditions it may hold.
+MAX_NESTING    =   32
+MAX_CONDITIONS = 1000
+# Values one `in` may hold, whatever the database.
+MAX_VALUES = 10_000
+
+# `where : Filter(User)?`: the input `CqlFilterUserInput`. Its condition is read
+# through `plan`, `list` or `connection`, which authorize it first.
+pub class Filter(T)
+  # The GraphQL fields and custom filters it reads.
+  getter names : Array(String)
+
+  def initialize(@where : Where, @names : Array(String))
+  end
+
+  # The condition without authorization, for code that has its own.
+  def unchecked : Where
+    @where
+  end
+
+  def self.gql_name : String
+    "CqlFilter" + T.gql_name + "Input"
+  end
+
+  def self.gql_input(v : Any?) : Filter(T) | GraphQLError
+    reader = Reader.new(T.gql_table)
+    w = reader.object(v || Any.new(nil), 0)
+    w.is_a?(GraphQLError) ? w : Filter(T).new(w, reader.names)
+  end
+
+  def self.gql_describe(reg : Registry) : Nil
+    {% unless T.class.has_method?("gql_table") %}
+      {% raise "Filter(#{T}): `#{T}` has no table: add `graphql_table` to it" %}
+    {% end %}
+    reg.ref(T)
+    table = T.gql_table
+    t = reg.open(TypeKind::InputObject, gql_name, "Which " + T.gql_name + " objects to keep: every entry must hold.")
+    return if t.nil?
+    me = TypeRef.named(gql_name)
+    t.input_fields << InputValueDef.new("_and", me.non_null.list)
+    t.input_fields << InputValueDef.new("_or", me.non_null.list)
+    t.input_fields << InputValueDef.new("_not", me)
+    table.columns.each do |c|
+      next nil unless filterable?(c.kind)
+      t.input_fields << InputValueDef.new(c.name, operator_input(reg, "CqlOp" + c.type_name + "Input", c.type_name, ops(c.kind)))
+      nil
+    end
+    table.customs.each do |c|
+      own = "CqlOp" + T.gql_name + c.name[0, 1].upcase + c.name[1, c.name.size - 1] + "Input"
+      t.input_fields << InputValueDef.new(c.name, operator_input(reg, own, c.type_name, c.ops))
+      nil
+    end
+  end
+end
+
+private def operator_input(reg : Registry, name : String, type_name : String, operators : Array(Op)) : TypeRef
+  if t = reg.open(TypeKind::InputObject, name, nil)
+    one = TypeRef.named(type_name)
+    operators.each do |op|
+      type = case op
+             when Op::In    then one.non_null.list
+             when Op::IsNil then TypeRef.named("Boolean")
+             else                one
+             end
+      t.input_fields << InputValueDef.new(op_name(op), type)
+      nil
+    end
+  end
+  TypeRef.named(name)
+end
+
+# Turns a coerced filter object into its condition. It refuses what it does not
+# know rather than leaving it out, which would widen the answer.
+class Reader
+  getter names : Array(String)
+
+  def initialize(@table : Table)
+    @names = [] of String
+    @count = 0
+  end
+
+  def object(v : Any, depth : Int32) : Where | GraphQLError
+    return refuse("A filter nests at most " + MAX_NESTING.to_s + " levels deep.") if depth > MAX_NESTING
+    h = v.as_h?
+    return refuse("A filter is an object.") unless h
+    parts = [] of Where
+    h.each do |key, x|
+      r = entry(key, x, depth)
+      return r if r.is_a?(GraphQLError)
+      parts << r
+      nil
+    end
+    return parts[0] if parts.size == 1
+    all = [All.new(parts)] of Where
+    all[0]
+  end
+
+  private def entry(key : String, x : Any, depth : Int32) : Where | GraphQLError
+    return refuse("`" + key + "` takes a value, not null.") if x.raw.nil?
+    return full unless counted?
+    case key
+    when "_and", "_or"
+      inner = [] of Where
+      list = x.as_a? || [x]
+      list.each do |i|
+        return full unless counted?
+        r = object(i, depth + 1)
+        return r if r.is_a?(GraphQLError)
+        inner << r
+        nil
+      end
+      joined = key == "_and" ? [All.new(inner)] of Where : [AnyOf.new(inner)] of Where
+      joined[0]
+    when "_not"
+      r = object(x, depth + 1)
+      return r if r.is_a?(GraphQLError)
+      negated = [Not.new(r)] of Where
+      negated[0]
+    else
+      operators(key, x)
+    end
+  end
+
+  private def operators(key : String, x : Any) : Where | GraphQLError
+    custom = @table.custom?(key)
+    column = @table.column?(key)
+    allowed = custom ? custom.ops : (column ? ops(column.kind) : [] of Op)
+    return refuse("`" + key + "` cannot be filtered on.") if allowed.empty?
+    h = x.as_h?
+    return refuse("`" + key + "` takes an object of operators.") unless h
+    @names << key
+    parts = [] of Where
+    h.each do |word, value|
+      op = op_named(word)
+      return refuse("`" + key + "` takes no operator `" + word + "`.") unless op && allowed.includes?(op)
+      return refuse("`" + key + "." + word + "` takes a value, not null.") if value.raw.nil?
+      return full unless counted?
+      if custom
+        given = read(custom.kind, key, op, value)
+        return given if given.is_a?(GraphQLError)
+        made = resolve(custom.build.call(op, given), 0)
+        return made if made.is_a?(GraphQLError)
+        parts << made
+      elsif column
+        given = read(column.kind, key, op, value)
+        return given if given.is_a?(GraphQLError)
+        one = [Compare.new(key, op, given, column.column)] of Where
+        parts << one[0]
+      end
+      nil
+    end
+    return parts[0] if parts.size == 1
+    all = [All.new(parts)] of Where
+    all[0]
+  end
+
+  private def read(kind : ::GraphqlIyi::Cql::Model::Kind, key : String, op : Op, value : Any) : Array(Datum) | GraphQLError
+    values = [] of Datum
+    if op == Op::IsNil
+      b = value.as_bool?
+      return refuse("`" + key + ".is_nil` takes a Boolean.") if b.nil?
+      values << b
+      return values
+    end
+    list = op == Op::In ? value.as_a? || [value] : [value]
+    return refuse("`" + key + ".in` takes at most " + MAX_VALUES.to_s + " values.") if list.size > MAX_VALUES
+    list.each do |x|
+      return refuse("`" + key + "` takes a value, not null.") if x.raw.nil?
+      d = input(kind, x)
+      return refuse("`" + key + "`: " + d.text) if d.is_a?(GraphQLError)
+      values << d
+      nil
+    end
+    values
+  end
+
+  # A custom filter names fields only: give each condition its column, and count
+  # what it reads as read.
+  private def resolve(w : Where, depth : Int32) : Where | GraphQLError
+    return refuse("A filter nests at most " + MAX_NESTING.to_s + " levels deep.") if depth > MAX_NESTING
+    case w
+    when All, AnyOf
+      inner = [] of Where
+      w.parts.each do |p|
+        r = resolve(p, depth + 1)
+        return r if r.is_a?(GraphQLError)
+        inner << r
+        nil
+      end
+      joined = w.is_a?(All) ? [All.new(inner)] of Where : [AnyOf.new(inner)] of Where
+      joined[0]
+    when Not
+      r = resolve(w.part, depth + 1)
+      return r if r.is_a?(GraphQLError)
+      negated = [Not.new(r)] of Where
+      negated[0]
+    when Raw
+      w.reads.each { |n| @names << n; nil }
+      same = [w] of Where
+      same[0]
+    else
+      column = @table.column?(w.name)
+      raise "cql: a custom filter of #{@table.name} compares `#{w.name}`, which is no stored field" unless column
+      @names << w.name
+      filled = [Compare.new(w.name, w.op, w.values, column.column)] of Where
+      filled[0]
+    end
+  end
+
+  private def counted? : Bool
+    @count += 1
+    @count <= MAX_CONDITIONS
+  end
+
+  private def full : GraphQLError
+    refuse("A filter holds at most " + MAX_CONDITIONS.to_s + " conditions.")
+  end
+
+  private def refuse(text : String) : GraphQLError
+    GraphQLError.new(text, "BAD_USER_INPUT")
+  end
+end
+
+# ---- the order input ------------------------------------------------------------
+
+# Ascending puts nulls last and descending puts them first, unless said otherwise.
+@[Values(name: "CqlSortDirection")]
+pub enum SortDirection
+  Asc
+  Desc
+  AscNullsFirst
+  AscNullsLast
+  DescNullsFirst
+  DescNullsLast
+end
+
+# `order_by : Array(Order(User))?`: the OneOf input `CqlOrderUserInput`, one field
+# and its direction per entry, the earlier entries first.
+pub class Order(T)
+  getter name : String
+  getter direction : SortDirection
+
+  def initialize(@name : String, @direction : SortDirection)
+  end
+
+  def self.gql_name : String
+    "CqlOrder" + T.gql_name + "Input"
+  end
+
+  def self.gql_input(v : Any?) : Order(T) | GraphQLError
+    h = v ? v.as_h? : nil
+    return GraphQLError.new("An order entry names exactly one field.", "BAD_USER_INPUT") unless h && h.size == 1
+    table = T.gql_table
+    h.each do |key, x|
+      c = table.column?(key)
+      return GraphQLError.new("`" + key + "` cannot be ordered by.", "BAD_USER_INPUT") unless c && filterable?(c.kind)
+      d = Coerce.to(SortDirection, x)
+      return d if d.is_a?(GraphQLError)
+      return Order(T).new(key, d)
+    end
+    raise "unreachable"
+  end
+
+  def self.gql_describe(reg : Registry) : Nil
+    {% unless T.class.has_method?("gql_table") %}
+      {% raise "Order(#{T}): `#{T}` has no table: add `graphql_table` to it" %}
+    {% end %}
+    reg.ref(T)
+    table = T.gql_table
+    t = reg.open(TypeKind::InputObject, gql_name, "One field to order " + T.gql_name + " objects by.")
+    return if t.nil?
+    t.one_of = true
+    direction = reg.ref(SortDirection).nullable
+    table.columns.each do |c|
+      t.input_fields << InputValueDef.new(c.name, direction) if filterable?(c.kind)
+      nil
+    end
+  end
+end
+
+# ---- queries --------------------------------------------------------------------
+
+# What the viewer may read of *t*, asked of the type and no object.
+private def access(t : T.class, info : Call) : Access | GraphQLError forall T
+  {% if T.class.has_method?("gql_access_for") %}
+    T.gql_access_for(info, nil)
+  {% else %}
+    Access.all
+  {% end %}
+end
+
+# The query for *where* and *order_by*, once the viewer may read every field they
+# name; otherwise `FORBIDDEN`. Ties order by the key.
+pub def plan(t : T.class, info : Call, where : Filter(T)?, order_by : Array(Order(T))?) : Plan | GraphQLError forall T
+  may = access(T, info)
+  return may if may.is_a?(GraphQLError)
+  table = T.gql_table
+  if where
+    where.names.each do |n|
+      return GraphQLError.new("Not allowed to filter by " + n + ".", "FORBIDDEN") unless may.allows?(n)
+      nil
+    end
+  end
+  keys = [] of OrderKey
+  if order_by
+    order_by.each do |o|
+      return GraphQLError.new("Not allowed to order by " + o.name + ".", "FORBIDDEN") unless may.allows?(o.name)
+      append(keys, table, o.name, o.direction)
+      nil
+    end
+  end
+  build(table, where ? where.unchecked : nil, keys, may)
+end
+
+# Every row of *t* by key, with no authorization: for code's own queries, which
+# `restrict` narrows.
+pub def unchecked(t : T.class) : Plan forall T
+  build(T.gql_table, nil, [] of OrderKey, Access.all)
+end
+
+private def build(table : Table, where : Where?, keys : Array(OrderKey), may : Access) : Plan
+  append(keys, table, table.key, SortDirection::Asc)
+  none = [All.new([] of Where)] of Where
+  Plan.new(table, where || none[0], keys, may)
+end
+
+# A field already ordered by cannot break another tie.
+private def append(keys : Array(OrderKey), table : Table, name : String, direction : SortDirection) : Nil
+  return if keys.any? { |k| k.name == name }
+  c = table.column?(name)
+  return unless c
+  descending = direction.desc? || direction.desc_nulls_first? || direction.desc_nulls_last?
+  nulls_first = direction.desc? || direction.asc_nulls_first? || direction.desc_nulls_first?
+  keys << OrderKey.new(c.name, c.column, c.kind, c.nilable, descending, nulls_first)
+  nil
+end
+
+# The in-memory adapter: the rows of *items* that *where* keeps, in *order_by*'s order.
+pub def list(items : Array(T), info : Call, where : Filter(T)?, order_by : Array(Order(T))?) : Array(T) | GraphQLError forall T
+  p = plan(T, info, where, order_by)
+  p.is_a?(GraphQLError) ? p : p.apply(items)
+end
+
+# The in-memory adapter as a Relay connection, paged by keyset. `totalCount` counts
+# what the filter keeps.
+pub def connection(items : Array(T), info : Call, page : Page, where : Filter(T)?, order_by : Array(Order(T))?) : Connection(T) | GraphQLError forall T
+  p = plan(T, info, where, order_by)
+  return p if p.is_a?(GraphQLError)
+  paged = p.page(page)
+  return paged if paged.is_a?(GraphQLError)
+  counted(paged, items)
+end
+
+private def counted(paged : Paged, items : Array(T)) : Connection(T) forall T
+  paged.connection(paged.apply(items)) { paged.plan.matches(items).size }
+end
