@@ -2,6 +2,7 @@ module execution
 
 pub import std/json
 import std/json::{Any}
+import std/list::{List}
 import std/time::{Time}
 import std/uuid::{UUID}
 import ast::*
@@ -928,6 +929,25 @@ pub class Exec
 
   def complete(slot : Slot, picks : FieldGroup, v : Int32) : Nil
     slot.put(Any.new(v.to_i64))
+  end
+
+  # `Int64` is a decimal string on the wire: a JSON number would be read as a float.
+  def complete(slot : Slot, picks : FieldGroup, v : Int64) : Nil
+    slot.put(Any.new(v.to_s))
+  end
+
+  # The `JSON` scalar, written as it is.
+  def complete(slot : Slot, picks : FieldGroup, v : Any) : Nil
+    slot.put(v)
+  end
+
+  def complete(slot : Slot, picks : FieldGroup, v : List(T)) : Nil forall T
+    a = [] of T
+    v.each do |x|
+      a << x
+      nil
+    end
+    complete(slot, picks, a)
   end
 
   def complete(slot : Slot, picks : FieldGroup, v : Float64) : Nil
