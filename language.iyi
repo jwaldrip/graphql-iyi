@@ -1,11 +1,19 @@
 module language
 
 import std/indexable
+import std/text
 import ast::{Document, Definition, Directive, Value, TypeNode, Selection, Loc}
-import ast::{OperationDefinition, OperationKind, VariableDefinition, Field, Argument}
-import ast::{Variable, IntValue, FloatValue, StringValue, BooleanValue, NullValue, ListValue, ObjectValue}
+import ast::{OperationDefinition, OperationKind, VariableDefinition, FragmentDefinition}
+import ast::{Field, FragmentSpread, InlineFragment, Argument}
+import ast::{Variable, IntValue, FloatValue, StringValue, BooleanValue, NullValue, EnumValue, ListValue, ObjectValue}
 import ast::{NamedType, ListType, NonNullType}
+import ast::{SchemaDefinition, OperationTypeDefinition, TypeDefinition, TypeKind, DirectiveDefinition}
+import ast::{InputValueDefinition, FieldDefinition, EnumValueDefinition}
 import wire::{GraphQLError, Location}
+
+# The deepest nesting `parse` reads, whatever `max_depth` asks for. The parser
+# and the printer recurse once per level, and a fiber's stack is 256 KiB.
+pub MAX_DEPTH = 200
 
 # Why a document could not be read, and where.
 pub struct SyntaxError
@@ -15,6 +23,7 @@ pub struct SyntaxError
   def initialize(@text : String, @location : Location)
   end
 
+  # The request error a client sees: `Syntax Error: ...` with its location.
   def to_error : GraphQLError
     GraphQLError.new("Syntax Error: " + @text, "GRAPHQL_PARSE_FAILED", [@location])
   end
@@ -26,10 +35,10 @@ impl Error for SyntaxError
   end
 end
 
-# Reads a document. 0 is no limit. So far the grammar is operations with their
-# variables, fields, aliases, arguments, nested selections and literal values;
-# fragments, directives, enum values, block strings and type system
-# definitions are a `SyntaxError`.
+# Reads a document of operations, fragments and type system definitions, as the
+# September 2026 edition writes them. *max_tokens* of 0 is no limit. *max_depth*
+# bounds the nesting of selection sets, values and types; 0, or anything past
+# `MAX_DEPTH`, means `MAX_DEPTH`.
 pub def parse(source : String, max_tokens : Int32 = 0, max_depth : Int32 = 200) : Document | SyntaxError
   parser = Parser.new(source, max_tokens, max_depth)
   parser.advance!
@@ -49,35 +58,413 @@ end
 pub def parse_type(source : String) : TypeNode | SyntaxError
   parser = Parser.new(source, 0, 200)
   parser.advance!
-  type = parser.type_node(0)!
+  type_read = parser.type_node(1)!
   parser.finish!
-  type
+  type_read
 end
 
-# `@cacheControl(maxAge: 60) @tag(name: "x")`
+# `@cacheControl(maxAge: 60) @tag(name: "x")`: constant directives, or none.
 pub def parse_directives(source : String) : Array(Directive) | SyntaxError
-  [] of Directive
+  parser = Parser.new(source, 0, 200)
+  parser.advance!
+  directives = parser.directives(true, 1)!
+  parser.finish!
+  directives
 end
 
+# --- printing ----------------------------------------------------------------
+#
+# The layout of graphql-js `print`: two spaces per level, and arguments, lists
+# and objects break onto lines of their own past 80 characters.
+
+# The document as GraphQL text. Printing what was parsed from that text gives
+# the same text.
 pub def print(document : Document) : String
-  ""
+  join(document.definitions.map { |d| print_definition(d) }, "\n\n")
 end
 
+# One operation, fragment, type system definition or extension.
 pub def print_definition(definition : Definition) : String
-  ""
+  case definition
+  when OperationDefinition then print_operation(definition)
+  when FragmentDefinition  then print_fragment(definition)
+  when TypeDefinition      then print_type_definition(definition)
+  when DirectiveDefinition then print_directive_definition(definition)
+  else                          print_schema_definition(definition)
+  end
 end
 
+# One literal or variable. A block string prints as a block string.
 pub def print_value(value : Value) : String
-  ""
+  case value
+  when Variable     then "$" + value.name
+  when IntValue     then value.raw
+  when FloatValue   then value.raw
+  when StringValue  then value.block ? print_block_string(value.value) : print_string(value.value)
+  when BooleanValue then value.value ? "true" : "false"
+  when NullValue    then "null"
+  when EnumValue    then value.name
+  when ListValue    then print_list(value)
+  else                   print_object(value)
+  end
 end
 
+# A type reference, such as `[ID!]!`.
 pub def print_type(type : TypeNode) : String
-  ""
+  case type
+  when NamedType   then type.name
+  when ListType    then "[" + print_type(type.of) + "]"
+  else                  print_type(type.of) + "!"
+  end
 end
 
+# A selection set, braces included, as it reads *indent* levels deep: every
+# line after the first is indented by two spaces for each.
 pub def print_selections(selections : Array(Selection), indent : Int32 = 0) : String
-  ""
+  return "{}" if selections.empty?
+  printed = block(selections.map { |s| print_selection(s) })
+  indent > 0 ? printed.gsub("\n", "\n" + "  " * indent) : printed
 end
+
+# Whether *value* reads back unchanged from a block string.
+pub def block_printable?(value : String) : Bool
+  return true if value.empty?
+  empty_line = true
+  indented = false
+  common_indent = true
+  seen_line = false
+  index = 0
+  while index < value.bytesize
+    byte = value.byte_at(index)
+    if byte == 10_u8
+      return false if empty_line && !seen_line
+      seen_line = true
+      empty_line = true
+      indented = false
+    elsif byte == 9_u8 || byte == 32_u8
+      indented = indented || empty_line
+    elsif byte < 16_u8
+      # Every control character but the two above: \r would read back as \n.
+      return false
+    else
+      common_indent = common_indent && indented
+      empty_line = false
+    end
+    index += 1
+  end
+  !empty_line && !(common_indent && seen_line)
+end
+
+# *value* between triple quotes, on lines of its own when that reads better.
+pub def print_block_string(value : String) : String
+  escaped = value.gsub("\"\"\"", "\\\"\"\"")
+  lines = escaped.gsub("\r\n", "\n").gsub("\r", "\n").split("\n")
+  single = lines.size == 1
+  leading = !single
+  index = 1
+  while leading && index < lines.size
+    line = lines[index]
+    leading = line.empty? || blank?(line.byte_at(0))
+    index += 1
+  end
+  quotes = escaped.ends_with?("\\\"\"\"")
+  trailing = (value.ends_with?("\"") && !quotes) || value.ends_with?("\\")
+  multiline = !single || value.size > 70 || trailing || leading || quotes
+  skip_leading = single && !value.empty? && blank?(value.byte_at(0))
+  before = (multiline && !skip_leading) || leading ? "\"\"\"\n" : "\"\"\""
+  after = multiline || trailing ? "\n\"\"\"" : "\"\"\""
+  before + escaped + after
+end
+
+# What a block string's raw lines mean: the common indentation and the blank
+# lines around the text are not part of it.
+pub def dedent_block_lines(lines : Array(String)) : Array(String)
+  common = -1
+  first = -1
+  last = -1
+  index = 0
+  while index < lines.size
+    line = lines[index]
+    indent = 0
+    while indent < line.bytesize && blank?(line.byte_at(indent))
+      indent += 1
+    end
+    if indent < line.bytesize
+      first = index if first < 0
+      last = index
+      common = indent if index > 0 && (common < 0 || indent < common)
+    end
+    index += 1
+  end
+  dedented = [] of String
+  return dedented if first < 0
+  index = first
+  while index <= last
+    line = lines[index]
+    if index > 0 && common > 0
+      line = without_first(line, common)
+    end
+    dedented << line
+    index += 1
+  end
+  dedented
+end
+
+def without_first(line : String, count : Int32) : String
+  bytes = [] of UInt8
+  index = count
+  while index < line.bytesize
+    bytes << line.byte_at(index)
+    index += 1
+  end
+  String.new(bytes)
+end
+
+def blank?(byte : UInt8) : Bool
+  byte == 9_u8 || byte == 32_u8
+end
+
+# A quoted string: `"`, `\` and control characters are escaped.
+def print_string(value : String) : String
+  bytes = [34_u8]
+  index = 0
+  while index < value.bytesize
+    byte = value.byte_at(index)
+    if byte == 34_u8 || byte == 92_u8
+      bytes << 92_u8
+      bytes << byte
+    elsif byte < 32_u8 || byte == 127_u8
+      escape_control(bytes, byte.to_i32)
+    elsif byte == 0xC2_u8 && index + 1 < value.bytesize && value.byte_at(index + 1) < 0xA0_u8
+      # U+0080 to U+009F.
+      index += 1
+      escape_control(bytes, value.byte_at(index).to_i32)
+    else
+      bytes << byte
+    end
+    index += 1
+  end
+  bytes << 34_u8
+  String.new(bytes)
+end
+
+def escape_control(bytes : Array(UInt8), code : Int32) : Nil
+  bytes << 92_u8
+  case code
+  when  8 then bytes << 98_u8
+  when  9 then bytes << 116_u8
+  when 10 then bytes << 110_u8
+  when 12 then bytes << 102_u8
+  when 13 then bytes << 114_u8
+  else
+    bytes << 117_u8
+    bytes << 48_u8
+    bytes << 48_u8
+    bytes << hex(code // 16)
+    bytes << hex(code % 16)
+  end
+  nil
+end
+
+def hex(digit : Int32) : UInt8
+  (digit < 10 ? 48 + digit : 55 + digit).to_u8
+end
+
+# The parts that are not empty, joined.
+def join(parts : Array(String), separator : String) : String
+  parts.reject { |p| p.empty? }.join(separator)
+end
+
+# *body* between *before* and *after*, or nothing at all when there is no body.
+def wrap(before : String, body : String, after : String = "") : String
+  body.empty? ? "" : before + body + after
+end
+
+def indented(text : String) : String
+  text.empty? ? "" : "  " + text.gsub("\n", "\n  ")
+end
+
+# Each part on a line of its own inside braces.
+def block(parts : Array(String)) : String
+  wrap("{\n", indented(join(parts, "\n")), "\n}")
+end
+
+def joined_size(parts : Array(String)) : Int32
+  size = 0
+  parts.each do |part|
+    size += (size == 0 ? 0 : 2) + part.size unless part.empty?
+    nil
+  end
+  size
+end
+
+def lines?(parts : Array(String)) : Bool
+  parts.any? { |p| p.includes?("\n") }
+end
+
+def described(description : String?, block_form : Bool) : String
+  return "" if description.nil?
+  (block_form ? print_block_string(description) : print_string(description)) + "\n"
+end
+
+def print_list(list : ListValue) : String
+  items = list.items.map { |v| print_value(v) }
+  return "[\n" + indented(join(items, "\n")) + "\n]" if 2 + joined_size(items) > 80
+  "[" + join(items, ", ") + "]"
+end
+
+def print_object(object : ObjectValue) : String
+  fields = object.fields.map { |a| print_argument(a) }
+  return block(fields) if 4 + joined_size(fields) > 80
+  "{ " + join(fields, ", ") + " }"
+end
+
+def print_argument(argument : Argument) : String
+  argument.name + ": " + print_value(argument.value)
+end
+
+# `head(a: 1, b: 2)`, one argument per line when that would pass 80 characters.
+def with_arguments(head : String, arguments : Array(Argument)) : String
+  return head if arguments.empty?
+  printed = arguments.map { |a| print_argument(a) }
+  return head + "(\n" + indented(join(printed, "\n")) + "\n)" if head.size + joined_size(printed) + 2 > 80
+  head + "(" + join(printed, ", ") + ")"
+end
+
+def print_directive(directive : Directive) : String
+  "@" + directive.name + wrap("(", join(directive.arguments.map { |a| print_argument(a) }, ", "), ")")
+end
+
+def print_directives(directives : Array(Directive)) : String
+  return "" if directives.empty?
+  join(directives.map { |d| print_directive(d) }, " ")
+end
+
+def print_selection(selection : Selection) : String
+  case selection
+  when Field          then print_field(selection)
+  when FragmentSpread then print_spread(selection)
+  else                     print_inline(selection)
+  end
+end
+
+def print_field(field : Field) : String
+  head = field_head(field)
+  return head unless field.braces || !field.selections.empty?
+  head + " " + print_selections(field.selections)
+end
+
+# Everything before the selection set.
+def field_head(field : Field) : String
+  name = field.name
+  if short = field.alias_name
+    name = short + ": " + name
+  end
+  with_arguments(name, field.arguments) + wrap(" ", print_directives(field.directives))
+end
+
+def print_spread(spread : FragmentSpread) : String
+  "..." + spread.name + wrap(" ", print_directives(spread.directives))
+end
+
+def print_inline(fragment : InlineFragment) : String
+  head = "..."
+  if condition = fragment.type_condition
+    head += " on " + condition
+  end
+  head + wrap(" ", print_directives(fragment.directives)) + " " + print_selections(fragment.selections)
+end
+
+def print_operation(operation : OperationDefinition) : String
+  keyword = case operation.kind
+            when OperationKind::Query        then "query"
+            when OperationKind::Mutation     then "mutation"
+            else                                  "subscription"
+            end
+  variables = operation.variables.map { |v| print_variable(v) }
+  defined = lines?(variables) ? wrap("(\n", join(variables, "\n"), "\n)") : wrap("(", join(variables, ", "), ")")
+  head = described(operation.description, operation.block_description) + join([keyword, (operation.name || "") + defined, print_directives(operation.directives)], " ")
+  body = print_selections(operation.selections)
+  head == "query" ? body : head + " " + body
+end
+
+def print_variable(variable : VariableDefinition) : String
+  text = described(variable.description, variable.block_description) + "$" + variable.name + ": " + print_type(variable.type)
+  if given = variable.default
+    text += " = " + print_value(given)
+  end
+  text + wrap(" ", print_directives(variable.directives))
+end
+
+def print_fragment(fragment : FragmentDefinition) : String
+  described(fragment.description, fragment.block_description) + "fragment " + fragment.name + " on " + fragment.type_condition + " " + wrap("", print_directives(fragment.directives), " ") + print_selections(fragment.selections)
+end
+
+def print_schema_definition(schema : SchemaDefinition) : String
+  keyword = schema.extension ? "extend schema" : "schema"
+  operations = schema.operation_types.map { |o| print_operation_type(o) }
+  described(schema.description, schema.block_description) + join([keyword, print_directives(schema.directives), block(operations)], " ")
+end
+
+def print_operation_type(operation : OperationTypeDefinition) : String
+  keyword = case operation.kind
+            when OperationKind::Query        then "query"
+            when OperationKind::Mutation     then "mutation"
+            else                                  "subscription"
+            end
+  keyword + ": " + operation.type.name
+end
+
+def print_type_definition(definition : TypeDefinition) : String
+  keyword = case definition.kind
+            when TypeKind::Scalar      then "scalar"
+            when TypeKind::Object      then "type"
+            when TypeKind::Interface   then "interface"
+            when TypeKind::Union       then "union"
+            when TypeKind::Enum        then "enum"
+            else                            "input"
+            end
+  keyword = "extend " + keyword if definition.extension
+  body = case definition.kind
+         when TypeKind::Object, TypeKind::Interface then block(definition.fields.map { |f| print_field_definition(f) })
+         when TypeKind::Union                       then wrap("= ", join(definition.members.map { |m| m.name }, " | "))
+         when TypeKind::Enum                        then block(definition.values.map { |v| print_enum_value(v) })
+         when TypeKind::InputObject                 then block(definition.input_fields.map { |f| print_input_value(f) })
+         else                                            ""
+         end
+  interfaces = wrap("implements ", join(definition.interfaces.map { |i| i.name }, " & "))
+  described(definition.description, definition.block_description) + join([keyword, definition.name, interfaces, print_directives(definition.directives), body], " ")
+end
+
+def print_field_definition(field : FieldDefinition) : String
+  described(field.description, field.block_description) + field.name + print_argument_definitions(field.arguments) + ": " + print_type(field.type) + wrap(" ", print_directives(field.directives))
+end
+
+def print_argument_definitions(arguments : Array(InputValueDefinition)) : String
+  return "" if arguments.empty?
+  printed = arguments.map { |a| print_input_value(a) }
+  return "(\n" + indented(join(printed, "\n")) + "\n)" if lines?(printed)
+  "(" + join(printed, ", ") + ")"
+end
+
+def print_input_value(input : InputValueDefinition) : String
+  text = described(input.description, input.block_description) + input.name + ": " + print_type(input.type)
+  if given = input.default
+    text += " = " + print_value(given)
+  end
+  text + wrap(" ", print_directives(input.directives))
+end
+
+def print_enum_value(value : EnumValueDefinition) : String
+  described(value.description, value.block_description) + join([value.name, print_directives(value.directives)], " ")
+end
+
+def print_directive_definition(definition : DirectiveDefinition) : String
+  return join(["extend directive @" + definition.name, print_directives(definition.directives)], " ") if definition.extension
+  described(definition.description, definition.block_description) + "directive @" + definition.name + print_argument_definitions(definition.arguments) + wrap(" ", print_directives(definition.directives)) + (definition.repeatable ? " repeatable" : "") + " on " + join(definition.locations, " | ")
+end
+
+# --- reading -----------------------------------------------------------------
 
 enum Kind
   Punct
@@ -85,10 +472,23 @@ enum Kind
   Whole
   Decimal
   Text
+  Block
   End
 end
 
+# Where a node's first token begins.
+struct Mark
+  getter line : Int32
+  getter column : Int32
+  getter start : Int32
+
+  def initialize(@line : Int32, @column : Int32, @start : Int32)
+  end
+end
+
 # A recursive descent parser with one token of lookahead; `advance` is the lexer.
+# The methods that call each other once per level of nesting stay small, so that
+# `MAX_DEPTH` levels fit a fiber's stack.
 class Parser
   @kind : Kind
   @text : String
@@ -97,8 +497,10 @@ class Parser
   @token_line : Int32
   @token_column : Int32
   @token_start : Int32
+  @max_depth : Int32
 
-  def initialize(@source : String, @max_tokens : Int32, @max_depth : Int32)
+  def initialize(@source : String, @max_tokens : Int32, max_depth : Int32)
+    @max_depth = max_depth > 0 && max_depth < MAX_DEPTH ? max_depth : MAX_DEPTH
     @pos = 0
     @line = 1
     @column = 1
@@ -137,20 +539,81 @@ class Parser
     nil
   end
 
+  private def steps(count : Int32) : Nil
+    at = 0
+    while at < count
+      step
+      at += 1
+    end
+    nil
+  end
+
+  # The bytes of the character here; 0 when they are not UTF-8.
+  private def width : Int32
+    lead = peek
+    return 1 if lead < 0x80_u8
+    if lead >= 0xC2_u8 && lead <= 0xDF_u8
+      return continuation?(1) ? 2 : 0
+    end
+    if lead >= 0xE0_u8 && lead <= 0xEF_u8
+      return 0 unless continuation?(1) && continuation?(2)
+      # Overlong forms and surrogates.
+      return 0 if (lead == 0xE0_u8 && peek(1) < 0xA0_u8) || (lead == 0xED_u8 && peek(1) >= 0xA0_u8)
+      return 3
+    end
+    if lead >= 0xF0_u8 && lead <= 0xF4_u8
+      return 0 unless continuation?(1) && continuation?(2) && continuation?(3)
+      return 0 if (lead == 0xF0_u8 && peek(1) < 0x90_u8) || (lead == 0xF4_u8 && peek(1) >= 0x90_u8)
+      return 4
+    end
+    0
+  end
+
+  private def continuation?(ahead : Int32) : Bool
+    byte = peek(ahead)
+    byte >= 0x80_u8 && byte < 0xC0_u8
+  end
+
+  private def take : Nil
+    @scratch << peek
+    step
+  end
+
+  # The character here into the scratch buffer, or why it cannot be in a string.
+  private def take_character : Nil | SyntaxError
+    count = width
+    return refuse_here("Invalid character within String: #{shown}.") if count == 0
+    at = 0
+    while at < count
+      take
+      at += 1
+    end
+    nil
+  end
+
   private def skip_ignored : Nil
     while !done?
       byte = peek
       if byte == 32_u8 || byte == 9_u8 || byte == 10_u8 || byte == 13_u8 || byte == 44_u8
         step
       elsif byte == 35_u8
-        while !done? && peek != 10_u8 && peek != 13_u8
-          step
-        end
+        skip_comment
       elsif byte == 0xEF_u8 && peek(1) == 0xBB_u8 && peek(2) == 0xBF_u8
-        @pos += 3
+        steps(3)
       else
         break
       end
+    end
+    nil
+  end
+
+  # To the end of the line, or to bytes that are not UTF-8, which are refused
+  # as the next token.
+  private def skip_comment : Nil
+    while !done? && peek != 10_u8 && peek != 13_u8
+      count = width
+      break if count == 0
+      steps(count)
     end
     nil
   end
@@ -177,19 +640,19 @@ class Parser
     elsif byte == 45_u8 || digit?(byte)
       lex_number!
     elsif byte == 34_u8
-      lex_string!
+      if peek(1) == 34_u8 && peek(2) == 34_u8
+        lex_block!
+      else
+        lex_string!
+      end
     elsif punctuator?(byte)
       @kind = Kind::Punct
       @text = byte.to_i32.unsafe_chr.to_s
       step
-    elsif byte == 46_u8 && peek(1) == 46_u8 && peek(2) == 46_u8
-      @kind = Kind::Punct
-      @text = "..."
-      step
-      step
-      step
+    elsif byte == 46_u8
+      lex_spread!
     else
-      return refuse("Unexpected character: #{shown(byte)}.")
+      return unexpected_character
     end
     @token_stop = @pos
     nil
@@ -207,13 +670,64 @@ class Parser
     byte >= 48_u8 && byte <= 57_u8
   end
 
-  private def shown(byte : UInt8) : String
-    byte >= 32_u8 && byte < 127_u8 ? "\"" + byte.to_i32.unsafe_chr.to_s + "\"" : "byte #{byte}"
+  # The character here as messages name it: `"x"`, `U+00E9`, `<EOF>`.
+  private def shown : String
+    return "<EOF>" if done?
+    byte = peek
+    if byte >= 32_u8 && byte < 127_u8
+      return "'\"'" if byte == 34_u8
+      return "\"" + byte.to_i32.unsafe_chr.to_s + "\""
+    end
+    count = width
+    return "byte 0x" + hexadecimal(byte.to_i32, 2) if count == 0
+    "U+" + hexadecimal(code_point(count), 4)
   end
 
-  private def take : Nil
-    @scratch << peek
-    step
+  private def code_point(count : Int32) : Int32
+    return peek.to_i32 if count == 1
+    mask = count == 2 ? 31 : count == 3 ? 15 : 7
+    code = peek.to_i32 & mask
+    at = 1
+    while at < count
+      code = code * 64 + (peek(at).to_i32 & 63)
+      at += 1
+    end
+    code
+  end
+
+  private def hexadecimal(code : Int32, digits : Int32) : String
+    bytes = [] of UInt8
+    value = code
+    while value > 0 || bytes.size < digits
+      bytes << hex(value % 16)
+      value = value // 16
+    end
+    String.new(bytes.reversed)
+  end
+
+  private def unexpected_character : SyntaxError
+    return refuse("Unexpected single quote character ('), did you mean to use a double quote (\")?") if peek == 39_u8
+    return refuse("Invalid character: #{shown}.") if width == 0
+    refuse("Unexpected character: #{shown}.")
+  end
+
+  private def lex_spread : Nil | SyntaxError
+    if peek(1) == 46_u8 && peek(2) == 46_u8
+      @kind = Kind::Punct
+      @text = "..."
+      steps(3)
+      return nil
+    end
+    return refuse("Unexpected \"..\", did you mean \"...\"?") if peek(1) == 46_u8
+    if digit?(peek(1))
+      step
+      @scratch.clear
+      while digit?(peek)
+        take
+      end
+      return refuse("Invalid number, expected digit before \".\", did you mean \"0.#{String.new(@scratch)}\"?")
+    end
+    unexpected_character
   end
 
   private def lex_name : Nil
@@ -232,7 +746,7 @@ class Parser
     take if peek == 45_u8
     if peek == 48_u8
       take
-      return refuse_number if digit?(peek)
+      return refuse_here("Invalid number, unexpected digit after 0: #{shown}.") if digit?(peek)
     else
       digits!
     end
@@ -261,26 +775,19 @@ class Parser
   end
 
   private def refuse_number : SyntaxError
-    found = done? ? "<EOF>" : shown(peek)
-    SyntaxError.new("Invalid number, expected digit but got: #{found}.", Location.new(@line, @column))
+    refuse_here("Invalid number, expected digit but got: #{shown}.")
   end
 
   private def lex_string : Nil | SyntaxError
-    if peek(1) == 34_u8 && peek(2) == 34_u8
-      return refuse("Unexpected block string.")
-    end
     step
     @scratch.clear
     while true
       return refuse_here("Unterminated string.") if done? || peek == 10_u8 || peek == 13_u8
-      byte = peek
-      break if byte == 34_u8
-      if byte == 92_u8
+      break if peek == 34_u8
+      if peek == 92_u8
         escape!
-      elsif byte < 32_u8 && byte != 9_u8
-        return refuse_here("Invalid character within String: #{shown(byte)}.")
       else
-        take
+        take_character!
       end
     end
     step
@@ -289,53 +796,122 @@ class Parser
     nil
   end
 
+  private def lex_block : Nil | SyntaxError
+    steps(3)
+    @scratch.clear
+    lines = [] of String
+    while true
+      return refuse_here("Unterminated string.") if done?
+      byte = peek
+      if byte == 34_u8 && peek(1) == 34_u8 && peek(2) == 34_u8
+        break
+      elsif byte == 92_u8 && peek(1) == 34_u8 && peek(2) == 34_u8 && peek(3) == 34_u8
+        step
+        take
+        take
+        take
+      elsif byte == 10_u8 || byte == 13_u8
+        lines << String.new(@scratch)
+        @scratch.clear
+        step
+        step if byte == 13_u8 && peek == 10_u8
+      else
+        take_character!
+      end
+    end
+    steps(3)
+    lines << String.new(@scratch)
+    @kind = Kind::Block
+    @text = dedent_block_lines(lines).join("\n")
+    nil
+  end
+
+  # An escape, from its backslash.
   private def escape : Nil | SyntaxError
+    line = @line
+    column = @column
+    from = @pos
     step
-    return refuse_here("Unterminated string.") if done?
-    byte = peek
-    step
-    case byte
-    when 34_u8, 47_u8, 92_u8 then @scratch << byte
+    case peek
+    when 34_u8, 47_u8, 92_u8 then @scratch << peek
     when 98_u8               then @scratch << 8_u8
     when 102_u8              then @scratch << 12_u8
     when 110_u8              then @scratch << 10_u8
     when 114_u8              then @scratch << 13_u8
     when 116_u8              then @scratch << 9_u8
-    when 117_u8              then unicode_escape!
+    when 117_u8
+      return unicode_escape(line, column, from)
     else
-      return refuse_here("Invalid character escape sequence.")
+      return invalid_escape("character escape", line, column, from, 2)
     end
+    step
     nil
   end
 
-  # After `\u`: four hex digits, a surrogate pair of them, or `{...}`.
-  private def unicode_escape : Nil | SyntaxError
-    code = 0
+  # From the `u`: four hex digits, a surrogate pair of them, or `{...}`.
+  private def unicode_escape(line : Int32, column : Int32, from : Int32) : Nil | SyntaxError
+    step
     if peek == 123_u8
       step
-      digits = 0
-      while peek != 125_u8
-        digit = hex_digit
-        return invalid_unicode if digit < 0 || code > 0x10FFFF
-        code = code * 16 + digit
-        digits += 1
-        step
-      end
-      step
-      return invalid_unicode if digits == 0 || code > 0x10FFFF || (code >= 0xD800 && code <= 0xDFFF)
-    else
-      code = four_hex!
-      if code >= 0xDC00 && code <= 0xDFFF
-        return invalid_unicode
-      elsif code >= 0xD800 && code <= 0xDBFF
-        return invalid_unicode unless peek == 92_u8 && peek(1) == 117_u8
-        step
-        step
-        low = four_hex!
-        return invalid_unicode unless low >= 0xDC00 && low <= 0xDFFF
-        code = 0x10000 + (code - 0xD800) * 1024 + (low - 0xDC00)
-      end
+      return braced_escape(line, column, from)
     end
+    code = hex_quad
+    if code >= 0xD800 && code <= 0xDBFF && peek == 92_u8 && peek(1) == 117_u8
+      steps(2)
+      low = hex_quad
+      return invalid_escape("Unicode escape", line, column, from, 6) unless low >= 0xDC00 && low <= 0xDFFF
+      code = 0x10000 + (code - 0xD800) * 1024 + (low - 0xDC00)
+    end
+    return invalid_escape("Unicode escape", line, column, from, 6) unless scalar?(code)
+    append(code)
+  end
+
+  private def braced_escape(line : Int32, column : Int32, from : Int32) : Nil | SyntaxError
+    code = 0
+    size = 3
+    while !done?
+      byte = peek
+      step
+      size += 1
+      if byte == 125_u8
+        break if size < 5 || !scalar?(code)
+        return append(code)
+      end
+      digit = hex_digit(byte)
+      break if digit < 0
+      code = code * 16 + digit if code <= 0x10FFFF
+    end
+    invalid_escape("Unicode escape", line, column, from, size < 12 ? size : 12)
+  end
+
+  private def invalid_escape(what : String, line : Int32, column : Int32, from : Int32, size : Int32) : SyntaxError
+    SyntaxError.new("Invalid #{what} sequence: \"#{excerpt(from, size)}\".", Location.new(line, column))
+  end
+
+  # Up to *count* characters of the source from byte *from*.
+  private def excerpt(from : Int32, count : Int32) : String
+    stop = from
+    taken = 0
+    while stop < @source.bytesize && taken < count
+      stop += 1
+      while stop < @source.bytesize && @source.byte_at(stop) >= 0x80_u8 && @source.byte_at(stop) < 0xC0_u8
+        stop += 1
+      end
+      taken += 1
+    end
+    bytes = [] of UInt8
+    while from < stop
+      bytes << @source.byte_at(from)
+      from += 1
+    end
+    String.new(bytes)
+  end
+
+  private def scalar?(code : Int32) : Bool
+    (code >= 0 && code <= 0xD7FF) || (code >= 0xE000 && code <= 0x10FFFF)
+  end
+
+  private def append(code : Int32) : Nil
     encoded = code.unsafe_chr.to_s
     at = 0
     while at < encoded.bytesize
@@ -345,12 +921,13 @@ class Parser
     nil
   end
 
-  private def four_hex : Int32 | SyntaxError
+  # Four hex digits, or -1.
+  private def hex_quad : Int32
     code = 0
     at = 0
     while at < 4
-      digit = hex_digit
-      return invalid_unicode if digit < 0
+      digit = hex_digit(peek)
+      return -1 if digit < 0
       code = code * 16 + digit
       step
       at += 1
@@ -358,16 +935,11 @@ class Parser
     code
   end
 
-  private def hex_digit : Int32
-    byte = peek
+  private def hex_digit(byte : UInt8) : Int32
     return byte.to_i32 - 48 if digit?(byte)
     return byte.to_i32 - 55 if byte >= 65_u8 && byte <= 70_u8
     return byte.to_i32 - 87 if byte >= 97_u8 && byte <= 102_u8
     -1
-  end
-
-  private def invalid_unicode : SyntaxError
-    refuse_here("Invalid Unicode escape sequence.")
   end
 
   # --- errors ----------------------------------------------------------------
@@ -382,6 +954,10 @@ class Parser
     SyntaxError.new(text, Location.new(@line, @column))
   end
 
+  private def refuse_at(mark : Mark, text : String) : SyntaxError
+    SyntaxError.new(text, Location.new(mark.line, mark.column))
+  end
+
   private def found : String
     case @kind
     when Kind::Punct   then "\"#{@text}\""
@@ -389,6 +965,7 @@ class Parser
     when Kind::Whole   then "Int \"#{@text}\""
     when Kind::Decimal then "Float \"#{@text}\""
     when Kind::Text    then "String \"#{@text}\""
+    when Kind::Block   then "BlockString \"#{@text}\""
     else                    "<EOF>"
     end
   end
@@ -398,13 +975,17 @@ class Parser
   end
 
   private def nested(depth : Int32) : Nil | SyntaxError
-    depth > @max_depth && @max_depth > 0 ? refuse("Document nests deeper than #{@max_depth} levels.") : nil
+    depth > @max_depth ? refuse("Document nests deeper than #{@max_depth} levels.") : nil
   end
 
-  # --- grammar ---------------------------------------------------------------
+  # --- tokens ----------------------------------------------------------------
 
   private def punct?(text : String) : Bool
     @kind == Kind::Punct && @text == text
+  end
+
+  private def word?(text : String) : Bool
+    @kind == Kind::Name && @text == text
   end
 
   private def expect(text : String) : Nil | SyntaxError
@@ -413,8 +994,20 @@ class Parser
     nil
   end
 
+  private def expect_word(text : String) : Nil | SyntaxError
+    return refuse("Expected \"#{text}\", found #{found}.") unless word?(text)
+    advance!
+    nil
+  end
+
   private def skip?(text : String) : Bool | SyntaxError
     return false unless punct?(text)
+    advance!
+    true
+  end
+
+  private def skip_word?(text : String) : Bool | SyntaxError
+    return false unless word?(text)
     advance!
     true
   end
@@ -426,94 +1019,170 @@ class Parser
     text
   end
 
+  private def mark : Mark
+    Mark.new(@token_line, @token_column, @token_start)
+  end
+
   # From a node's first token to the last one consumed.
-  private def loc(line : Int32, column : Int32, start : Int32) : Loc
-    Loc.new(line, column, start, @last_stop)
+  private def since(from : Mark) : Loc
+    Loc.new(from.line, from.column, from.start, @last_stop)
+  end
+
+  # The current token alone.
+  private def here : Loc
+    Loc.new(@token_line, @token_column, @token_start, @token_stop)
   end
 
   def finish : Nil | SyntaxError
     @kind == Kind::End ? nil : refuse("Expected <EOF>, found #{found}.")
   end
 
+  # --- documents -------------------------------------------------------------
+
   def document : Document | SyntaxError
     definitions = [] of Definition
     while true
-      definitions << operation!
+      definitions << definition!
       break if @kind == Kind::End
     end
     Document.new(definitions)
   end
 
-  private def operation : OperationDefinition | SyntaxError
-    line = @token_line
-    column = @token_column
-    start = @token_start
+  # A string before a definition, and whether it was a block string.
+  private def description : Tuple(String?, Bool) | SyntaxError
+    return {nil, false} unless @kind == Kind::Text || @kind == Kind::Block
+    text = @text
+    block_form = @kind == Kind::Block
+    advance!
+    {text, block_form}
+  end
+
+  private def definition : Definition | SyntaxError
+    from = mark
+    return operation(from, {nil, false}) if punct?("{")
+    described_by = description!
+    plain = described_by[0].nil?
+    if @kind == Kind::Name
+      case @text
+      when "query", "mutation", "subscription"           then return operation(from, described_by)
+      when "fragment"                                    then return fragment_definition(from, described_by)
+      when "schema"                                      then return schema_definition(from, described_by, false)
+      when "scalar"                                      then return type_definition(from, described_by, TypeKind::Scalar, false)
+      when "type"                                        then return type_definition(from, described_by, TypeKind::Object, false)
+      when "interface"                                   then return type_definition(from, described_by, TypeKind::Interface, false)
+      when "union"                                       then return type_definition(from, described_by, TypeKind::Union, false)
+      when "enum"                                        then return type_definition(from, described_by, TypeKind::Enum, false)
+      when "input"                                       then return type_definition(from, described_by, TypeKind::InputObject, false)
+      when "directive"                                   then return directive_definition(from, described_by)
+      end
+      return refuse_at(from, "Unexpected description, only GraphQL definitions support descriptions.") unless plain
+      return extension(from) if @text == "extend"
+    elsif punct?("{") && !plain
+      return refuse_at(from, "Unexpected description, descriptions are not supported on shorthand queries.")
+    end
+    unexpected
+  end
+
+  private def extension(from : Mark) : Definition | SyntaxError
+    advance!
+    if @kind == Kind::Name
+      case @text
+      when "schema"    then return schema_definition(from, {nil, false}, true)
+      when "scalar"    then return type_definition(from, {nil, false}, TypeKind::Scalar, true)
+      when "type"      then return type_definition(from, {nil, false}, TypeKind::Object, true)
+      when "interface" then return type_definition(from, {nil, false}, TypeKind::Interface, true)
+      when "union"     then return type_definition(from, {nil, false}, TypeKind::Union, true)
+      when "enum"      then return type_definition(from, {nil, false}, TypeKind::Enum, true)
+      when "input"     then return type_definition(from, {nil, false}, TypeKind::InputObject, true)
+      when "directive" then return directive_extension(from)
+      end
+    end
+    unexpected
+  end
+
+  # --- executable ------------------------------------------------------------
+
+  private def operation_kind : OperationKind | SyntaxError
+    return refuse("Expected Name, found #{found}.") unless @kind == Kind::Name
+    kind = OperationKind::Query
+    case @text
+    when "query"        then kind = OperationKind::Query
+    when "mutation"     then kind = OperationKind::Mutation
+    when "subscription" then kind = OperationKind::Subscription
+    else
+      return unexpected
+    end
+    advance!
+    kind
+  end
+
+  private def operation(from : Mark, described_by : Tuple(String?, Bool)) : OperationDefinition | SyntaxError
     kind = OperationKind::Query
     operation_name : String? = nil
+    name_loc = Loc.new
     variables = [] of VariableDefinition
+    applied = [] of Directive
     unless punct?("{")
-      return unexpected unless @kind == Kind::Name
-      case @text
-      when "query"        then kind = OperationKind::Query
-      when "mutation"     then kind = OperationKind::Mutation
-      when "subscription" then kind = OperationKind::Subscription
-      else
-        return unexpected
+      kind = operation_kind!
+      if @kind == Kind::Name
+        name_loc = here
+        operation_name = name!
       end
-      advance!
-      operation_name = name! if @kind == Kind::Name
-      variables = variable_definitions! if punct?("(")
+      variables = variable_definitions!
+      applied = directives(false, 1)!
     end
     selections = selection_set(1)!
-    OperationDefinition.new(kind, operation_name, variables, [] of Directive, selections, loc: loc(line, column, start))
+    OperationDefinition.new(kind, operation_name, variables, applied, selections, described_by[0], since(from), described_by[1], name_loc)
   end
 
   private def variable_definitions : Array(VariableDefinition) | SyntaxError
-    expect("(")!
     definitions = [] of VariableDefinition
+    return definitions unless skip?("(")!
     while true
-      line = @token_line
-      column = @token_column
-      start = @token_start
-      expect("$")!
-      variable = name!
-      expect(":")!
-      type = type_node(1)!
-      default : Value? = nil
-      if skip?("=")!
-        default = value(true, 1)!
-      end
-      definitions << VariableDefinition.new(variable, type, default, loc: loc(line, column, start))
+      definitions << variable_definition!
       break if skip?(")")!
     end
     definitions
   end
 
-  def type_node(depth : Int32) : TypeNode | SyntaxError
-    nested(depth)!
-    line = @token_line
-    column = @token_column
-    start = @token_start
-    if skip?("[")!
-      of = type_node(depth + 1)!
-      expect("]")!
-      list = ListType.new(of, loc(line, column, start))
-      return NonNullType.new(list, loc(line, column, start)) if skip?("!")!
-      return list
+  private def variable_definition : VariableDefinition | SyntaxError
+    from = mark
+    described_by = description!
+    expect("$")!
+    variable = name!
+    expect(":")!
+    given_type = type_node(1)!
+    default : Value? = nil
+    if skip?("=")!
+      default = value(true, 1)!
     end
-    text = name!
-    named = NamedType.new(text, loc(line, column, start))
-    return NonNullType.new(named, loc(line, column, start)) if skip?("!")!
-    named
+    applied = directives(true, 1)!
+    VariableDefinition.new(variable, given_type, default, applied, since(from), described_by[0], described_by[1])
+  end
+
+  private def fragment_definition(from : Mark, described_by : Tuple(String?, Bool)) : FragmentDefinition | SyntaxError
+    advance!
+    return unexpected if @text == "on"
+    name_loc = here
+    fragment_name = name!
+    expect_word("on")!
+    condition_loc = here
+    condition = name!
+    applied = directives(false, 1)!
+    selections = selection_set(1)!
+    FragmentDefinition.new(fragment_name, condition, applied, selections, described_by[0], since(from), described_by[1], name_loc, condition_loc)
   end
 
   private def selection_set(depth : Int32) : Array(Selection) | SyntaxError
     nested(depth)!
     expect("{")!
     selections = [] of Selection
-    while true
-      selections << field(depth)!
-      break if skip?("}")!
+    while !skip?("}")!
+      if punct?("...")
+        selections << fragment(depth)!
+      else
+        selections << field(depth)!
+      end
     end
     selections
   end
@@ -521,42 +1190,80 @@ class Parser
   # The head is read in methods of its own, which keeps this frame, one per
   # level of nesting, small.
   private def field(depth : Int32) : Field | SyntaxError
-    line = @token_line
-    column = @token_column
-    start = @token_start
+    from = mark
     head = field_head(depth)!
+    braces = punct?("{")
     selections = [] of Selection
-    selections = selection_set(depth + 1)! if punct?("{")
-    Field.new(head[1], head[0], head[2], [] of Directive, selections, loc(line, column, start))
+    selections = selection_set(depth + 1)! if braces
+    Field.new(head[1], head[0], head[2], head[3], selections, since(from), braces)
   end
 
-  # Alias, name and arguments.
-  private def field_head(depth : Int32) : Tuple(String?, String, Array(Argument)) | SyntaxError
+  # Alias, name, arguments and directives.
+  private def field_head(depth : Int32) : Tuple(String?, String, Array(Argument), Array(Directive)) | SyntaxError
     field_name = name!
     alias_name : String? = nil
     if skip?(":")!
       alias_name = field_name
       field_name = name!
     end
-    arguments = [] of Argument
-    if skip?("(")!
-      while true
-        arguments << argument(false, depth)!
-        break if skip?(")")!
-      end
-    end
-    {alias_name, field_name, arguments}
+    given_args = arguments(false, depth)!
+    applied = directives(false, depth)!
+    {alias_name, field_name, given_args, applied}
   end
 
-  # `name: value`, in a field's parentheses and in an object literal.
+  # A fragment spread or an inline fragment, from its `...`.
+  private def fragment(depth : Int32) : Selection | SyntaxError
+    from = mark
+    advance!
+    return spread(from, depth) if @kind == Kind::Name && @text != "on"
+    condition : String? = nil
+    condition_loc = Loc.new
+    if skip_word?("on")!
+      condition_loc = here
+      condition = name!
+    end
+    applied = directives(false, depth)!
+    selections = selection_set(depth + 1)!
+    InlineFragment.new(condition, applied, selections, since(from), condition_loc)
+  end
+
+  private def spread(from : Mark, depth : Int32) : Selection | SyntaxError
+    fragment_name = name!
+    applied = directives(false, depth)!
+    FragmentSpread.new(fragment_name, applied, since(from))
+  end
+
+  # --- values, arguments, directives, types ----------------------------------
+
+  private def arguments(constant : Bool, depth : Int32) : Array(Argument) | SyntaxError
+    given_args = [] of Argument
+    return given_args unless skip?("(")!
+    while true
+      given_args << argument(constant, depth)!
+      break if skip?(")")!
+    end
+    given_args
+  end
+
+  # `name: value`, in parentheses and in an object literal.
   private def argument(constant : Bool, depth : Int32) : Argument | SyntaxError
-    line = @token_line
-    column = @token_column
-    start = @token_start
+    from = mark
     argument_name = name!
     expect(":")!
     given = value(constant, depth)!
-    Argument.new(argument_name, given, loc(line, column, start))
+    Argument.new(argument_name, given, since(from))
+  end
+
+  def directives(constant : Bool, depth : Int32) : Array(Directive) | SyntaxError
+    applied = [] of Directive
+    while punct?("@")
+      from = mark
+      advance!
+      directive_name = name!
+      given_args = arguments(constant, depth)!
+      applied << Directive.new(directive_name, given_args, since(from))
+    end
+    applied
   end
 
   def value(constant : Bool, depth : Int32) : Value | SyntaxError
@@ -569,60 +1276,266 @@ class Parser
   # stack frame, and a fiber's stack is small.
   private def list_value(constant : Bool, depth : Int32) : Value | SyntaxError
     nested(depth + 1)!
-    line = @token_line
-    column = @token_column
-    start = @token_start
+    from = mark
     advance!
     items = [] of Value
     while !skip?("]")!
       items << value(constant, depth + 1)!
     end
-    ListValue.new(items, loc(line, column, start))
+    ListValue.new(items, since(from))
   end
 
   private def object_value(constant : Bool, depth : Int32) : Value | SyntaxError
     nested(depth + 1)!
-    line = @token_line
-    column = @token_column
-    start = @token_start
+    from = mark
     advance!
     fields = [] of Argument
     while !skip?("}")!
       fields << argument(constant, depth + 1)!
     end
-    ObjectValue.new(fields, loc(line, column, start))
+    ObjectValue.new(fields, since(from))
   end
 
   private def leaf(constant : Bool) : Value | SyntaxError
-    line = @token_line
-    column = @token_column
-    start = @token_start
+    from = mark
     text = @text
     case @kind
     when Kind::Whole
       advance!
-      return IntValue.new(text, loc(line, column, start))
+      return IntValue.new(text, since(from))
     when Kind::Decimal
       advance!
-      return FloatValue.new(text, loc(line, column, start))
-    when Kind::Text
+      return FloatValue.new(text, since(from))
+    when Kind::Text, Kind::Block
+      block_form = @kind == Kind::Block
       advance!
-      return StringValue.new(text, loc: loc(line, column, start))
+      return StringValue.new(text, block_form, since(from))
     when Kind::Name
-      if text == "true" || text == "false"
-        advance!
-        return BooleanValue.new(text == "true", loc(line, column, start))
-      elsif text == "null"
-        advance!
-        return NullValue.new(loc(line, column, start))
-      end
+      advance!
+      return BooleanValue.new(text == "true", since(from)) if text == "true" || text == "false"
+      return NullValue.new(since(from)) if text == "null"
+      return EnumValue.new(text, since(from))
     else
-      if skip?("$")!
-        return refuse("Unexpected variable in constant value.") if constant
-        variable = name!
-        return Variable.new(variable, loc(line, column, start))
-      end
+      return variable(from, constant) if punct?("$")
     end
     unexpected
+  end
+
+  private def variable(from : Mark, constant : Bool) : Value | SyntaxError
+    advance!
+    if constant
+      return refuse_at(from, "Unexpected variable \"$#{@text}\" in constant value.") if @kind == Kind::Name
+      return refuse_at(from, "Unexpected \"$\".")
+    end
+    variable_name = name!
+    Variable.new(variable_name, since(from))
+  end
+
+  def type_node(depth : Int32) : TypeNode | SyntaxError
+    nested(depth)!
+    from = mark
+    if skip?("[")!
+      of = type_node(depth + 1)!
+      expect("]")!
+      list = ListType.new(of, since(from))
+      return NonNullType.new(list, since(from)) if skip?("!")!
+      return list
+    end
+    named = named_type!
+    return NonNullType.new(named, since(from)) if skip?("!")!
+    named
+  end
+
+  private def named_type : NamedType | SyntaxError
+    from = mark
+    text = name!
+    NamedType.new(text, since(from))
+  end
+
+  # --- type system -----------------------------------------------------------
+
+  private def schema_definition(from : Mark, described_by : Tuple(String?, Bool), extension : Bool) : SchemaDefinition | SyntaxError
+    advance!
+    applied = directives(true, 1)!
+    operations = [] of OperationTypeDefinition
+    if !extension || punct?("{")
+      expect("{")!
+      while true
+        operations << operation_type!
+        break if skip?("}")!
+      end
+    end
+    return unexpected if extension && applied.empty? && operations.empty?
+    query : String? = nil
+    mutation : String? = nil
+    subscription : String? = nil
+    operations.each do |o|
+      case o.kind
+      when OperationKind::Query        then query = o.type.name
+      when OperationKind::Mutation     then mutation = o.type.name
+      when OperationKind::Subscription then subscription = o.type.name
+      end
+      nil
+    end
+    SchemaDefinition.new(extension, query, mutation, subscription, described_by[0], applied, since(from), described_by[1], operations)
+  end
+
+  private def operation_type : OperationTypeDefinition | SyntaxError
+    from = mark
+    kind = operation_kind!
+    expect(":")!
+    named = named_type!
+    OperationTypeDefinition.new(kind, named, since(from))
+  end
+
+  # A type definition or extension, from its keyword.
+  private def type_definition(from : Mark, described_by : Tuple(String?, Bool), kind : TypeKind, extension : Bool) : TypeDefinition | SyntaxError
+    advance!
+    name_loc = here
+    type_name = name!
+    interfaces = [] of NamedType
+    interfaces = implements! if kind.object? || kind.interface?
+    applied = directives(true, 1)!
+    fields = [] of FieldDefinition
+    fields = field_definitions! if kind.object? || kind.interface?
+    members = [] of NamedType
+    members = union_members! if kind.union?
+    values = [] of EnumValueDefinition
+    values = enum_values! if kind.enum?
+    input_fields = [] of InputValueDefinition
+    input_fields = input_values("{", "}")! if kind.input_object?
+    if extension && applied.empty? && interfaces.empty? && fields.empty? && members.empty? && values.empty? && input_fields.empty?
+      return unexpected
+    end
+    TypeDefinition.new(kind, type_name, extension, described_by[0], applied, interfaces, fields, input_fields, members, values, since(from), described_by[1], name_loc)
+  end
+
+  private def implements : Array(NamedType) | SyntaxError
+    interfaces = [] of NamedType
+    return interfaces unless skip_word?("implements")!
+    skip?("&")!
+    while true
+      interfaces << named_type!
+      break unless skip?("&")!
+    end
+    interfaces
+  end
+
+  private def union_members : Array(NamedType) | SyntaxError
+    members = [] of NamedType
+    return members unless skip?("=")!
+    skip?("|")!
+    while true
+      members << named_type!
+      break unless skip?("|")!
+    end
+    members
+  end
+
+  private def field_definitions : Array(FieldDefinition) | SyntaxError
+    fields = [] of FieldDefinition
+    return fields unless skip?("{")!
+    while true
+      fields << field_definition!
+      break if skip?("}")!
+    end
+    fields
+  end
+
+  private def field_definition : FieldDefinition | SyntaxError
+    from = mark
+    described_by = description!
+    field_name = name!
+    given_args = input_values("(", ")")!
+    expect(":")!
+    given_type = type_node(1)!
+    applied = directives(true, 1)!
+    FieldDefinition.new(field_name, given_args, given_type, described_by[0], applied, since(from), described_by[1])
+  end
+
+  # Argument or input field definitions between *open* and *close*, if there.
+  private def input_values(open : String, close : String) : Array(InputValueDefinition) | SyntaxError
+    values = [] of InputValueDefinition
+    return values unless skip?(open)!
+    while true
+      values << input_value!
+      break if skip?(close)!
+    end
+    values
+  end
+
+  private def input_value : InputValueDefinition | SyntaxError
+    from = mark
+    described_by = description!
+    input_name = name!
+    expect(":")!
+    given_type = type_node(1)!
+    default : Value? = nil
+    if skip?("=")!
+      default = value(true, 1)!
+    end
+    applied = directives(true, 1)!
+    InputValueDefinition.new(input_name, given_type, default, described_by[0], applied, since(from), described_by[1])
+  end
+
+  private def enum_values : Array(EnumValueDefinition) | SyntaxError
+    values = [] of EnumValueDefinition
+    return values unless skip?("{")!
+    while true
+      values << enum_value!
+      break if skip?("}")!
+    end
+    values
+  end
+
+  private def enum_value : EnumValueDefinition | SyntaxError
+    from = mark
+    described_by = description!
+    if @text == "true" || @text == "false" || @text == "null"
+      return refuse("#{found} is reserved and cannot be used for an enum value.")
+    end
+    value_name = name!
+    applied = directives(true, 1)!
+    EnumValueDefinition.new(value_name, described_by[0], applied, since(from), described_by[1])
+  end
+
+  private def directive_definition(from : Mark, described_by : Tuple(String?, Bool)) : DirectiveDefinition | SyntaxError
+    advance!
+    expect("@")!
+    name_loc = here
+    directive_name = name!
+    given_args = input_values("(", ")")!
+    applied = directives(true, 1)!
+    repeatable = skip_word?("repeatable")!
+    expect_word("on")!
+    skip?("|")!
+    locations = [] of String
+    while true
+      locations << directive_location!
+      break unless skip?("|")!
+    end
+    DirectiveDefinition.new(directive_name, given_args, repeatable, locations, described_by[0], applied, since(from), described_by[1], false, name_loc)
+  end
+
+  private def directive_location : String | SyntaxError
+    if @kind == Kind::Name
+      case @text
+      when "QUERY", "MUTATION", "SUBSCRIPTION", "FIELD", "FRAGMENT_DEFINITION", "FRAGMENT_SPREAD", "INLINE_FRAGMENT", "VARIABLE_DEFINITION"
+      when "SCHEMA", "SCALAR", "OBJECT", "FIELD_DEFINITION", "ARGUMENT_DEFINITION", "INTERFACE", "UNION", "ENUM", "ENUM_VALUE", "INPUT_OBJECT", "INPUT_FIELD_DEFINITION", "DIRECTIVE_DEFINITION"
+      else
+        return unexpected
+      end
+    end
+    name
+  end
+
+  private def directive_extension(from : Mark) : DirectiveDefinition | SyntaxError
+    advance!
+    expect("@")!
+    name_loc = here
+    directive_name = name!
+    applied = directives(true, 1)!
+    return unexpected if applied.empty?
+    DirectiveDefinition.new(directive_name, [] of InputValueDefinition, false, [] of String, nil, applied, since(from), false, true, name_loc)
   end
 end
