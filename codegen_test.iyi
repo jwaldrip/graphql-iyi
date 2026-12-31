@@ -246,6 +246,16 @@ def sdl_from(source : String) : String
   made
 end
 
+test "gqlgen sdl --incremental declares @defer and @stream" do
+  path = temp("incremental.graphql")
+  assert_eq 0, GraphqlIyi::Codegen.run_cli(["sdl", "--schema", "fixtures/codegen/schema.graphql", "--incremental", "--out", path])
+  made = read(path)
+  File.delete(path)
+  assert made.includes?("directive @defer(")
+  assert made.includes?("directive @stream(")
+  assert !read("fixtures/codegen/schema.graphql").includes?("directive @defer(")
+end
+
 test "a schema is read from introspection JSON and from a server's URL" do
   wanted = read("fixtures/codegen/schema.graphql")
   json = temp("introspection.json")
