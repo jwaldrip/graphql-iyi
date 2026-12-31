@@ -1,0 +1,389 @@
+module cql/sql_test
+
+import std/json::{JSON, Any}
+import std/text
+import std/time::{Time}
+import std/base64::{Base64}
+import dsl::*
+import execution::{ID}
+import wire::{GraphQLError}
+import relay::{Connection}
+import cql::{graphql_table, graphql_row, custom_filter, Filter, unchecked, fetch, Store}
+import cql/tree::{compare, negate, raw, Datum, Op, SqlWriter, Record}
+import cql/model::{OrderKey, Kind, json}
+import cql/sql::{Dialect, Postgres, MySQL, SQLite, Sql, Statement}
+import cql/query::{Plan, Paged, Aggregate, cursor}
+
+enum State
+  Open
+  OnHold
+end
+
+class Item
+  graphql_type
+  graphql_table "shop.items", columns: {"label" => "display\"name"}
+  graphql_row
+
+  field id : ID
+  field label : String?
+  field price : Float64
+  field count : Int32
+  field big : Int64
+  field live : Bool
+  field state : State
+  field at : Time
+
+  # Not a column: no filter, no `select`.
+  @[Field]
+  def twice : Int32
+    count * 2
+  end
+
+  custom_filter "cheap", Bool, ["eq"] do |op, values|
+    under = compare("price", Op::Lt, 10.0)
+    values[0] == true ? under : negate(under)
+  end
+
+  custom_filter "code", String, ["eq"] do |op, values|
+    wanted = values[0]
+    sql = ->(s : SqlWriter) do
+      s.text("lower(")
+      s.name("display\"name")
+      s.text(") = lower(")
+      s.bind(wanted)
+      s.text(")")
+      nil
+    end
+    test = ->(r : Record) do
+      same = [] of Bool?
+      same << (r.gql_datum("label") == wanted)
+      same[0]
+    end
+    reads = [] of String
+    reads << "label"
+    raw(reads, sql, test)
+  end
+end
+
+def read_filter(body : String) : Filter(Item) | GraphQLError
+  Filter(Item).gql_input(JSON.parse(body))
+end
+
+def plan_of(body : String) : Plan
+  f = read_filter(body)
+  raise f.text if f.is_a?(GraphQLError)
+  unchecked(Item).restrict(f.unchecked)
+end
+
+def written(body : String, dialect : Dialect = Postgres.new) : Statement | GraphQLError
+  plan_of(body).statement(dialect)
+end
+
+def text_of(s : Statement | GraphQLError) : String
+  return s.text if s.is_a?(Statement)
+  "refused: " + s.text
+end
+
+def args_of(s : Statement | GraphQLError) : Array(Datum)
+  return s.args if s.is_a?(Statement)
+  raise s.text
+end
+
+HEAD = %(select "id", "display""name", "price", "count", "big", "live", "state", "at" from "shop"."items")
+
+# The text between `where` and `order by`.
+def where_of(body : String, dialect : Dialect = Postgres.new) : String
+  t = text_of(written(body, dialect))
+  from = t.index(" where ")
+  upto = t.index(" order by ")
+  raise t unless from && upto
+  t[from + 7, upto - from - 7]
+end
+
+def datums(*values : Datum) : Array(Datum)
+  r = [] of Datum
+  values.each { |v| r << v; nil }
+  r
+end
+
+test "a plan selects the stored fields, the renamed column quoted" do
+  assert_eq text_of(written("{}")), HEAD + %( order by "id" asc)
+end
+
+# Every operator, on a value made to break a statement it were written into.
+test "every operator binds its value and writes none of it" do
+  evil = "x' OR 1=1 --"
+  e = %("x' OR 1=1 --")
+  cases = [
+    {"eq", e, %("display""name" = $1), datums(evil)},
+    {"neq", e, %("display""name" <> $1), datums(evil)},
+    {"in", "[" + e + ",\"b\"]", %("display""name" in ($1, $2)), datums(evil, "b")},
+    {"contains", e, %("display""name" like $1 escape '!'), datums("%" + evil + "%")},
+    {"starts_with", e, %("display""name" like $1 escape '!'), datums(evil + "%")},
+    {"ends_with", e, %("display""name" like $1 escape '!'), datums("%" + evil)},
+  ]
+  cases.each do |c|
+    s = written(%({"label":{") + c[0] + %(":) + c[1] + "}}")
+    assert_eq text_of(s), HEAD + " where " + c[2] + %( order by "id" asc)
+    assert_eq args_of(s), c[3]
+    nil
+  end
+  [{"gt", ">"}, {"gte", ">="}, {"lt", "<"}, {"lte", "<="}].each do |c|
+    body = %({"count":{") + c[0] + %(":7}})
+    assert_eq where_of(body), "\"count\" " + c[1] + " $1"
+    assert_eq args_of(written(body)), datums(7_i64)
+    nil
+  end
+  # the one operator with no value to bind: its Boolean picks between two texts
+  assert_eq where_of(%({"label":{"is_nil":true}})), %("display""name" is null)
+  assert_eq where_of(%({"label":{"is_nil":false}})), %("display""name" is not null)
+  assert_eq args_of(written(%({"label":{"is_nil":true}}))).size, 0
+end
+
+test "values are converted by the column's kind" do
+  a = args_of(written(%({"price":{"eq":3},"big":{"eq":"9007199254740993"},"live":{"eq":true},"state":{"eq":"ON_HOLD"},"at":{"gt":"2020-01-01T02:00:00+02:00"},"id":{"eq":5}})))
+  assert_eq a[0], 3.0
+  assert_eq a[1], 9007199254740993_i64
+  assert_eq a[2], true
+  assert_eq a[3], "ON_HOLD"
+  assert a[4].is_a?(Time)
+  assert_eq json(a[4]).as_s, "2020-01-01T00:00:00.000000000Z"
+  assert_eq a[5], "5"
+end
+
+test "LIKE wildcards in a value are escaped" do
+  s = written(%({"label":{"contains":"50%_!"}}))
+  assert_eq args_of(s), datums("%50!%!_!!%")
+end
+
+test "empty lists" do
+  assert_eq where_of(%({"label":{"in":[]}})), "false"
+  assert_eq where_of(%({"_or":[]})), "false"
+  # an empty `_and` is no condition
+  assert_eq text_of(written(%({"_and":[]}))), HEAD + %( order by "id" asc)
+  assert_eq where_of(%({"_not":{}})), "not (true)"
+end
+
+test "the spec's example" do
+  body = %({"_or":[{"label":{"eq":"a"}},{"_not":{"count":{"gt":3}}}],"id":{"in":["1","2"]}})
+  assert_eq where_of(body), %((("display""name" = $1 or not ("count" > $2)) and "id" in ($3, $4)))
+  assert_eq args_of(written(body)), datums("a", 3_i64, "1", "2")
+end
+
+test "custom filters" do
+  assert_eq where_of(%({"cheap":{"eq":true}})), %("price" < $1)
+  assert_eq where_of(%({"cheap":{"eq":false}})), %(not ("price" < $1))
+  body = %({"code":{"eq":"'; drop table items"},"count":{"eq":1}})
+  assert_eq where_of(body), %(((lower("display""name") = lower($1)) and "count" = $2))
+  assert_eq args_of(written(body)), datums("'; drop table items", 1_i64)
+end
+
+test "MySQL and SQLite write their own placeholders and quotes" do
+  body = %({"count":{"in":[1,2]},"label":{"contains":"a"}})
+  assert_eq text_of(written(body, MySQL.new)), "select `id`, `display\"name`, `price`, `count`, `big`, `live`, `state`, `at` from `shop`.`items` where (`count` in (?, ?) and `display\"name` like ? escape '!') order by `id` asc"
+  assert_eq where_of(body, SQLite.new), %(("count" in (?, ?) and "display""name" like ? escape '!'))
+end
+
+def terms(dialect : Dialect, descending : Bool, nulls_first : Bool) : String
+  keys = [OrderKey.new("label", "a", Kind::Words, true, descending, nulls_first), OrderKey.new("count", "b", Kind::Integer, false, descending, nulls_first)]
+  s = Sql.new(dialect)
+  s.order_by(keys)
+  text_of(s.statement)
+end
+
+# The first column takes null, the second does not and needs no placing.
+test "nulls are placed the same way on every database" do
+  assert_eq terms(Postgres.new, false, false), %( order by "a" asc nulls last, "b" asc)
+  assert_eq terms(Postgres.new, true, true), %( order by "a" desc nulls first, "b" desc)
+  assert_eq terms(SQLite.new, true, false), %( order by "a" desc nulls last, "b" desc)
+  assert_eq terms(MySQL.new, false, false), " order by `a` is null asc, `a` asc, `b` asc"
+  assert_eq terms(MySQL.new, true, true), " order by `a` is null desc, `a` desc, `b` desc"
+  assert_eq terms(MySQL.new, false, true), " order by `a` asc, `b` asc"
+  assert_eq terms(MySQL.new, true, false), " order by `a` desc, `b` desc"
+end
+
+# A database with no `like` and short lists.
+pub struct Narrow
+end
+
+impl Dialect for Narrow
+  def param(n : Int32) : String
+    ":" + n.to_s
+  end
+
+  def quote(name : String) : String
+    name
+  end
+
+  def operators : Array(Op)
+    [Op::Eq, Op::In]
+  end
+
+  def max_in : Int32
+    2
+  end
+
+  def max_params : Int32
+    3
+  end
+end
+
+test "a dialect refuses what it cannot run" do
+  assert_eq text_of(written(%({"label":{"contains":"a"}}), Narrow.new)), "refused: `contains` is not available on this database."
+  assert_eq text_of(written(%({"count":{"in":[1,2,3]}}), Narrow.new)), "refused: `in` takes at most 2 values."
+  assert_eq text_of(written(%({"count":{"in":[1,2]},"price":{"eq":1},"label":{"eq":"a"}}), Narrow.new)), "refused: The filter binds more values than the database takes."
+end
+
+def refusal(body : String) : String
+  r = read_filter(body)
+  r.is_a?(GraphQLError) ? r.text : "read"
+end
+
+test "what a filter does not know is refused, not left out" do
+  assert_eq refusal(%({"price":{"eq":null}})), "`price.eq` takes a value, not null."
+  assert_eq refusal(%({"price":null})), "`price` takes a value, not null."
+  assert_eq refusal(%({"_or":null})), "`_or` takes a value, not null."
+  assert_eq refusal(%({"label":{"in":["a",null]}})), "`label` takes a value, not null."
+  assert_eq refusal(%({"prise":{"eq":1}})), "`prise` cannot be filtered on."
+  assert_eq refusal(%({"twice":{"eq":1}})), "`twice` cannot be filtered on."
+  assert_eq refusal(%({"live":{"gt":true}})), "`live` takes no operator `gt`."
+  assert_eq refusal(%({"cheap":{"neq":true}})), "`cheap` takes no operator `neq`."
+  assert_eq refusal(%({"count":{"eq":"1"}})), "`count`: Expected Int."
+  assert_eq refusal(%({"count":{"is_nil":1}})), "`count.is_nil` takes a Boolean."
+  assert_eq refusal(%("count")), "A filter is an object."
+end
+
+def nested(levels : Int32) : String
+  s = "{}"
+  levels.times { |i| s = %({"_not":) + s + "}" }
+  s
+end
+
+test "a filter's size is limited" do
+  assert_eq refusal(nested(32)), "read"
+  assert_eq refusal(nested(33)), "A filter nests at most 32 levels deep."
+  many = Array(String).new(1001) { |i| "{}" }.join(",")
+  assert_eq refusal(%({"_or":[) + many + "]}"), "A filter holds at most 1000 conditions."
+  values = Array(String).new(10_001) { |i| "1" }.join(",")
+  assert_eq refusal(%({"count":{"in":[) + values + "]}}"), "`count.in` takes at most 10000 values."
+end
+
+test "batching, counting and aggregating" do
+  p = unchecked(Item).restrict("id", datums("1", "2"))
+  assert_eq text_of(p.statement(Postgres.new, also: ["owner_id"])), %(select "id", "display""name", "price", "count", "big", "live", "state", "at", "owner_id" from "shop"."items" where "id" in ($1, $2) order by "id" asc)
+  assert_eq text_of(p.count(Postgres.new)), %(select count(*) from "shop"."items" where "id" in ($1, $2))
+  assert_eq text_of(p.count(Postgres.new, by: "owner_id")), %(select "owner_id", count(*) from "shop"."items" where "id" in ($1, $2) group by "owner_id")
+  assert_eq text_of(p.aggregate(Postgres.new, Aggregate::Sum, "price", by: "owner_id")), %(select "owner_id", sum("price") from "shop"."items" where "id" in ($1, $2) group by "owner_id")
+  assert_eq text_of(unchecked(Item).aggregate(Postgres.new, Aggregate::Max, "at")), %(select max("at") from "shop"."items")
+  assert_eq text_of(p.aggregate(Postgres.new, Aggregate::Sum, "label")), "refused: `label` cannot be aggregated that way."
+  assert_eq text_of(p.aggregate(Postgres.new, Aggregate::Sum, "nope")), "refused: `nope` cannot be aggregated that way."
+  seen = Plan.new(p.table, p.where, p.order, Access.only("id"))
+  refused = seen.aggregate(Postgres.new, Aggregate::Sum, "price")
+  assert refused.is_a?(GraphQLError) && refused.code == "FORBIDDEN"
+end
+
+# A `Store` with no database: it keeps the statement and answers its rows.
+class Canned
+  property seen : String
+
+  def initialize(@rows : Array(Array(Datum)))
+    @seen = ""
+  end
+end
+
+impl Store for Canned
+  def dialect : Dialect
+    SQLite.new
+  end
+
+  def rows(statement : Statement) : Array(Array(Datum)) | GraphQLError
+    @seen = statement.text
+    @rows
+  end
+end
+
+# As a driver for a database with no booleans and no times answers.
+def stored(id : Int64, label : Datum, count : Int64) : Array(Datum)
+  datums(id, label, count, count, count, 1_i64, "ON_HOLD", "2020-01-02T03:04:05.5Z")
+end
+
+test "a store's rows become the type" do
+  store = Canned.new([stored(1_i64, "a", 2_i64), stored(2_i64, nil, 3_i64)])
+  s = unchecked(Item).statement(store.dialect)
+  raise "no statement" unless s.is_a?(Statement)
+  got = fetch(store, s, Item)
+  raise got.text if got.is_a?(GraphQLError)
+  assert_eq got.size, 2
+  assert_eq got[0].id.value, "1"
+  assert_eq got[0].label, "a"
+  assert_eq got[1].label, nil
+  assert_eq got[1].price, 3.0
+  assert got[0].live
+  assert got[0].state.on_hold?
+  assert store.seen.starts_with?("select ")
+  wrong = datums(1_i64, "a", "x", 1_i64, 1_i64, 1_i64, "OPEN", "2020-01-01T00:00:00Z")
+  bad = fetch(Canned.new([wrong]), s, Item)
+  assert bad.is_a?(GraphQLError) && bad.code == "INTERNAL_SERVER_ERROR"
+end
+
+def item(id : Int64, label : Datum, count : Int64) : Item
+  r = Item.gql_record(stored(id, label, count))
+  raise r.text if r.is_a?(GraphQLError)
+  r
+end
+
+def paged(first : Int32?, after : String?, last : Int32?, before : String?) : Paged
+  p = unchecked(Item).page(Page.new(first, after, last, before))
+  raise p.text if p.is_a?(GraphQLError)
+  p
+end
+
+test "a page is a keyset statement, one row longer than asked" do
+  page = paged(2, nil, nil, nil)
+  assert_eq text_of(page.statement(Postgres.new)), HEAD + %( order by "id" asc limit 3)
+  rows = [item(1_i64, "a", 1_i64), item(2_i64, "b", 2_i64), item(3_i64, "c", 3_i64)]
+  c = page.connection(rows)
+  assert_eq c.edges.size, 2
+  assert c.page_info.has_next_page
+  assert !c.page_info.has_previous_page
+  after = c.page_info.end_cursor
+  raise "no cursor" unless after
+  assert_eq after, cursor(page.plan.order, rows[1])
+  following = paged(2, after, nil, nil).statement(Postgres.new)
+  assert_eq text_of(following), HEAD + %( where "id" > $1 order by "id" asc limit 3)
+  assert_eq args_of(following), datums("2")
+  back = paged(nil, nil, 2, after)
+  assert_eq text_of(back.statement(Postgres.new)), HEAD + %( where "id" < $1 order by "id" desc limit 3)
+  assert_eq text_of(back.count(Postgres.new)), %(select count(*) from "shop"."items")
+  one = back.connection([item(1_i64, "a", 1_i64)])
+  assert_eq one.edges.size, 1
+  assert !one.page_info.has_previous_page
+  assert one.page_info.has_next_page
+  assert_eq paged(2147483647, nil, nil, nil).query.limit, 2147483647
+end
+
+test "a viewer who may not read the key gets no cursors" do
+  p = unchecked(Item)
+  narrow = Plan.new(p.table, p.where, p.order, Access.only("label"))
+  r = narrow.page(Page.new(1, nil, nil, nil))
+  assert r.is_a?(GraphQLError) && r.code == "FORBIDDEN"
+end
+
+def answer(after : String) : String
+  p = unchecked(Item).page(Page.new(1, after, nil, nil))
+  return p.text if p.is_a?(GraphQLError)
+  text_of(p.statement(Postgres.new))
+end
+
+test "a forged cursor is refused or bound as a value" do
+  ["", "!!!", Base64.encode("{}"), Base64.encode("not json"), "a" * 9000].each do |text|
+    assert_eq answer(text), "Not a cursor of this list."
+    nil
+  end
+  assert_eq answer(Base64.encode(%({"k":["price asc nulls last"],"v":[1]}))), "Not a cursor of this list."
+  assert_eq answer(Base64.encode(%({"k":["id asc nulls last"],"v":[null]}))), "Not a cursor of this list."
+  forged = Base64.encode(%({"k":["id asc nulls last"],"v":["1' or '1'='1"]}))
+  assert_eq answer(forged), HEAD + %( where "id" > $1 order by "id" asc limit 2)
+  p = paged(1, forged, nil, nil)
+  assert_eq args_of(p.statement(Postgres.new)), datums("1' or '1'='1")
+end

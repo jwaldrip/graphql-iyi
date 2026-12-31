@@ -1,0 +1,232 @@
+module cql_test
+
+import dsl::*
+import engine
+import testing
+import std/json::{JSON, Any}
+import std/time::{Time}
+import execution::{ID, Call}
+import wire::{Context, GraphQLError}
+import relay::{Connection}
+import cql::{graphql_table, graphql_row, custom_filter, Filter, Order, list, connection}
+import cql/tree::{compare, any_of, Where}
+
+enum Role
+  Admin
+  Member
+end
+
+class Ctx
+  getter users : Array(User)
+  getter admin : Bool
+
+  def initialize(@users : Array(User), @admin : Bool)
+  end
+end
+
+impl Context for Ctx
+end
+
+class User
+  graphql_type
+  graphql_table "users"
+
+  authorize Ctx do |ctx|
+    ctx.admin ? Access.all : Access.only("id", "nickName", "age", "role", "score", "joinedAt", "handle")
+  end
+
+  field id : ID
+  field nick_name : String?
+  field age : Int32
+  field role : Role
+  field score : Float64?
+  field joined_at : Time
+  field email : String
+
+  def initialize(@id : ID, @nick_name : String?, @age : Int32, @role : Role, @score : Float64?, @joined_at : Time, @email : String)
+  end
+
+  # Either name; `email` is hidden from all but admins.
+  custom_filter "handle", String, ["eq", "starts_with"] do |op, values|
+    either = [compare("nickName", op, values), compare("email", op, values)] of Where
+    any_of(either)
+  end
+end
+
+class Query
+  graphql_type
+  @[Field]
+  def users(info : Call, ctx : Ctx, where : Filter(User)? = nil, order_by : Array(Order(User))? = nil) : Array(User) | GraphQLError
+    list(ctx.users, info, where, order_by)
+  end
+
+  @[Field]
+  def people(info : Call, ctx : Ctx, page : Page, where : Filter(User)? = nil, order_by : Array(Order(User))? = nil) : Connection(User) | GraphQLError
+    connection(ctx.users, info, page, where, order_by)
+  end
+end
+
+def at(text : String) : Time
+  t = Time::Format::RFC_3339.parse(text)
+  raise "bad time" unless t.is_a?(Time)
+  t
+end
+
+def user(id : String, nick : String?, age : Int32, role : Role, score : Float64?, joined : String) : User
+  User.new(ID.new(id), nick, age, role, score, at(joined), "u" + id + "@x.test")
+end
+
+def people : Array(User)
+  [
+    user("1", "ada", 36, Role::Admin, 9.5, "2020-01-01T00:00:00Z"),
+    user("2", "bob", 2, Role::Member, nil, "2021-01-01T00:00:00Z"),
+    user("10", nil, 41, Role::Member, 3.0, "2019-06-01T00:00:00.000000002Z"),
+    user("3", "a%_c", 36, Role::Member, 7.0, "2019-06-01T00:00:00.000000001Z"),
+  ]
+end
+
+def ask(query : String, variables : String = "{}", admin : Bool = false) : String
+  e = GraphqlIyi::Engine.build(query: Query.new)
+  given = JSON.parse(variables).as_h? || {} of String => Any
+  GraphqlIyi::Testing.run(e, query, variables: given, context: Ctx.new(people, admin)).json
+end
+
+def ids(where : String, admin : Bool = false) : String
+  ask("query($w: CqlFilterUserInput) { users(where: $w) { id } }", %({"w":) + where + "}", admin: admin)
+end
+
+def rows(list : String) : String
+  inner = list.split(",").map { |i| %({"id":") + i + %("}) }.join(",")
+  %({"data":{"users":[) + (list.empty? ? "" : inner) + "]}}"
+end
+
+test "each operator filters the array" do
+  # no order given: by key, and ids of digits order as numbers
+  assert_eq ids("{}"), rows("1,2,3,10")
+  assert_eq ids(%({"nickName":{"eq":"ada"}})), rows("1")
+  # null is neither equal nor unequal to anything
+  assert_eq ids(%({"nickName":{"neq":"ada"}})), rows("2,3")
+  assert_eq ids(%({"age":{"gt":2,"lt":41}})), rows("1,3")
+  assert_eq ids(%({"age":{"gte":36}})), rows("1,3,10")
+  assert_eq ids(%({"age":{"lte":36}})), rows("1,2,3")
+  assert_eq ids(%({"score":{"gt":3}})), rows("1,3")
+  assert_eq ids(%({"role":{"eq":"ADMIN"}})), rows("1")
+  assert_eq ids(%({"id":{"in":["10","2"]}})), rows("2,10")
+  assert_eq ids(%({"id":{"in":[]}})), rows("")
+  assert_eq ids(%({"nickName":{"is_nil":true}})), rows("10")
+  assert_eq ids(%({"nickName":{"is_nil":false}})), rows("1,2,3")
+  assert_eq ids(%({"nickName":{"contains":"d"}})), rows("1")
+  assert_eq ids(%({"nickName":{"starts_with":"a"}})), rows("1,3")
+  assert_eq ids(%({"nickName":{"ends_with":"b"}})), rows("2")
+  # `%` and `_` are only themselves
+  assert_eq ids(%({"nickName":{"contains":"%_"}})), rows("3")
+  assert_eq ids(%({"joinedAt":{"lt":"2019-06-01T00:00:00.000000002Z"}})), rows("3")
+end
+
+test "and, or and not follow SQL's three values" do
+  assert_eq ids(%({"_or":[{"nickName":{"eq":"ada"}},{"_not":{"age":{"gt":3}}}],"id":{"in":["1","2"]}})), rows("1,2")
+  assert_eq ids(%({"_and":[{"age":{"eq":36}},{"role":{"eq":"MEMBER"}}]})), rows("3")
+  # user 2 has no score: neither `score > 3` nor its negation is true
+  assert_eq ids(%({"_not":{"score":{"gt":3}}})), rows("10")
+  assert_eq ids(%({"_or":[]})), rows("")
+  assert_eq ids(%({"_and":[]})), rows("1,2,3,10")
+  assert_eq ids(%({"_not":{}})), rows("")
+end
+
+test "a custom filter rewrites into conditions on stored fields" do
+  assert_eq ids(%({"handle":{"eq":"u2@x.test"}}), admin: true), rows("2")
+  assert_eq ids(%({"handle":{"starts_with":"a"}}), admin: true), rows("1,3")
+end
+
+test "a filter or an order on a hidden field is FORBIDDEN, and a custom filter reading one too" do
+  no = %({"errors":[{"message":"Not allowed to filter by email.","locations":[{"line":1,"column":33}],"path":["users"],"extensions":{"code":"FORBIDDEN"}}],"data":null})
+  assert_eq ids(%({"email":{"eq":"u1@x.test"}})), no
+  assert_eq ids(%({"_or":[{"age":{"eq":1}},{"_not":{"email":{"contains":"1"}}}]})), no
+  # `handle` is allowed by name, and reads `email`
+  assert_eq ids(%({"handle":{"eq":"ada"}})), no
+  ordered = ask("{ users(orderBy: [{email: ASC}]) { id } }")
+  assert ordered.includes?("Not allowed to order by email.")
+  assert ordered.includes?("FORBIDDEN")
+  assert_eq ids(%({"email":{"eq":"u1@x.test"}}), admin: true), rows("1")
+end
+
+test "a filter written in the document is read the same way" do
+  assert_eq ask("{ users(where: {age: {gt: 3}, nickName: {starts_with: \"a\"}}) { id } }"), rows("1,3")
+  assert_eq ask("query($n: String) { users(where: {nickName: {eq: $n}}) { id } }", %({"n":"bob"})), rows("2")
+  # null is refused: left out, it would widen the answer
+  null = ask("{ users(where: {nickName: {eq: null}}) { id } }")
+  assert null.includes?("`nickName.eq` takes a value, not null.")
+  given = ask("query($n: String) { users(where: {nickName: {eq: $n}}) { id } }", %({"n":null}))
+  assert given.includes?("takes a value, not null.")
+end
+
+test "order by several fields, nulls placed as asked" do
+  assert_eq ask("{ users(orderBy: [{age: DESC}, {nickName: ASC}]) { id } }"), rows("10,3,1,2")
+  assert_eq ask("{ users(orderBy: [{score: ASC}]) { id } }"), rows("10,3,1,2")
+  assert_eq ask("{ users(orderBy: [{score: DESC}]) { id } }"), rows("2,1,3,10")
+  assert_eq ask("{ users(orderBy: [{score: ASC_NULLS_FIRST}]) { id } }"), rows("2,10,3,1")
+  assert_eq ask("{ users(orderBy: [{score: DESC_NULLS_LAST}]) { id } }"), rows("1,3,10,2")
+  assert_eq ask("{ users(orderBy: [{joinedAt: ASC}]) { id } }"), rows("3,10,1,2")
+  two = ask("{ users(orderBy: [{age: ASC, score: ASC}]) { id } }")
+  assert two.includes?("errors")
+end
+
+def walk(order : String, size : Int32, backward : Bool) : String
+  seen = [] of String
+  cursor : String? = nil
+  turns = 0
+  while turns < 10
+    turns += 1
+    bound = if c = cursor
+              (backward ? ", before: \"" : ", after: \"") + c + "\""
+            else
+              ""
+            end
+    count = (backward ? "last: " : "first: ") + size.to_s
+    body = ask("{ people(" + count + bound + ", orderBy: " + order + ") { nodes { id } pageInfo { hasNextPage hasPreviousPage startCursor endCursor } totalCount } }")
+    page = JSON.parse(body)["data"]["people"]
+    got = page["nodes"].as_a.map { |n| n["id"].as_s }
+    seen = backward ? got + seen : seen + got
+    info = page["pageInfo"]
+    more = info[backward ? "hasPreviousPage" : "hasNextPage"].as_bool
+    assert_eq page["totalCount"].as_i, 4_i64
+    break unless more
+    cursor = info[backward ? "startCursor" : "endCursor"].as_s
+  end
+  seen.join(",")
+end
+
+test "keyset pages walk the whole list both ways, over nulls and ties" do
+  orders = ["[]", "[{score: ASC}]", "[{score: DESC}]", "[{score: ASC_NULLS_FIRST}]", "[{score: DESC_NULLS_LAST}]", "[{age: DESC}, {nickName: ASC}]", "[{nickName: DESC}]", "[{joinedAt: ASC}]", "[{role: ASC}, {age: ASC}]"]
+  wanted = ["1,2,3,10", "10,3,1,2", "2,1,3,10", "2,10,3,1", "1,3,10,2", "10,3,1,2", "10,2,1,3", "3,10,1,2", "1,2,3,10"]
+  i = 0
+  while i < orders.size
+    [1, 2, 3].each do |size|
+      assert_eq walk(orders[i], size, false), wanted[i]
+      assert_eq walk(orders[i], size, true), wanted[i]
+      nil
+    end
+    i += 1
+  end
+end
+
+test "a cursor of another ordering, or none, is refused" do
+  first = ask("{ people(first: 1, orderBy: [{age: ASC}]) { pageInfo { endCursor } } }")
+  c = JSON.parse(first)["data"]["people"]["pageInfo"]["endCursor"].as_s
+  other = ask("{ people(first: 1, after: \"" + c + "\", orderBy: [{score: ASC}]) { nodes { id } } }")
+  assert other.includes?("Not a cursor of this list.")
+  assert ask("{ people(after: \"junk\") { nodes { id } } }").includes?("Not a cursor of this list.")
+end
+
+test "the schema has the generated inputs" do
+  e = GraphqlIyi::Engine.build(query: Query.new)
+  f = e.schema.types["CqlFilterUserInput"].input_fields.map { |x| x.name + ": " + x.type.to_s }.join(", ")
+  assert_eq f, "_and: [CqlFilterUserInput!], _or: [CqlFilterUserInput!], _not: CqlFilterUserInput, id: CqlOpIDInput, nickName: CqlOpStringInput, age: CqlOpIntInput, role: CqlOpRoleInput, score: CqlOpFloatInput, joinedAt: CqlOpDateTimeInput, email: CqlOpStringInput, handle: CqlOpUserHandleInput"
+  h = e.schema.types["CqlOpUserHandleInput"].input_fields.map { |x| x.name + ": " + x.type.to_s }.join(", ")
+  assert_eq h, "eq: String, starts_with: String"
+  r = e.schema.types["CqlOpRoleInput"].input_fields.map { |x| x.name + ": " + x.type.to_s }.join(", ")
+  assert_eq r, "eq: Role, neq: Role, in: [Role!], is_nil: Boolean"
+  o = e.schema.types["CqlOrderUserInput"]
+  assert o.one_of
+  assert_eq e.schema.types["CqlSortDirection"].values.map { |v| v.name }.join(" "), "ASC DESC ASC_NULLS_FIRST ASC_NULLS_LAST DESC_NULLS_FIRST DESC_NULLS_LAST"
+end
