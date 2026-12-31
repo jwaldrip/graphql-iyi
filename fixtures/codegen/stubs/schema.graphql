@@ -1,5 +1,20 @@
+"""The #{schema} itself."""
+schema @tag(name: "root") {
+  query: Query
+  mutation: Mutation
+  subscription: Subscription
+}
+
+"""Marks a thing."""
+directive @tag(name: String!, level: level = LOW) repeatable on SCHEMA | SCALAR | OBJECT | FIELD_DEFINITION | ARGUMENT_DEFINITION | INTERFACE | UNION | ENUM | ENUM_VALUE | INPUT_OBJECT | INPUT_FIELD_DEFINITION
+
+"""Read by a directive alone."""
+enum level { LOW HIGH }
+
 """Every name a reserved word, and "quotes" with #{braces} and \ in text."""
 type Query {
+  """Names no parameter camelCases to, and defaults no iyi literal writes."""
+  named(order_by: String, URL: Int @tag(name: "url"), Page: Int, filter: group_in = {x: 1}, key: ID = "k", keys: [ID] = ["a"], rows: [group_in!] = [{x: 2}]): Int @tag(name: "named") @tag(name: "twice", level: HIGH)
   end: String
   type(type: type, group: group_in, out: Int = 1, defer: Boolean, self: String = "a #{b}", end: ID, ctx: Int, info: Int, page: Int, with: Int, orderBy: type = nil): group
   group: group
@@ -64,7 +79,7 @@ interface lonely {
   begin: Int
 }
 
-union u = group | defer | out
+union u @tag(name: "union") = group | defer | out
 
 type defer {
   class: class
@@ -131,10 +146,10 @@ enum type {
   a_b
   _x @deprecated(reason: "old")
   V1
-  v1
+  v1 @tag(name: "v1")
 }
 
-input group_in { x: Int }
+input group_in @tag(name: "input") { x: Int @tag(name: "x") }
 
 input in {
   in: in
@@ -148,5 +163,5 @@ input in {
   v: Int
 }
 
-scalar unsafe
+scalar unsafe @tag(name: "scalar")
 scalar Date

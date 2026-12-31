@@ -1,7 +1,7 @@
 module client
 
 import std/json::{Any}
-import wire::{Service, Request, Payload, GraphQLError, IncrementalEntry, BlockSink}
+import wire::{Service, Request, Payload, GraphQLError, IncrementalEntry, BlockSink, UploadFile}
 import dsl::{Coerce, Field, Maybe}
 
 # One state of a response, decoded.
@@ -26,14 +26,14 @@ pub class Assembler
     @data = nil.as(Any?)
     @errors = [] of GraphQLError
     @places = {} of String => Tuple(Array(Any), String?)
-    # Whether any mark says a fragment has arrived.
-    @delivered = false
+    # Whether the document holds any mark.
+    @marks = false
   end
 
   # The document so far.
   def data : Any?
     d = @data
-    d && @delivered ? without_arrivals(d) : d
+    d && @marks ? without_marks(d) : d
   end
 
   # :nodoc: the document with the marks `deferred` reads. It is this assembler's own, not a copy.
@@ -81,7 +81,12 @@ pub class Assembler
       v = at(path)
       if items = e.items
         if v && (a = v.as_a?)
-          items.each { |x| a << copy(x); nil }
+          # Where Legacy sends an item twice, its index says which it is.
+          at = e.start || a.size
+          items.each do |x|
+            at < a.size ? (a[at] = merged(a[at], x)) : (a << copy(x))
+            at += 1
+          end
           return
         end
       elsif (d = e.data) && (from = d.as_h?)
@@ -118,7 +123,7 @@ pub class Assembler
     h = v ? v.as_h? : nil
     return if h.nil?
     h["__pending:" + label] = Any.new(waiting)
-    @delivered = true unless waiting
+    @marks = true
   end
 
   # A field may come again, in Legacy whole, so objects and lists merge member by member.
@@ -158,16 +163,16 @@ pub class Assembler
     end
   end
 
-  private def without_arrivals(v : Any) : Any
+  private def without_marks(v : Any) : Any
     if h = v.as_h?
       made = {} of String => Any
       h.each do |k, x|
-        made[k] = without_arrivals(x) unless k.starts_with?("__pending:") && x.as_bool? == false
+        made[k] = without_marks(x) unless k.starts_with?("__pending:")
         nil
       end
       Any.new(made)
     elsif a = v.as_a?
-      Any.new(a.map { |x| without_arrivals(x) })
+      Any.new(a.map { |x| without_marks(x) })
     else
       v
     end
@@ -181,6 +186,7 @@ pub class Client
   # Every state of one response, as it grows; false from the block stops it. A response that ends
   # while more was promised ends with a `BAD_RESPONSE` error.
   def each(request : Request, d : D.class, &block : Result(D) -> Bool) : Nil forall D
+    lift_uploads(request)
     all = Assembler.new
     open = false
     reading = true
@@ -209,11 +215,62 @@ pub class Client
   # A subscription: the block sees each event by itself, until the source ends, the block answers
   # false or `request.cancel` is cancelled.
   def subscribe(request : Request, d : D.class, &block : Result(D) -> Bool) : Nil forall D
+    lift_uploads(request)
     @service.call(request, BlockSink.new(->(p : Payload) {
       event = Assembler.new
       event.add(p)
       block.call(decode(D, event, p.has_next == true))
     }))
+  end
+
+  # The files in the variables go to `uploads`, where a transport and the engine look for them.
+  private def lift_uploads(request : Request) : Nil
+    lifted = {} of String => Any
+    request.variables.each do |name, v|
+      if made = lifted_upload(v, request.uploads)
+        lifted[name] = made
+      end
+      nil
+    end
+    lifted.each do |name, v|
+      request.variables[name] = v
+      nil
+    end
+  end
+
+  # *v* with each file replaced by its token; nil when it holds none.
+  private def lifted_upload(v : Any, uploads : Hash(String, UploadFile)) : Any?
+    if h = v.as_h?
+      if h.size == 1 && (mark = h["__upload"]?) && (file = mark.as_h?)
+        token = "gql-upload-#{uploads.size}"
+        uploads[token] = UploadFile.new(upload_text(file, "filename"), upload_text(file, "contentType"), upload_text(file, "content"))
+        return Any.new(token)
+      end
+      changed = {} of String => Any
+      h.each do |k, x|
+        if made = lifted_upload(x, uploads)
+          changed[k] = made
+        end
+        nil
+      end
+      return nil if changed.empty?
+      copy = {} of String => Any
+      h.each { |k, x| copy[k] = changed[k]? || x; nil }
+      Any.new(copy)
+    elsif a = v.as_a?
+      made = a.map { |x| lifted_upload(x, uploads) }
+      return nil if made.all? { |x| x.nil? }
+      items = [] of Any
+      made.each_with_index { |x, i| items << (x || a[i]); nil }
+      Any.new(items)
+    else
+      nil
+    end
+  end
+
+  private def upload_text(file : Hash(String, Any), key : String) : String
+    v = file[key]?
+    (v ? v.as_s? : nil) || ""
   end
 
   private def decode(d : D.class, all : Assembler, more : Bool) : Result(D) forall D
@@ -373,7 +430,7 @@ def take_failures(v : Any, path : Array(Any), into : Array(GraphQLError)) : Nil
       if (note = h.delete(k)) && (n = note.as_h?)
         below = (p = n["path"]?) ? p.as_a? : nil
         why = (w = n["why"]?) ? w.as_s? : nil
-        into << unreadable(why || "Unreadable.", path + (below || [] of Any), k[9, k.size - 9])
+        into << unreadable(why || "Unreadable.", path + (below || [] of Any), k[9, k.bytesize - 9])
       end
       nil
     end

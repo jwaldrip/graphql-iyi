@@ -66,9 +66,9 @@ end
 test "stubs of a schema whose names are reserved words give the schema back" do
   wanted = GraphqlIyi::Sdl.parse(read("fixtures/codegen/stubs/schema.graphql"))
   made = wanted.is_a?(Schema) ? GraphqlIyi::Sdl.print(wanted, sorted: true) : "did not parse"
-  # The three the stubs say they change: a default with no iyi literal, a list
-  # iyi cannot narrow, and a parameter after one with a default.
-  made = made.gsub("if: [String] = [\"a\"]", "if: [String]").gsub("litter: [Dog!]!", "litter: [Pet!]!").gsub("upper: Boolean)", "upper: Boolean = null)")
+  # The two the stubs say they change: a list iyi cannot narrow, and a parameter
+  # after one with a default. Names, defaults and directives come back as they were.
+  made = made.gsub("litter: [Dog!]!", "litter: [Pet!]!").gsub("upper: Boolean)", "upper: Boolean = null)")
   e = GraphqlIyi::Engine.build(query: Query.new, mutation: Mutation.new, subscription: Subscription.new)
   assert_eq made, GraphqlIyi::Sdl.print(e.schema, sorted: true)
   answer = GraphqlIyi::Testing.run(e, "{ group { id } }").json

@@ -173,7 +173,7 @@ pub class Decoder
       @open << id if items
     end
     if items || data
-      p.incremental << IncrementalEntry.new(id, [] of Any, data, items, errors, extensions)
+      p.incremental << IncrementalEntry.new(id, [] of Any, data, items, errors, extensions, streamed ? start : nil)
       p.completed << CompletedEntry.new(id) unless streamed
     else
       p.completed << CompletedEntry.new(id, errors)

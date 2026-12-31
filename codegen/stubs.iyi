@@ -7,8 +7,10 @@ module codegen/stubs
 import std/indexable
 import std/text
 import std/enumerable
-import ast::{TypeKind, Value, IntValue, FloatValue, StringValue, BooleanValue, NullValue, EnumValue, ListValue}
-import schema::{Schema, TypeDef, TypeRef, FieldDef, InputValueDef, builtin_scalar?, introspection_type?}
+import ast::{TypeKind, Value, IntValue, FloatValue, StringValue, BooleanValue, NullValue, EnumValue, ListValue, Directive}
+import schema::{Schema, TypeDef, TypeRef, FieldDef, InputValueDef, builtin_scalar?, builtin_directive?, introspection_type?}
+import language
+import sdl
 import wire::{GraphQLError}
 import execution::{Names}
 import codegen/names::{literal, camel, snake, pascal, type_name, unique, method_name, param_name}
@@ -26,10 +28,11 @@ class Param
   getter name : String # the argument's
   getter method : String
   getter type : String
-  getter value : String? # the default, as iyi
+  getter value : String?   # the default, as iyi
+  getter graphql : String? # the default, as GraphQL, where iyi has no literal for it
   getter arg : InputValueDef
 
-  def initialize(@name : String, @method : String, @type : String, @value : String?, @arg : InputValueDef)
+  def initialize(@name : String, @method : String, @type : String, @value : String?, @arg : InputValueDef, @graphql : String? = nil)
   end
 end
 
@@ -59,6 +62,7 @@ pub class Scaffold
     @constants = {} of String => Hash(String, String)
     @uses = {} of String => Bool
     @ghosts = {} of String => Bool
+    @definitions = nil.as(String?)
   end
 
   # The module's text; "" when `errors` is not empty.
@@ -77,6 +81,7 @@ pub class Scaffold
     interfaces.each { |t| interface_block(blocks, t); nil }
     ordered.each { |t| input_block(blocks, t) if t.kind == TypeKind::InputObject; nil }
     ordered.each { |t| union_block(blocks, t) if t.kind == TypeKind::Union; nil }
+    @definitions = definitions
     lost = unreachable(ordered)
     ordered.each { |t| object_block(blocks, t, t.name == @schema.query ? lost : [] of TypeDef) if t.kind == TypeKind::Object; nil }
     ordered.each do |t|
@@ -204,6 +209,43 @@ pub class Scaffold
   private def scalar?(name : String) : Bool
     t = @schema.type?(name)
     t ? t.kind == TypeKind::Scalar : false
+  end
+
+  # ---- directives ----
+
+  # Applied directives as SDL, as `directives:` takes them; nil when there are none.
+  private def applications(list : Array(Directive)) : String?
+    return nil if list.empty?
+    made = list.map do |d|
+      args = d.arguments.map { |a| a.name + ": " + Language.print_value(a.value) }
+      args.empty? ? "@" + d.name : "@" + d.name + "(" + args.join(", ") + ")"
+    end
+    made.join(" ")
+  end
+
+  # What the schema says beyond its types, for the query root's `sdl:`: directive
+  # definitions, and the schema's own description and directives.
+  private def definitions : String?
+    parts = [] of String
+    if @schema.description || !@schema.applied.empty?
+      text = ""
+      if said = @schema.description
+        text = Language.print_value(Sdl.string_value(said, false)) + " "
+      end
+      text += "schema"
+      if used = applications(@schema.applied)
+        text += " " + used
+      end
+      parts << text + " { query: #{@schema.query} }"
+    end
+    made = Schema.new("")
+    @schema.directives.values.each do |d|
+      made.add_directive(d) unless builtin_directive?(d.name)
+      nil
+    end
+    printed = Sdl.print(made)
+    parts << printed unless printed.empty?
+    parts.empty? ? nil : parts.join("\n")
   end
 
   private def written(ref : TypeRef) : String
@@ -345,14 +387,14 @@ pub class Scaffold
     mine = f.args.map do |a|
       name = param_name(a.name)
       if name.nil?
-        notes << "# gqlgen: no iyi parameter is read as the argument `#{a.name}` of `#{t.name}.#{f.name}`; the schema built from this file names it otherwise."
+        # `@[Arg(name:)]` names it; `ctx`, `info` and `page` are dsl's own.
         name = method_name(a.name)
+        name += "_" if name == "ctx" || name == "info" || name == "page"
       end
       name = unique(name, taken, "_")
       d = a.default
       value = d ? default_literal(d, a.type) : nil
-      notes << "# gqlgen: the default of `#{t.name}.#{f.name}(#{a.name}:)` cannot be an iyi literal." if d && value.nil?
-      Param.new(a.name, name, written(a.type), value, a)
+      Param.new(a.name, name, written(a.type), value, a, d && value.nil? ? Language.print_value(d) : nil)
     end
     made = [] of Param
     shared.each do |s|
@@ -360,19 +402,20 @@ pub class Scaffold
       next nil if own.nil?
       # A default only where the interface has one keeps the two orders one.
       value = s.value ? (own.value || s.value) : nil
-      made << Param.new(own.name, s.method, own.type, value, own.arg)
+      made << Param.new(own.name, s.method, own.type, value, own.arg, own.graphql)
       nil
     end
     rest = mine.reject { |p| made.any? { |x| x.name == p.name } }
     rest.each { |p| made << p if p.value.nil?; nil }
+    # A default written as GraphQL takes no iyi default, so it goes with those.
     rest.each { |p| made << p unless p.value.nil?; nil }
     # iyi wants a default on every parameter after one that has one.
     defaulted = false
     ordered = made.map do |p|
       defaulted = true unless p.value.nil?
       if defaulted && p.value.nil? && p.type.ends_with?("?")
-        notes << "# gqlgen: `#{t.name}.#{f.name}(#{p.name}:)` follows a parameter with a default, so iyi gives it one: `null`."
-        Param.new(p.name, p.method, p.type, "nil", p.arg)
+        notes << "# gqlgen: `#{t.name}.#{f.name}(#{p.name}:)` follows a parameter with a default, so iyi gives it one: `null`." if p.graphql.nil?
+        Param.new(p.name, p.method, p.type, "nil", p.arg, p.graphql)
       else
         p
       end
@@ -408,10 +451,13 @@ pub class Scaffold
 
   # ---- blocks ----
 
-  private def options(description : String?, deprecated : String? = nil) : Array(String)
+  private def options(description : String?, deprecated : String? = nil, directives : Array(Directive)? = nil) : Array(String)
     made = [] of String
     made << "description: " + literal(description) if description
     made << "deprecated: " + literal(deprecated) if deprecated
+    if directives && (used = applications(directives))
+      made << "directives: " + literal(used)
+    end
     made
   end
 
@@ -447,6 +493,17 @@ pub class Scaffold
     end
     values << "descriptions: {#{descriptions.join(", ")}}" unless descriptions.empty?
     values << "deprecated: {#{deprecated.join(", ")}}" unless deprecated.empty?
+    if used = applications(t.directives)
+      values << "directives: " + literal(used)
+    end
+    marked = [] of String
+    t.values.each do |v|
+      if used = applications(v.directives)
+        marked << "#{literal(constants[v.name])} => #{literal(used)}"
+      end
+      nil
+    end
+    values << "value_directives: {#{marked.join(", ")}}" unless marked.empty?
     lines = [] of String
     unless values.empty?
       use("Values")
@@ -464,7 +521,7 @@ pub class Scaffold
     use("GraphQLError")
     name = @names[t.name]
     head = renamed(t)
-    head.concat(options(t.description))
+    head.concat(options(t.description, nil, t.directives))
     if url = t.specified_by
       head << "specified_by: " + literal(url)
     end
@@ -482,7 +539,7 @@ pub class Scaffold
     lines = ["pub trait #{name} : #{supers.empty? ? "ObjectType" : supers.join(", ")}"]
     head = [] of String
     head << "name: " + literal(t.name) unless name == t.name
-    head.concat(options(t.description))
+    head.concat(options(t.description, nil, t.directives))
     head << "implements: [#{supers.join(", ")}]" unless supers.empty?
     lines << (head.empty? ? "  graphql_interface" : "  graphql_interface " + head.join(", "))
     shapes(t).values.each do |s|
@@ -507,14 +564,19 @@ pub class Scaffold
   private def annotation_of(s : Shape) : String
     head = [] of String
     head << "name: " + literal(s.field.name) unless camel(s.method) == s.field.name
-    head.concat(options(s.field.description, s.deprecated))
+    head.concat(options(s.field.description, s.deprecated, s.field.directives))
     head.empty? ? "@[Field]" : "@[Field(#{head.join(", ")})]"
   end
 
   private def parameters(s : Shape) : String
     return "" if s.params.empty?
     made = s.params.map do |p|
-      head = options(p.arg.description, p.arg.deprecated)
+      head = [] of String
+      head << "name: " + literal(p.name) unless camel(p.method) == p.name
+      if written_as = p.graphql
+        head << "default_value: " + literal(written_as)
+      end
+      head.concat(options(p.arg.description, p.arg.deprecated, p.arg.directives))
       note = head.empty? ? "" : "@[Arg(#{head.join(", ")})] "
       value = p.value
       "#{note}#{p.method} : #{p.type}#{value ? " = " + value : ""}"
@@ -526,7 +588,7 @@ pub class Scaffold
     name = @names[t.name]
     head = [] of String
     head << "name: " + literal(t.name) unless name == t.name
-    head.concat(options(t.description))
+    head.concat(options(t.description, nil, t.directives))
     head << "one_of: true" if t.one_of
     lines = ["pub class #{name}", head.empty? ? "  graphql_input" : "  graphql_input " + head.join(", ")]
     taken = {} of String => Bool
@@ -535,10 +597,12 @@ pub class Scaffold
       type = written(f.type)
       d = f.default
       value = d ? default_literal(d, f.type) : nil
-      lines << "  # gqlgen: the default of `#{t.name}.#{f.name}` cannot be an iyi literal." if d && value.nil?
       tail = [] of String
       tail << "name: " + literal(f.name) unless camel(method) == f.name
-      tail.concat(options(f.description, f.deprecated))
+      if d && value.nil?
+        tail << "default_value: " + literal(Language.print_value(d))
+      end
+      tail.concat(options(f.description, f.deprecated, f.directives))
       line = "  field #{method} : #{type}"
       line += " = " + value if value
       line += ", " + tail.join(", ") unless tail.empty?
@@ -554,7 +618,7 @@ pub class Scaffold
     name = @names[t.name]
     head = t.members.map { |m| @names[m] }
     head << "name: " + literal(t.name) unless name == t.name
-    head.concat(options(t.description))
+    head.concat(options(t.description, nil, t.directives))
     blocks << ["pub struct #{name}", "  graphql_union " + head.join(", "), "end"].join("\n")
     nil
   end
@@ -568,7 +632,12 @@ pub class Scaffold
     head = renamed(t)
     interfaces = t.interfaces.select { |n| @names.has_key?(n) }.map { |n| @names[n] }
     head << "implements: [#{interfaces.join(", ")}]" unless interfaces.empty?
-    head.concat(options(t.description))
+    head.concat(options(t.description, nil, t.directives))
+    if t.name == @schema.query
+      if said = @definitions
+        head << "sdl: " + literal(said)
+      end
+    end
     lines = ["pub class #{name}", head.empty? ? "  graphql_type" : "  graphql_type " + head.join(", ")]
     root = root?(t.name)
     stored = [] of Shape
@@ -582,7 +651,7 @@ pub class Scaffold
       comment(lines, s)
       tail = [] of String
       tail << "name: " + literal(s.field.name) unless camel(s.method) == s.field.name
-      tail.concat(options(s.field.description, s.deprecated))
+      tail.concat(options(s.field.description, s.deprecated, s.field.directives))
       line = "  field #{s.method} : #{written(s.type)}"
       line += ", " + tail.join(", ") unless tail.empty?
       lines << line
@@ -635,6 +704,13 @@ pub class Scaffold
       queue << r if r
       nil
     end
+    # A directive's argument types reach the schema through its definition alone,
+    # which the registry reads before it has them.
+    directive_types = {} of String => Bool
+    @schema.directives.values.each do |d|
+      d.args.each { |a| directive_types[a.type.name] = true; nil } unless builtin_directive?(d.name)
+      nil
+    end
     at = 0
     while at < queue.size
       name = queue[at]
@@ -654,6 +730,6 @@ pub class Scaffold
         end
       end
     end
-    ordered.reject { |t| seen.has_key?(t.name) || mapped?(t) || @ghosts.has_key?(t.name) }
+    ordered.reject { |t| (seen.has_key?(t.name) && !directive_types.has_key?(t.name)) || mapped?(t) || @ghosts.has_key?(t.name) }
   end
 end

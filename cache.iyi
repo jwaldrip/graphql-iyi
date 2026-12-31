@@ -4,7 +4,7 @@ import std/json::{Any}
 import std/text
 import ast::*
 import schema::{Schema}
-import wire::{Service, Shape, Sink, Request, Payload}
+import wire::{Service, Shape, Sink, Request, Payload, GraphQLError}
 
 # Cache hints: `directives: "@cacheControl(maxAge: 60, scope: PRIVATE)"` on fields
 # and types, turned into one HTTP `Cache-Control` value per query.
@@ -213,6 +213,10 @@ end
 impl Service for CacheHints(S) forall S
   def shape(request : Request) : Shape
     @inner.shape(request)
+  end
+
+  def refusals(request : Request) : Array(GraphQLError)
+    @inner.refusals(request)
   end
 
   def call(request : Request, sink : Sink) : Nil

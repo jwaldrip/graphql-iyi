@@ -13,7 +13,8 @@ import std/time::{Time}
 import std/uuid::{UUID}
 import std/list::{List}
 import language
-import ast::{TypeKind, Directive, Value, IntValue, FloatValue, StringValue, BooleanValue, NullValue, EnumValue, ListValue}
+import sdl
+import ast::{TypeKind, Directive, Value, IntValue, FloatValue, StringValue, BooleanValue, NullValue, EnumValue, ListValue, DirectiveDefinition, SchemaDefinition}
 import wire::{GraphQLError, Context, UploadFile}
 import schema::{Schema, TypeDef, TypeRef, FieldDef, InputValueDef, EnumValueDef, DirectiveDef, ScalarCheck}
 import execution::{Call, ObjectType, UnionType, ScalarType, Guarded, AddedField, Later, Source, ID, Names, Values}
@@ -22,7 +23,10 @@ import execution::{Call, ObjectType, UnionType, ScalarType, Guarded, AddedField,
 pub annotation Field
 end
 
-# On a resolver parameter: `@[Arg(description:, deprecated:, directives:)] role : Role`.
+# On a resolver parameter: `@[Arg(name:, default_value:, description:, deprecated:, directives:)]
+# role : Role`. `name:` is the argument's where no parameter name camelCases to it (`order_by`,
+# `URL`). `default_value:` is a default written as GraphQL, for what iyi has no literal of:
+# `default_value: "{first: 10}"`.
 pub annotation Arg
 end
 
@@ -374,11 +378,50 @@ pub class Registry
     true
   end
 
+  # A default written as GraphQL: `default_value: "[1, 2]"`.
+  def literal(source : String) : Value
+    v = Language.parse_value(source)
+    return raise("bad default value: " + source) if v.is_a?(Language::SyntaxError)
+    v
+  end
+
+  # What the schema needs beyond its types, as SDL: directive definitions, and a `schema`
+  # definition's description and directives. `graphql_type sdl:` on a root.
+  def define(source : String?) : Nil
+    return if source.nil?
+    document = Language.parse(source)
+    return raise("bad sdl: " + source) if document.is_a?(Language::SyntaxError)
+    document.definitions.each do |d|
+      case d
+      when DirectiveDefinition
+        if d.extension
+          Sdl.extend_directive(@schema, d)
+        else
+          @schema.add_directive(Sdl.directive_def(d))
+        end
+      when SchemaDefinition
+        d.directives.each do |x|
+          @schema.applied << x
+          nil
+        end
+        if text = d.description
+          @schema.description = text
+        end
+      else
+        raise "invalid GraphQL schema: `sdl:` takes directive definitions and a `schema` definition, and types come from iyi"
+      end
+      nil
+    end
+  end
+
   # Directives written as SDL: `directives: "@cacheControl(maxAge: 60)"`.
   def applied(source : String?) : Array(Directive)
     return [] of Directive if source.nil?
     r = Language.parse_directives(source)
     return raise("bad directives: " + source) unless r.is_a?(Array(Directive))
+    if own = r.find { |d| d.name == "deprecated" || d.name == "specifiedBy" || d.name == "oneOf" }
+      raise "invalid GraphQL schema: write `deprecated:`, `specified_by:` or `one_of:`, not `directives: \"@#{own.name}\"`, which introspection would not see"
+    end
     semantic_non_null if r.any? { |d| d.name == "semanticNonNull" }
     cache_control if r.any? { |d| d.name == "cacheControl" }
     r
@@ -498,12 +541,16 @@ pub class Registry
       n = {{ (a && a[:name]) || T.name.stringify.split("::").last }}
       if claim(n, {{ T.stringify }})
         if d = open(TypeKind::Enum, n, {{ a ? a[:description] : nil }})
+          {% if a && a[:directives] %}
+            d.directives = applied({{ a[:directives] }})
+          {% end %}
           {% for c in T.constants %}
             # An open enum's `Unknown` is the client's, not a value of the schema.
             {% unless a && a[:open] && c.stringify == "Unknown" %}
               d.values << EnumValueDef.new(Names.enum_value(T, {{ c.stringify }}),
                 {% if a && a[:descriptions] %} {{ a[:descriptions] }}[{{ c.stringify }}]? {% else %} nil {% end %},
-                {% if a && a[:deprecated] %} {{ a[:deprecated] }}[{{ c.stringify }}]? {% else %} nil {% end %})
+                {% if a && a[:deprecated] %} {{ a[:deprecated] }}[{{ c.stringify }}]? {% else %} nil {% end %},
+                {% if a && a[:value_directives] %} applied({{ a[:value_directives] }}[{{ c.stringify }}]?) {% else %} [] of Directive {% end %})
             {% end %}
           {% end %}
         end
@@ -558,6 +605,18 @@ pub class Registry
   def value(v : String) : Value
     x = [StringValue.new(v)] of Value
     x[0]
+  end
+
+  def value(v : ID) : Value
+    value(v.value)
+  end
+
+  def value(v : Time) : Value
+    value(Encode.from(v).as_s)
+  end
+
+  def value(v : UUID) : Value
+    value(v.to_s)
   end
 
   def value(v : T) : Value forall T
@@ -643,23 +702,26 @@ pub struct Check
   end
 end
 
-# A stored field: `field email : String?, description: "..."`.
-pub macro field(decl, description = nil, deprecated = nil, name = nil, complexity = nil, directives = nil)
+# A stored field: `field email : String?, description: "..."`. An input's default is the
+# declaration's value, or `default_value:` written as GraphQL where iyi has no literal for it.
+pub macro field(decl, description = nil, deprecated = nil, name = nil, complexity = nil, directives = nil, default_value = nil)
   @{{ decl.var }} : {{ decl.type }}{% unless decl.value.is_a?(Nop) %} = {{ decl.value }}{% end %}
 
-  @[::GraphqlIyi::Dsl::Field(description: {{ description }}, deprecated: {{ deprecated }}, name: {{ name }}, complexity: {{ complexity }}, directives: {{ directives }}, stored: true{% unless decl.value.is_a?(Nop) %}, default: {{ decl.value }}{% end %})]
+  @[::GraphqlIyi::Dsl::Field(description: {{ description }}, deprecated: {{ deprecated }}, name: {{ name }}, complexity: {{ complexity }}, directives: {{ directives }}, default_value: {{ default_value }}, stored: true{% unless decl.value.is_a?(Nop) %}, default: {{ decl.value }}{% end %})]
   def {{ decl.var }} : {{ decl.type }}
     @{{ decl.var }}
   end
 end
 
 # Makes the class a GraphQL object type. `directives:` is SDL text: "@key(fields: \"id\")".
-pub macro graphql_type(name = nil, implements = nil, description = nil, adds = nil, directives = nil)
-  ::GraphqlIyi::Dsl.graphql_object_for({{ @type.name.split("::").last.id }}, {{ name || @type.name.stringify.split("::").last }}, {{ implements }}, {{ description }}, {{ adds }}, {{ directives }})
+# `adds:` lists what no field reaches: `graphql_extend` types, and types only an interface
+# leads to. `sdl:` defines directives and the schema's description and directives.
+pub macro graphql_type(name = nil, implements = nil, description = nil, adds = nil, directives = nil, sdl = nil)
+  ::GraphqlIyi::Dsl.graphql_object_for({{ @type.name.split("::").last.id }}, {{ name || @type.name.stringify.split("::").last }}, {{ implements }}, {{ description }}, {{ adds }}, {{ directives }}, {{ sdl }})
 end
 
 # :nodoc: a macro called through its module sees that module as `@type`, so the names are arguments.
-pub macro graphql_object_for(type, name, implements = nil, description = nil, adds = nil, directives = nil)
+pub macro graphql_object_for(type, name, implements = nil, description = nil, adds = nil, directives = nil, sdl = nil)
   def self.gql_name : String
     {{ name }}
   end
@@ -679,7 +741,8 @@ pub macro graphql_object_for(type, name, implements = nil, description = nil, ad
         ::GraphqlIyi::Dsl::Check.output(\{{ m.return_type }}, { \{{ at }}: 0 })
           \{% end %}
           \{% for a in m.args %}\{% unless a.name == "ctx" || a.name == "info" || a.name == "page" || a.restriction.is_a?(Nop) %}
-        ::GraphqlIyi::Dsl::Check.input(\{{ a.restriction }}, { \{{ at + "(" + a.name.stringify.camelcase(lower: true) + ":)" }}: 0 })
+            \{% extra = a.annotation(::GraphqlIyi::Dsl::Arg) %}
+        ::GraphqlIyi::Dsl::Check.input(\{{ a.restriction }}, { \{{ at + "(" + ((extra && extra[:name]) || a.name.stringify.camelcase(lower: true)) + ":)" }}: 0 })
           \{% end %}\{% end %}
           \{% if m.args.any? { |a| a.name != "ctx" && a.name != "info" && a.name != "page" } %}
         gql_args_ = ::GraphqlIyi::Dsl::Coerce.args(call)
@@ -692,11 +755,14 @@ pub macro graphql_object_for(type, name, implements = nil, description = nil, ad
             \{% elsif a.name == "page" %}
         page_ = ::GraphqlIyi::Dsl::Page.from(call.args)
             \{% elsif a.default_value.is_a?(Nop) %}
-        \{{ a.name }}_ = ::GraphqlIyi::Dsl::Coerce.to(\{{ a.restriction }}, gql_args_[\{{ a.name.stringify.camelcase(lower: true) }}]?)
+              \{% extra = a.annotation(::GraphqlIyi::Dsl::Arg) %}
+        \{{ a.name }}_ = ::GraphqlIyi::Dsl::Coerce.to(\{{ a.restriction }}, gql_args_[\{{ (extra && extra[:name]) || a.name.stringify.camelcase(lower: true) }}]?)
             \{% else %}
+              \{% extra = a.annotation(::GraphqlIyi::Dsl::Arg) %}
+              \{% key = (extra && extra[:name]) || a.name.stringify.camelcase(lower: true) %}
         # Every field's branch shares this method, so each default has a name of its own.
         gql_default\{{ mi }}_\{{ a.name }}_ : \{{ a.restriction }} = \{{ a.default_value }}
-        \{{ a.name }}_ = gql_args_.has_key?(\{{ a.name.stringify.camelcase(lower: true) }}) ? ::GraphqlIyi::Dsl::Coerce.to(\{{ a.restriction }}, gql_args_[\{{ a.name.stringify.camelcase(lower: true) }}]?) : gql_default\{{ mi }}_\{{ a.name }}_
+        \{{ a.name }}_ = gql_args_.has_key?(\{{ key }}) ? ::GraphqlIyi::Dsl::Coerce.to(\{{ a.restriction }}, gql_args_[\{{ key }}]?) : gql_default\{{ mi }}_\{{ a.name }}_
             \{% end %}
             \{% if a.name != "info" %}
         if \{{ a.name }}_.is_a?(::Error)
@@ -717,6 +783,7 @@ pub macro graphql_object_for(type, name, implements = nil, description = nil, ad
     \{% for iv in @type.instance_vars %}\{% if iv.annotation(::GraphqlIyi::Dsl::Field) %}
       \{% raise "#{@type}.#{iv.name}: `@[Field]` on a getter marks the instance variable, not a method: write `field #{iv.name} : #{iv.type}`" %}
     \{% end %}\{% end %}
+    reg.define({{ sdl }})
     t = reg.open(::GraphqlIyi::Ast::TypeKind::Object, gql_name, {{ description }})
     return if t.nil?
     t.directives = reg.applied({{ directives }})
@@ -737,7 +804,11 @@ pub macro graphql_object_for(type, name, implements = nil, description = nil, ad
     \{% end %}
     {% if adds %}
       {% for a in adds %}
-        {{ a }}.gql_add(reg)
+        \{% if {{ a }}.class.has_method?("gql_add") %}
+          {{ a }}.gql_add(reg)
+        \{% else %}
+          reg.ref({{ a }})
+        \{% end %}
       {% end %}
     {% end %}
   end
@@ -783,7 +854,8 @@ pub macro graphql_fields
           \{% if a.restriction.is_a?(Nop) %}
             \{% raise "#{at.id}(#{a.name}:) has no type: write one, as in `#{a.name} : String`" %}
           \{% end %}
-        ::GraphqlIyi::Dsl::Check.input(\{{ a.restriction }}, { \{{ at + "(" + a.name.stringify.camelcase(lower: true) + ":)" }}: 0 })
+          \{% extra = a.annotation(::GraphqlIyi::Dsl::Arg) %}
+        ::GraphqlIyi::Dsl::Check.input(\{{ a.restriction }}, { \{{ at + "(" + ((extra && extra[:name]) || a.name.stringify.camelcase(lower: true)) + ":)" }}: 0 })
         \{% end %}\{% end %}
         args = [] of ::GraphqlIyi::Schema::InputValueDef
         \{% for a in m.args %}\{% if a.name == "page" %}
@@ -793,7 +865,7 @@ pub macro graphql_fields
           args << ::GraphqlIyi::Schema::InputValueDef.new("before", reg.ref(::String).nullable)
         \{% elsif a.name != "ctx" && a.name != "info" %}
           \{% extra = a.annotation(::GraphqlIyi::Dsl::Arg) %}
-          args << ::GraphqlIyi::Schema::InputValueDef.new(\{{ a.name.stringify.camelcase(lower: true) }}, reg.ref(\{{ a.restriction }})\{% unless a.default_value.is_a?(Nop) %}, reg.value(\{{ a.default_value }})\{% end %}\{% if extra %}, description: \{{ extra[:description] }}, deprecated: \{{ extra[:deprecated] }}, directives: reg.applied(\{{ extra[:directives] }})\{% end %})
+          args << ::GraphqlIyi::Schema::InputValueDef.new(\{{ (extra && extra[:name]) || a.name.stringify.camelcase(lower: true) }}, reg.ref(\{{ a.restriction }})\{% if extra && extra[:default_value] %}, reg.literal(\{{ extra[:default_value] }})\{% elsif !a.default_value.is_a?(Nop) %}, reg.value(\{{ a.default_value }})\{% end %}\{% if extra %}, description: \{{ extra[:description] }}, deprecated: \{{ extra[:deprecated] }}, directives: reg.applied(\{{ extra[:directives] }})\{% end %})
         \{% end %}\{% end %}
         t.fields << ::GraphqlIyi::Schema::FieldDef.new(\{{ ann[:name] || m.name.stringify.camelcase(lower: true) }}, reg.ref(\{{ m.return_type }}), args, \{{ ann[:description] }}, \{{ ann[:deprecated] }}, complexity: \{{ ann[:complexity] }}, directives: reg.applied(\{{ ann[:directives] }}))
       \{% end %}
@@ -802,13 +874,14 @@ pub macro graphql_fields
 end
 
 # Makes the trait a GraphQL interface. The trait needs the supertrait `ObjectType`.
-pub macro graphql_interface(name = nil, description = nil, implements = nil)
+pub macro graphql_interface(name = nil, description = nil, implements = nil, directives = nil, adds = nil)
   def self.gql_name : String
     {{ name || @type.name.stringify.split("::").last }}
   end
   def self.gql_describe(reg : ::GraphqlIyi::Dsl::Registry) : Nil
     t = reg.open(::GraphqlIyi::Ast::TypeKind::Interface, gql_name, {{ description }})
     return if t.nil?
+    t.directives = reg.applied({{ directives }})
     {% if implements %}
       {% for i in implements %}
         \{% unless {{ i }}.class.has_method?("gql_describe") %}
@@ -822,12 +895,21 @@ pub macro graphql_interface(name = nil, description = nil, implements = nil)
       {% end %}
     {% end %}
     gql_fields(reg, t)
+    {% if adds %}
+      {% for a in adds %}
+        \{% if {{ a }}.class.has_method?("gql_add") %}
+          {{ a }}.gql_add(reg)
+        \{% else %}
+          reg.ref({{ a }})
+        \{% end %}
+      {% end %}
+    {% end %}
   end
   ::GraphqlIyi::Dsl.graphql_fields
 end
 
 # Makes the struct a GraphQL union of object types: `graphql_union User, Post`.
-pub macro graphql_union(*members, name = nil, description = nil)
+pub macro graphql_union(*members, name = nil, description = nil, directives = nil)
   getter value : {{ members.join(" | ").id }}
   def initialize(@value : {{ members.join(" | ").id }})
   end
@@ -842,6 +924,7 @@ pub macro graphql_union(*members, name = nil, description = nil)
   def self.gql_describe(reg : ::GraphqlIyi::Dsl::Registry) : Nil
     t = reg.open(::GraphqlIyi::Ast::TypeKind::Union, gql_name, {{ description }})
     return if t.nil?
+    t.directives = reg.applied({{ directives }})
     {% for m in members %}
       \{% unless {{ m }}.class.has_method?("gql_describe") && {{ m }} <= ::GraphqlIyi::Execution::ObjectType %}
         \{% raise "union #{@type}: member `{{ m }}` is not an object type: add `graphql_type` to it" %}
@@ -897,7 +980,7 @@ pub macro graphql_values_for(type, name)
 end
 
 # Makes the class an input object; `one_of: true` takes exactly one of its fields.
-pub macro graphql_input(name = nil, description = nil, one_of = false)
+pub macro graphql_input(name = nil, description = nil, one_of = false, directives = nil)
   ::GraphqlIyi::Dsl.graphql_values_for({{ @type.name.split("::").last.id }}, {{ name || @type.name.stringify.split("::").last }})
   def self.gql_describe(reg : ::GraphqlIyi::Dsl::Registry) : Nil
     \{% for iv in @type.instance_vars %}\{% if iv.annotation(::GraphqlIyi::Dsl::Field) %}
@@ -906,6 +989,7 @@ pub macro graphql_input(name = nil, description = nil, one_of = false)
     t = reg.open(::GraphqlIyi::Ast::TypeKind::InputObject, gql_name, {{ description }})
     return if t.nil?
     t.one_of = {{ one_of }}
+    t.directives = reg.applied({{ directives }})
     \{% for m in @type.methods %}\{% if ann = m.annotation(::GraphqlIyi::Dsl::Field) %}
       \{% at = @type.name.stringify.split("::").last + "." + m.name.stringify %}
       {% if one_of %}
@@ -915,13 +999,13 @@ pub macro graphql_input(name = nil, description = nil, one_of = false)
         \{% end %}
       {% end %}
       ::GraphqlIyi::Dsl::Check.input(\{{ m.return_type }}, { \{{ at }}: 0 })
-      t.input_fields << ::GraphqlIyi::Schema::InputValueDef.new(\{{ ann[:name] || m.name.stringify.camelcase(lower: true) }}, reg.ref(\{{ m.return_type }})\{% if ann.named_args.keys.any? { |k| k.stringify == "default" } %}, reg.value(\{{ ann[:default] }})\{% end %}, description: \{{ ann[:description] }}, deprecated: \{{ ann[:deprecated] }}, directives: reg.applied(\{{ ann[:directives] }}))
+      t.input_fields << ::GraphqlIyi::Schema::InputValueDef.new(\{{ ann[:name] || m.name.stringify.camelcase(lower: true) }}, reg.ref(\{{ m.return_type }})\{% if ann[:default_value] %}, reg.literal(\{{ ann[:default_value] }})\{% elsif ann.named_args.keys.any? { |k| k.stringify == "default" } %}, reg.value(\{{ ann[:default] }})\{% end %}, description: \{{ ann[:description] }}, deprecated: \{{ ann[:deprecated] }}, directives: reg.applied(\{{ ann[:directives] }}))
     \{% end %}\{% end %}
   end
 end
 
 # The type writes `def self.parse(v : Any) : T | GraphQLError` and `def serialize : Any | GraphQLError`.
-pub macro graphql_scalar(name = nil, description = nil, specified_by = nil)
+pub macro graphql_scalar(name = nil, description = nil, specified_by = nil, directives = nil)
   def self.gql_name : String
     {{ name || @type.name.stringify.split("::").last }}
   end
@@ -937,6 +1021,7 @@ pub macro graphql_scalar(name = nil, description = nil, specified_by = nil)
     t = reg.open(::GraphqlIyi::Ast::TypeKind::Scalar, gql_name, {{ description }})
     return if t.nil?
     t.specified_by = {{ specified_by }}
+    t.directives = reg.applied({{ directives }})
     t.check = ->(v : ::Std::Json::Any) {
       r = parse(v)
       r.is_a?(::GraphqlIyi::Wire::GraphQLError) ? r : v
@@ -981,9 +1066,11 @@ pub struct Encode
     Any.new(v.to_s)
   end
 
-  # The multipart transport carries the file; its place in the variables is null.
+  # Marks where the file goes; `Client` moves it to `Request#uploads` before the request goes
+  # out, and leaves a token in its place. No GraphQL field may be named `__upload`.
   def self.from(v : UploadFile) : Any
-    Any.new(nil)
+    file = {"filename" => Any.new(v.filename), "contentType" => Any.new(v.content_type), "content" => Any.new(v.content)}
+    Any.new({"__upload" => Any.new(file)})
   end
 
   def self.from(v : List(T)) : Any forall T

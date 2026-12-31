@@ -241,5 +241,8 @@ test "a nested defer is marked on an object the same payload delivers" do
   second = Payload.new(nil, false, [] of GraphQLError, true)
   second.incremental << entry("0", [] of Any, Any.new({"o" => Any.new({} of String => Any)}), nil)
   second.pending << PendingEntry.new("1", [Any.new("o")], "inner")
-  assert_eq %({"__pending:outer":true,"o":{"__pending:inner":true}}), document(fold([first, second]))
+  a = fold([first, second])
+  assert_eq %({"__pending:outer":true,"o":{"__pending:inner":true}}), (m = a.marked) ? m.to_json : "nil"
+  # The marks are the assembler's own: no reader of the data sees them.
+  assert_eq %({"o":{}}), document(a)
 end

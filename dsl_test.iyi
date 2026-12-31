@@ -39,7 +39,7 @@ class Stamp
 end
 
 class Query
-  graphql_type directives: "@key(fields: \"hi\")", description: "The root"
+  graphql_type directives: "@key(fields: \"hi\")", description: "The root", sdl: "directive @key(fields: String!) on OBJECT  directive @spy on ARGUMENT_DEFINITION  directive @note on INPUT_FIELD_DEFINITION"
 
   field stamps : Int64 = 9223372036854775807_i64
 

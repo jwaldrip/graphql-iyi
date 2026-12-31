@@ -29,7 +29,8 @@ pub struct GlobalID
     text = Base64.decode?(id.value)
     at = text.is_a?(String) ? text.index(":") : nil
     return GraphQLError.new("Not a global ID.", "BAD_USER_INPUT") if !text.is_a?(String) || at.nil? || at == 0
-    GlobalID.new(text[0, at], text[at + 1, text.size - at - 1])
+    # `index` and `[]` count bytes, so a key that is not ASCII is taken whole.
+    GlobalID.new(text[0, at], text[at + 1, text.bytesize - at - 1])
   end
 
   def to_id : ID

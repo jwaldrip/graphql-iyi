@@ -24,18 +24,6 @@
     },
     {
       "kind": "SCALAR",
-      "name": "Float",
-      "description": null,
-      "specifiedByURL": null,
-      "isOneOf": null,
-      "fields": null,
-      "inputFields": null,
-      "interfaces": null,
-      "enumValues": null,
-      "possibleTypes": null
-    },
-    {
-      "kind": "SCALAR",
       "name": "String",
       "description": null,
       "specifiedByURL": null,
