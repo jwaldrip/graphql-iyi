@@ -1,0 +1,87 @@
+name: Pages
+
+# The website in site/, published to https://jwaldrip.github.io/graphql-iyi/ from
+# main. Pull requests build it, which also checks every code sample in it and in
+# README.md against the file the sample names.
+on:
+  pull_request:
+  push:
+    branches: [main, slice/site]
+
+concurrency:
+  group: pages-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+  # The stoop action attests the proof store it saves.
+  id-token: write
+
+env:
+  IYI_VERSION: 0.22.0
+  NODE_VERSION: 24.24.0
+
+jobs:
+  # What the quoted programs print is what site/recordings says.
+  recordings:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: jwaldrip/stoop@v0
+        with:
+          scope: recordings
+          identity-env: IYI_VERSION
+      # Not wrapped: it installs the toolchain, which a skip would skip.
+      - name: Install iyi
+        shell: bash
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/iyilang/iyi/master/install.sh | IYI_PREFIX="$HOME/.iyi" sh
+          echo "$HOME/.iyi/bin" >> "$GITHUB_PATH"
+      # --allow-network: the script is both ends of every connection it opens.
+      - shell: stoop sh --allow-network {0}
+        run: |
+          site/samples/record.sh "$RUNNER_TEMP/recordings"
+          diff -r site/recordings "$RUNNER_TEMP/recordings"
+
+  build:
+    if: github.ref != 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: jwaldrip/stoop@v0
+        with:
+          scope: site
+          identity-env: NODE_VERSION
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - shell: stoop sh {0}
+        run: node site/build.mjs
+
+  deploy:
+    if: github.ref == 'refs/heads/main'
+    needs: recordings
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      # Not wrapped: a skip would leave nothing to publish.
+      - run: node site/build.mjs
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site/_site
+      - id: deployment
+        uses: actions/deploy-pages@v4
