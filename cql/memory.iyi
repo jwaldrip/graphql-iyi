@@ -70,13 +70,14 @@ private def compared(c : Compare, row : Record, table : Table) : Bool?
 end
 
 # -1, 0 or 1; nil when either is null or the two do not compare. Text orders by
-# code point. An `ID` of digits orders as its number, as an integer key does.
+# code point. `ID`s that are integers come before the others and order by value,
+# as an integer key does. Two texts are equal only when they are the same text,
+# so the order is total: a keyset page neither repeats nor drops a row.
 pub def order(a : Datum, b : Datum, kind : Kind) : Int32?
   case a
   when String
     return nil unless b.is_a?(String)
-    return numbers(a, b) if kind == Kind::Identifier && digits?(a) && digits?(b)
-    a == b ? 0 : (a < b ? -1 : 1)
+    kind == Kind::Identifier ? ids(a, b) : texts(a, b)
   when Int64
     case b
     when Int64   then a == b ? 0 : (a < b ? -1 : 1)
@@ -96,19 +97,51 @@ pub def order(a : Datum, b : Datum, kind : Kind) : Int32?
   end
 end
 
-private def digits?(s : String) : Bool
-  return false if s.empty?
+private def texts(a : String, b : String) : Int32
+  a == b ? 0 : (a < b ? -1 : 1)
+end
+
+# Integers before other text, by value; the text breaks a tie ("1" and "01").
+private def ids(a : String, b : String) : Int32
+  x = integer?(a)
+  return x ? -1 : 1 unless x == integer?(b)
+  if x
+    r = numbers(a, b)
+    return r unless r == 0
+  end
+  texts(a, b)
+end
+
+# Digits, or a `-` and digits.
+private def integer?(s : String) : Bool
+  sign = s.starts_with?("-") ? 1 : 0
+  return false if s.size == sign
+  i = 0
   s.each_char do |c|
-    return false unless c >= '0' && c <= '9'
+    return false unless i < sign || (c >= '0' && c <= '9')
+    i += 1
   end
   true
 end
 
+# Two integers of any length, by value.
 private def numbers(a : String, b : String) : Int32
-  x = a.to_i64?
-  y = b.to_i64?
-  return x == y ? 0 : (x < y ? -1 : 1) if x && y
-  a.size == b.size ? (a == b ? 0 : (a < b ? -1 : 1)) : (a.size < b.size ? -1 : 1)
+  m = magnitude(a)
+  n = magnitude(b)
+  below = a.starts_with?("-") && !m.empty?
+  return below ? -1 : 1 unless below == (b.starts_with?("-") && !n.empty?)
+  r = m.size == n.size ? texts(m, n) : (m.size < n.size ? -1 : 1)
+  below ? -r : r
+end
+
+# The digits without the sign and leading zeros: empty for zero.
+private def magnitude(s : String) : String
+  skip = 0
+  s.each_char do |c|
+    break unless c == '-' || c == '0'
+    skip += 1
+  end
+  s[skip, s.size - skip]
 end
 
 # Rows ordered by *keys*, equal ones as they came.

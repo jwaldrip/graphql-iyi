@@ -9,10 +9,11 @@ import execution::{ID}
 import wire::{GraphQLError}
 import relay::{Connection}
 import cql::{graphql_table, graphql_row, custom_filter, Filter, unchecked, fetch, Store}
-import cql/tree::{compare, negate, raw, Datum, Op, SqlWriter, Record}
+import cql/tree::{compare, negate, raw, any_of, Where, Datum, Op, SqlWriter, Record}
 import cql/model::{OrderKey, Kind, json}
+import cql/memory::{order}
 import cql/sql::{Dialect, Postgres, MySQL, SQLite, Sql, Statement}
-import cql/query::{Plan, Paged, Aggregate, cursor}
+import cql/query::{Plan, Paged, Aggregate, cursor, read_cursor}
 
 enum State
   Open
@@ -272,8 +273,8 @@ test "batching, counting and aggregating" do
   p = unchecked(Item).restrict("id", datums("1", "2"))
   assert_eq text_of(p.statement(Postgres.new, also: ["owner_id"])), %(select "id", "display""name", "price", "count", "big", "live", "state", "at", "owner_id" from "shop"."items" where "id" in ($1, $2) order by "id" asc)
   assert_eq text_of(p.count(Postgres.new)), %(select count(*) from "shop"."items" where "id" in ($1, $2))
-  assert_eq text_of(p.count(Postgres.new, by: "owner_id")), %(select "owner_id", count(*) from "shop"."items" where "id" in ($1, $2) group by "owner_id")
-  assert_eq text_of(p.aggregate(Postgres.new, Aggregate::Sum, "price", by: "owner_id")), %(select "owner_id", sum("price") from "shop"."items" where "id" in ($1, $2) group by "owner_id")
+  assert_eq text_of(p.count(Postgres.new, by_column: "owner_id")), %(select "owner_id", count(*) from "shop"."items" where "id" in ($1, $2) group by "owner_id")
+  assert_eq text_of(p.aggregate(Postgres.new, Aggregate::Sum, "price", by_column: "owner_id")), %(select "owner_id", sum("price") from "shop"."items" where "id" in ($1, $2) group by "owner_id")
   assert_eq text_of(unchecked(Item).aggregate(Postgres.new, Aggregate::Max, "at")), %(select max("at") from "shop"."items")
   assert_eq text_of(p.aggregate(Postgres.new, Aggregate::Sum, "label")), "refused: `label` cannot be aggregated that way."
   assert_eq text_of(p.aggregate(Postgres.new, Aggregate::Sum, "nope")), "refused: `nope` cannot be aggregated that way."
@@ -343,12 +344,15 @@ test "a page is a keyset statement, one row longer than asked" do
   assert_eq text_of(page.statement(Postgres.new)), HEAD + %( order by "id" asc limit 3)
   rows = [item(1_i64, "a", 1_i64), item(2_i64, "b", 2_i64), item(3_i64, "c", 3_i64)]
   c = page.connection(rows)
+  raise c.text if c.is_a?(GraphQLError)
   assert_eq c.edges.size, 2
   assert c.page_info.has_next_page
   assert !c.page_info.has_previous_page
   after = c.page_info.end_cursor
   raise "no cursor" unless after
-  assert_eq after, cursor(page.plan.order, rows[1])
+  at = cursor(page.plan.order, rows[1])
+  raise at.text if at.is_a?(GraphQLError)
+  assert_eq after, at
   following = paged(2, after, nil, nil).statement(Postgres.new)
   assert_eq text_of(following), HEAD + %( where "id" > $1 order by "id" asc limit 3)
   assert_eq args_of(following), datums("2")
@@ -356,6 +360,7 @@ test "a page is a keyset statement, one row longer than asked" do
   assert_eq text_of(back.statement(Postgres.new)), HEAD + %( where "id" < $1 order by "id" desc limit 3)
   assert_eq text_of(back.count(Postgres.new)), %(select count(*) from "shop"."items")
   one = back.connection([item(1_i64, "a", 1_i64)])
+  raise one.text if one.is_a?(GraphQLError)
   assert_eq one.edges.size, 1
   assert !one.page_info.has_previous_page
   assert one.page_info.has_next_page
@@ -386,4 +391,98 @@ test "a forged cursor is refused or bound as a value" do
   assert_eq answer(forged), HEAD + %( where "id" > $1 order by "id" asc limit 2)
   p = paged(1, forged, nil, nil)
   assert_eq args_of(p.statement(Postgres.new)), datums("1' or '1'='1")
+end
+
+IDS = ["-10", "-2", "0", "00", "01", "1", "2", "10", "100000000000000000000", "-", "1-", "1x", "2x", "a"]
+
+# Integers first, by value, then other text by code point; "00" and "01" differ
+# from "0" and "1" only in their text.
+test "IDs have one total order" do
+  i = 0
+  while i < IDS.size
+    j = 0
+    while j < IDS.size
+      a : Datum = IDS[i]
+      b : Datum = IDS[j]
+      wanted = i == j ? 0 : (i < j ? -1 : 1)
+      assert_eq order(a, b, Kind::Identifier), wanted
+      j += 1
+    end
+    i += 1
+  end
+end
+
+def keyed_item(id : String, label : Datum) : Item
+  values = stored(1_i64, label, 1_i64)
+  values[0] = id
+  r = Item.gql_record(values)
+  raise r.text if r.is_a?(GraphQLError)
+  r
+end
+
+# Every id of *items*, one row a page.
+def walked(items : Array(Item)) : Array(String)
+  seen = [] of String
+  after : String? = nil
+  turns = 0
+  while turns < 100
+    turns += 1
+    page = paged(1, after, nil, nil)
+    c = page.connection(page.apply(items))
+    raise c.text if c.is_a?(GraphQLError)
+    c.edges.each { |e| seen << e.node.id.value; nil }
+    break unless c.page_info.has_next_page
+    after = c.page_info.end_cursor
+  end
+  seen
+end
+
+test "keyset pages in memory neither drop nor repeat an id" do
+  shuffled = ["1x", "10", "a", "1", "-2", "2", "100000000000000000000", "01", "-", "2x", "0", "-10", "1-", "00"]
+  items = shuffled.map { |id| keyed_item(id, "a") }
+  assert_eq walked(items), IDS
+end
+
+test "grouping by a field needs the viewer to read it" do
+  p = unchecked(Item)
+  seen = Plan.new(p.table, p.where, p.order, Access.only("id", "label"))
+  [seen.count(Postgres.new, by: "price"), seen.aggregate(Postgres.new, Aggregate::Count, "id", by: "price")].each do |r|
+    assert r.is_a?(GraphQLError) && r.code == "FORBIDDEN"
+    nil
+  end
+  assert_eq text_of(seen.count(Postgres.new, by: "label")), %(select "display""name", count(*) from "shop"."items" group by "display""name")
+  assert_eq text_of(seen.aggregate(Postgres.new, Aggregate::Count, "id", by: "label")), %(select "display""name", count("id") from "shop"."items" group by "display""name")
+  # a column is no field: only `by_column` takes one, and only code gives it
+  assert_eq text_of(p.count(Postgres.new, by: "owner_id")), "refused: `owner_id` cannot be grouped by."
+  assert_eq text_of(seen.count(Postgres.new, by_column: "owner_id")), %(select "owner_id", count(*) from "shop"."items" group by "owner_id")
+  assert_eq text_of(seen.aggregate(Postgres.new, Aggregate::Count, "id", by_column: "owner_id")), %(select "owner_id", count("id") from "shop"."items" group by "owner_id")
+end
+
+test "restrict gives a condition built with compare its column" do
+  one = unchecked(Item).restrict(compare("label", Op::Eq, "a"))
+  assert_eq text_of(one.statement(Postgres.new)), HEAD + %( where "display""name" = $1 order by "id" asc)
+  either = [compare("label", Op::Eq, "a"), negate(compare("count", Op::Gt, 3_i64))] of Where
+  both = one.restrict(any_of(either))
+  assert_eq text_of(both.statement(Postgres.new)), HEAD + %( where ("display""name" = $1 and ("display""name" = $2 or not ("count" > $3))) order by "id" asc)
+  assert_eq both.apply([keyed_item("1", "a"), keyed_item("2", "b")]).map { |i| i.id.value }, ["1"]
+end
+
+def labelled(label : String)
+  keys = [OrderKey.new("label", "display\"name", Kind::Words, true, false, false), OrderKey.new("id", "id", Kind::Identifier, false, false, false)]
+  p = unchecked(Item)
+  page = Plan.new(p.table, p.where, keys, p.access).page(Page.new(1, nil, nil, nil))
+  raise page.text if page.is_a?(GraphQLError)
+  page.connection([keyed_item("1", label)])
+end
+
+test "no cursor is issued that would not be read" do
+  fits = labelled("a" * 5000)
+  raise fits.text if fits.is_a?(GraphQLError)
+  c = fits.page_info.end_cursor
+  raise "no cursor" unless c
+  keys = [OrderKey.new("label", "display\"name", Kind::Words, true, false, false), OrderKey.new("id", "id", Kind::Identifier, false, false, false)]
+  read = read_cursor(c, keys)
+  assert read.is_a?(Array(Datum))
+  long = labelled("a" * 9000)
+  assert long.is_a?(GraphQLError) && long.text == "Cannot page this list: a value it is ordered by is too long for a cursor."
 end
