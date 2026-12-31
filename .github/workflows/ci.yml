@@ -97,7 +97,7 @@ jobs:
           echo "$HOME/.iyi/bin" >> "$GITHUB_PATH"
       - name: Docs build
         shell: stoop sh {0}
-        run: iyi doc . > /dev/null
+        run: iyi doc --json . > /dev/null
       - name: Each module imports alone
         shell: stoop sh {0}
         run: |
