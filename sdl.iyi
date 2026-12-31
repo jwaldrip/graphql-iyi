@@ -826,6 +826,56 @@ def bad_name(name : String) : GraphQLError?
   start ? nil : invalid("Names must start with [_a-zA-Z] but #{shown(Any.new(name))} does not.")
 end
 
+# An interface on the way down, and how many of those it implements are done.
+class Step
+  getter type : TypeDef
+  getter above : Array(String)
+  property done : Int32
+
+  def initialize(@type : TypeDef)
+    @above = @type.interfaces.sorted
+    @done = 0
+  end
+end
+
+# *types* with each after those of them it implements, by name where that does not
+# say, and what the type rules say of the first that leads back to itself. No call
+# per level: a schema may chain any number of them.
+pub def interface_order(types : Array(TypeDef)) : Tuple(Array(TypeDef), GraphQLError?)
+  known = {} of String => TypeDef
+  types.each { |t| known[t.name] = t; nil }
+  made = [] of TypeDef
+  # False while a type is on the way down, true once it is in `made`.
+  placed = {} of String => Bool
+  circle = nil.as(GraphQLError?)
+  known.keys.sorted.each do |start|
+    next nil if placed.has_key?(start)
+    placed[start] = false
+    path = [Step.new(known[start])]
+    while !path.empty?
+      step = path[path.size - 1]
+      if step.done == step.above.size
+        path.pop
+        placed[step.type.name] = true
+        made << step.type
+      else
+        name = step.above[step.done]
+        step.done += 1
+        found = known[name]?
+        if found && !placed.has_key?(name)
+          placed[name] = false
+          path << Step.new(found)
+        elsif found && placed[name]? == false && circle.nil?
+          what = name == step.type.name ? "itself" : name
+          circle = invalid("Type #{step.type.name} cannot implement #{what} because it would create a circular reference.")
+        end
+      end
+    end
+    nil
+  end
+  {made, circle}
+end
+
 # Reads one introspection result, stopping at the first thing wrong with it.
 class Introspected
   # A type reference deeper than this is refused: graphql-js asks for at most 100.
@@ -897,7 +947,8 @@ class Introspected
       made.types[t.name] = t unless made.types.has_key?(t.name)
       nil
     end
-    made
+    circle = interface_order(made.types.values.select { |t| t.kind.interface? })[1]
+    circle ? circle : made
   end
 
   private def incomplete_type(t : Any) : GraphQLError

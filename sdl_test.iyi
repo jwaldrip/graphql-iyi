@@ -394,6 +394,23 @@ test "introspection with a name that is no Name is refused" do
   assert_eq "Expected name to be a non-empty string.", misnamed("SomeUnion", "")
 end
 
+# The introspection of *source* with `A` made to implement *name* too.
+def circled(source : String, name : String) : Any
+  data = introspected(built(source))
+  data["__schema"]["types"].as_a.each do |t|
+    t["interfaces"].as_a << JSON.parse(%({"kind":"INTERFACE","name":"#{name}"})) if t["name"].as_s == "A"
+    nil
+  end
+  data
+end
+
+test "introspection with interfaces that implement one another is refused" do
+  two = "interface A { x: Int } interface B implements A { x: Int } type Query { a: B }"
+  assert_eq "Type B cannot implement A because it would create a circular reference.", refusal(circled(two, "B"))
+  one = "interface A { x: Int } type Query { a: A }"
+  assert_eq "Type A cannot implement itself because it would create a circular reference.", refusal(circled(one, "A"))
+end
+
 test "incomplete introspection is refused, as graphql-js does" do
   refused(JSON.parse("null"), "Invalid or incomplete introspection result. Ensure that you are passing \"data\" property of introspection response and no \"errors\" was returned alongside: null.")
   refused(JSON.parse("{}"), "Invalid or incomplete introspection result. Ensure that you are passing \"data\" property")

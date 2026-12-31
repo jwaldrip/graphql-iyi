@@ -256,6 +256,19 @@ test "gqlgen sdl --incremental declares @defer and @stream" do
   assert !read("fixtures/codegen/schema.graphql").includes?("directive @defer(")
 end
 
+def stubs_of(source : String) : String
+  schema = GraphqlIyi::Sdl.parse(source)
+  return "did not parse" unless schema.is_a?(Schema)
+  made = GraphqlIyi::Codegen.server(schema, Config.new("g"))
+  made.is_a?(Array(GraphQLError)) ? made.map { |e| e.text }.join("\n") : "written"
+end
+
+# `server` takes a schema no one has checked, so it looks for itself.
+test "stubs of interfaces that implement one another are refused" do
+  assert_eq "Type B cannot implement A because it would create a circular reference.", stubs_of("interface A implements B { x: Int } interface B implements A { x: Int } type Query { a: A }")
+  assert_eq "Type A cannot implement itself because it would create a circular reference.", stubs_of("interface A implements A { x: Int } type Query { a: A }")
+end
+
 test "a schema is read from introspection JSON and from a server's URL" do
   wanted = read("fixtures/codegen/schema.graphql")
   json = temp("introspection.json")
