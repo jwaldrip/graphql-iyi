@@ -158,7 +158,7 @@ end
 {"data":{"films":{"totalCount":3,"nodes":[{"title":"Arrival","year":2016},{"title":"Contact","year":1997}]}}}
 ```
 
-`list` and `connection` answer from an array. `plan` answers the same query as SQL with bound arguments, for Postgres, MySQL or SQLite, and a package with a driver runs it through the `Store` trait.
+`list` and `connection` answer from an array. `plan` answers the same query as SQL with bound arguments, for Postgres, MySQL or SQLite. [graphql-cql-iyi](https://jwaldrip.github.io/graphql-cql-iyi/) runs it on each of them, and adds relationships and aggregates that load in batches. A package of your own can implement the `Store` trait instead.
 
 ## Send a query as its hash
 

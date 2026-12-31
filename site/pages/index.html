@@ -219,8 +219,8 @@ then: Contact (SciFi) by Ada, "Contact, again"; Arrival (SciFi) by Ada, "Arrival
       <li>The typed client has no normalized cache.</li>
       <li>Resolvers in one operation overlap their waiting, not their CPU work.</li>
       <li>A panic in a plain resolver loses that whole operation.</li>
-      <li>There are no database drivers here. Filters write SQL for a package that has one.</li>
-      <li>Status codes follow the graphql-http audit, so 422 and 294 are never sent.</li>
+      <li>There are no database drivers here. They are in <a href="https://github.com/jwaldrip/graphql-cql-iyi">graphql-cql-iyi</a>.</li>
+      <li>HTTP statuses are the September 2026 ones: 422 for a query that does not validate, 294 for data with errors beside it. Older tools may expect 200 or 400.</li>
     </ul>
     <p><a href="docs/limits.html">All of the limits</a>, and <a href="{{github}}/blob/main/CONFORMANCE.md">the specification item by item</a>, each with the test that exercises it.</p>
   </div>

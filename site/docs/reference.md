@@ -21,7 +21,7 @@
 | `graphql/cache` | `CacheHints`: `@cacheControl` hints become a `Cache-Control` header |
 | `graphql/sdl` | `Sdl.print`, `Sdl.parse`, `Sdl.build`, `Sdl.from_introspection` |
 | `graphql/validation/limits` | `Limits` |
-| `graphql/cql` | `graphql_table`, `custom_filter`, `Filter`, `Order`, `list`, `connection`, `plan` |
+| `graphql/cql` | `graphql_table`, `custom_filter`, `Filter`, `Order`, `list`, `connection`, `plan`. [graphql-cql-iyi](https://jwaldrip.github.io/graphql-cql-iyi/) is its database half |
 | `graphql/codegen` | `Codegen.run_cli` |
 
 ## Macros

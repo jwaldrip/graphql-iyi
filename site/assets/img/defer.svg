@@ -2,9 +2,6 @@
 <style>
 .k{font:15px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;fill:#150a04}
 .v{font:700 24px ui-sans-serif,-apple-system,"Segoe UI",Helvetica,Arial,sans-serif;fill:#150a04}
-@media (prefers-reduced-motion:no-preference){.two{animation:two 6s step-end infinite}.three{animation:three 6s step-end infinite}}
-@keyframes two{0%{opacity:0}18%{opacity:1}}
-@keyframes three{0%{opacity:0}42%{opacity:1}}
 </style>
 <defs>
 <linearGradient id="n" x1="0" y1="0" x2=".5" y2="1"><stop stop-color="#f68445"/><stop offset=".6" stop-color="#e75f27"/><stop offset="1" stop-color="#cf4310"/></linearGradient>

@@ -112,9 +112,9 @@ curl -s localhost:4000/graphql -H 'content-type: application/json' \
 - **HTTP, WebSocket and server-sent events**, a server and a client side of each, behind one trait you can [implement yourself](https://jwaldrip.github.io/graphql-iyi/docs/transports.html#one-of-your-own).
 - **Loaders, field access by viewer, subscriptions, uploads, persisted and trusted queries, and limits** on depth and cost that are on by default.
 - **`gqlgen`**: typed clients, server stubs and manifests from a schema.
-- **Filters and orderings** from a type's stored fields, in memory or as SQL.
+- **Filters and orderings** from a type's stored fields, in memory or as SQL. [graphql-cql-iyi](https://github.com/jwaldrip/graphql-cql-iyi) runs them on Postgres, MySQL and SQLite.
 
-CI runs Apollo Client, urql, Relay, graphql-ws and graphql-sse, and the graphql-http server audit, against a server built from this library. [Which versions, and what is checked](https://jwaldrip.github.io/graphql-iyi/docs/transports.html#clients-that-run-against-it).
+CI runs Apollo Client, urql, Relay, graphql-ws and graphql-sse, and the graphql-http server audit, against a server built from this library. Four of the audit's checks ask for the older statuses, and are expected to fail. [Which versions, and what is checked](https://jwaldrip.github.io/graphql-iyi/docs/transports.html#clients-that-run-against-it).
 
 ## What it does not do
 
@@ -122,8 +122,8 @@ CI runs Apollo Client, urql, Relay, graphql-ws and graphql-sse, and the graphql-
 - The typed client has no normalized cache.
 - Resolvers in one operation overlap their waiting, not their CPU work.
 - A panic in a plain resolver loses that whole operation.
-- There are no database drivers here. The SQL that filters write is for a package that has one.
-- Status codes follow the graphql-http audit, so 422 and 294 are never sent.
+- There are no database drivers here. They are in [graphql-cql-iyi](https://github.com/jwaldrip/graphql-cql-iyi).
+- HTTP statuses are those of GraphQL over HTTP, September 2026: 422 for a query that does not validate, 294 for data with errors beside it. Tools written before that edition may expect 200 or 400.
 - Types that refer to each other share a file, or use `graphql_extend`, because iyi's imports form a DAG.
 
 [All of the limits](https://jwaldrip.github.io/graphql-iyi/docs/limits.html).

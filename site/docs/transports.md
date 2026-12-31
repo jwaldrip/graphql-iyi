@@ -19,6 +19,22 @@ One server can answer on all of them:
 
 A subscription over HTTP is Apollo's multipart protocol or an event stream. A mutation or a subscription by GET is refused.
 
+## Statuses
+
+They follow section 5.4 of GraphQL over HTTP, September 2026, and do not depend on the media type.
+
+| Status | When |
+|---|---|
+| 200 | There is data and no error |
+| 294 | There is data with errors beside it |
+| 400 | The body is not JSON, or the document does not parse |
+| 403 | The request was refused as `UNAUTHENTICATED` or `FORBIDDEN` |
+| 405, 406, 413, 415 | The method, `Accept`, size or type of the request is wrong |
+| 422 | The JSON is not a GraphQL request, or it fails validation, operation selection or variable coercion |
+| 500 | The server failed |
+
+A multipart answer or an event stream has sent 200 before anything runs. A single event stream connection refuses on the POST with these statuses, and accepts with 202.
+
 ## Deferred parts
 
 | `Accept` | What is sent |
@@ -49,7 +65,7 @@ CI starts a server built from this library and drives it with released packages.
 | Relay | {{npm:relay-runtime}} | The [network layer on this site](relay-and-apollo.md) and its compiler |
 | graphql-ws | {{npm:graphql-ws}} | Queries, mutations, `connection_init` payloads, subscriptions |
 | graphql-sse | {{npm:graphql-sse}} | Both connection modes |
-| graphql-http | {{npm:graphql-http}} | Its server audit: every MUST and SHOULD |
+| graphql-http | {{npm:graphql-http}} | Its server audit: every MUST and SHOULD but four that ask for older [statuses](#statuses) |
 
 ## One of your own
 
