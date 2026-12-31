@@ -213,8 +213,9 @@ test "a GET runs no mutation, and only JSON may be posted" do
     assert status_of("GET", url + "/events?query=mutation%7Bshout(word%3A%22a%22)%7D").starts_with?("405 ")
     assert whole(url, body_of("mutation { shout(word: \"a\") }")).includes?(%({"data":{"shout":"a!"}}))
     assert status_of("POST", url, {"Content-Type" => "text/plain"}, body_of("{ hello }")).starts_with?("415 ")
-    assert status_of("POST", url, post_headers, "[1]").starts_with?("400 ")
-    assert status_of("GET", url + "/?query=%7Bhello%7D&variables=nope").starts_with?("400 ")
+    assert status_of("POST", url, post_headers, "{\"query\":").starts_with?("400 ")
+    assert status_of("POST", url, post_headers, "[1]").starts_with?("422 ")
+    assert status_of("GET", url + "/?query=%7Bhello%7D&variables=nope").starts_with?("422 ")
     assert status_of("PUT", url).starts_with?("405 ")
   end
 end

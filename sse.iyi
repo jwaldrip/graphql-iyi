@@ -13,6 +13,7 @@ import wire::{Service, Sink, Request, Payload, Context, GraphQLError, Incrementa
 import encoding::{Encoder}
 import ws::{request_of, payload_of, contained, Incoming, Inbox}
 import language
+import http/status
 import ast::{OperationDefinition}
 
 # graphql-sse, distinct connections: the request's own response is the event stream. `POST` a
@@ -86,8 +87,15 @@ def stream_headers : Hash(String, String)
 end
 
 def refused(status : Int32, message : String, code : String = "BAD_REQUEST", headers : Hash(String, String) = {} of String => String) : Response
-  headers["Content-Type"] = "application/json; charset=utf-8"
-  Response.new(status, Payload.new(errors: [GraphQLError.new(message, code)]).to_any.to_json, headers)
+  turned_away(status, [GraphQLError.new(message, code)], headers)
+end
+
+# A refusal is never a 2xx, so it goes out as the GraphQL response type (section
+# 5.1 of GraphQL over HTTP).
+def turned_away(status : Int32, errors : Array(GraphQLError), headers : Hash(String, String) = {} of String => String) : Response
+  headers["Content-Type"] = "application/graphql-response+json; charset=utf-8"
+  headers["Allow"] = "POST" if status == 405
+  Response.new(status, Payload.new(errors: errors).to_any.to_json, headers)
 end
 
 # The Legacy shape of @defer and @stream for a reader that asks for it, else V2.
@@ -106,16 +114,24 @@ def json_object(text : String) : Hash(String, Any)?
   parsed ? parsed.as_h? : nil
 end
 
+# The object a request's body holds. Text that is not JSON is 400; JSON that is
+# not a request is 422.
+def body_object(text : String) : Hash(String, Any) | Response
+  parsed = JSON.parse?(text)
+  return refused(400, "The body must be JSON.") if parsed.nil?
+  parsed.as_h? || refused(422, "The body must be a JSON object.")
+end
+
 # The request a `GET` or `POST` describes, or the response that refuses it.
 def incoming(request : ::Std::Http::Request) : Request | Response
   case request.method
   when "GET" then from_query(request)
   when "POST"
     return refused(415, "The content type must be application/json.") unless json_body?(request)
-    h = json_object(request.body)
-    return refused(400, "The body must be a JSON object.") unless h
+    h = body_object(request.body)
+    return h if h.is_a?(Response)
     r = request_of(h)
-    r.is_a?(GraphQLError) ? refused(400, r.text) : r
+    r.is_a?(GraphQLError) ? refused(422, r.text) : r
   else
     refused(405, "Only GET and POST are served.", "METHOD_NOT_ALLOWED", {"Allow" => "GET, POST"})
   end
@@ -125,7 +141,7 @@ def from_query(request : ::Std::Http::Request) : Request | Response
   h = query_object(request.form)
   return h if h.is_a?(Response)
   r = request_of(h)
-  return refused(400, r.text) if r.is_a?(GraphQLError)
+  return refused(422, r.text) if r.is_a?(GraphQLError)
   # Queries only: a `GET` needs no preflight.
   r.read_only = true
   r
@@ -145,12 +161,12 @@ def query_object(form : Params) : Hash(String, Any) | Response
   end
   if (variables = form["variables"]?) && !variables.empty?
     parsed = JSON.parse?(variables)
-    return refused(400, "\"variables\" must be an object.") unless parsed
+    return refused(422, "\"variables\" must be an object.") unless parsed
     h["variables"] = parsed
   end
   if (extensions = form["extensions"]?) && !extensions.empty?
     parsed = JSON.parse?(extensions)
-    return refused(400, "\"extensions\" must be an object.") unless parsed
+    return refused(422, "\"extensions\" must be an object.") unless parsed
     h["extensions"] = parsed
   end
   h
@@ -509,23 +525,18 @@ pub class Streams
       h = made
     else
       return refused(415, "The content type must be application/json.") unless json_body?(request)
-      parsed = json_object(request.body)
-      return refused(400, "The body must be a JSON object.") unless parsed
+      parsed = body_object(request.body)
+      return parsed if parsed.is_a?(Response)
       h = parsed
     end
     extensions = (x = h["extensions"]?) ? x.as_h? : nil
     id = extensions && (i = extensions["operationId"]?) ? i.as_s? : nil
     return refused(400, "Operation ID is missing.") if id.nil? || id.empty?
     checked = request_of(h)
-    return refused(400, checked.text) if checked.is_a?(GraphQLError)
+    return refused(422, checked.text) if checked.is_a?(GraphQLError)
     checked.read_only = get
     problems = service.refusals(checked)
-    unless problems.empty?
-      status = problems[0].code == "METHOD_NOT_ALLOWED" ? 405 : 400
-      headers = {"Content-Type" => "application/json; charset=utf-8"}
-      headers["Allow"] = "POST" if status == 405
-      return Response.new(status, Payload.new(errors: problems).to_any.to_json, headers)
-    end
+    return turned_away(::GraphqlIyi::Http::Status.refused(problems, false), problems) unless problems.empty?
     body = get ? Any.new(h).to_json : request.body
     job = Job.new(id, 0, false, request.method, request.path, request.query, headers_text(request.headers), body, request.remote_address)
     most = @max_operations
