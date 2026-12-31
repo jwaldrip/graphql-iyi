@@ -243,7 +243,7 @@ else
   port = (Program.args.size > 1 ? Program.args[1].to_i? : nil) || 4000
   service = PersistedQueries(typeof(engine)).new(engine)
   streams = GraphqlIyi::Sse::Streams.new(heartbeat_ms: HEARTBEAT_MS)
-  Server.serve(IyiSocket.listen("127.0.0.1", port)) do |request|
+  Server.serve(IyiSocket.listen("127.0.0.1", port), stream_bodies: true) do |request|
     case request.path
     when "/graphql" then GraphqlIyi::Http.answer(service, request, OPTIONS) { |r| AppCtx.from(r) }
     when "/ws"      then GraphqlIyi::Ws.upgrade(service, request) { |r, init| AppCtx.init(init) }
