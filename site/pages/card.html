@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="robots" content="noindex">
+<title>The share card, 1200 by 630</title>
+<link rel="stylesheet" href="assets/site.css">
+<style>
+  /* The landing page's figure pressed to the card's height, with the headline where the class was. */
+  body { width: 1200px; height: 630px; overflow: hidden; position: relative; background: linear-gradient(90deg, var(--paper) var(--seam), var(--pink) var(--seam)); }
+  .join { --squeeze: .6; }
+  .join svg { height: 630px; }
+  .join .from, .join figcaption { display: none; }
+  .join .to { padding-top: calc(84px * var(--squeeze)) !important; }
+  .join .to .l { height: calc(46px * var(--squeeze)); line-height: calc(46px * var(--squeeze)); }
+  .join .to code { font-size: 17.5px; }
+  h1 { position: absolute; left: 52px; top: 44px; font-size: 146px; font-weight: 950; line-height: .93; letter-spacing: -.045em; }
+  .name { position: absolute; left: calc(var(--seam) + 28px); bottom: 46px; font-size: 42px; gap: 18px; }
+  .name svg { width: 72px; }
+  .name circle:last-of-type { stroke: #fff; }
+</style>
+</head>
+<body>
+{{join}}
+<h1>Your<br>classes<br>are the<br>schema.</h1>
+<div class="name">{{mark}}graphql-iyi</div>
+</body>
+</html>
