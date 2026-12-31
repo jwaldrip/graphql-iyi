@@ -807,6 +807,25 @@ def list_member(holder : Hash(String, Any), key : String) : Array(Any)?
   v ? v.as_a? : nil
 end
 
+# What graphql-js `assertName` says of a name that is not `[_a-zA-Z][_a-zA-Z0-9]*`.
+# A name read from introspection is written into SDL and iyi source as it stands,
+# so nothing else is let in. Free text is escaped where it is written.
+def bad_name(name : String) : GraphQLError?
+  return invalid("Expected name to be a non-empty string.") if name.empty?
+  first = true
+  start = true
+  rest = true
+  name.each_char do |c|
+    letter = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+    digit = c >= '0' && c <= '9'
+    start = letter if first
+    rest = false unless letter || digit
+    first = false
+  end
+  return invalid("Names must only contain [_a-zA-Z0-9] but #{shown(Any.new(name))} does not.") unless rest
+  start ? nil : invalid("Names must start with [_a-zA-Z] but #{shown(Any.new(name))} does not.")
+end
+
 # Reads one introspection result, stopping at the first thing wrong with it.
 class Introspected
   # A type reference deeper than this is refused: graphql-js asks for at most 100.
@@ -833,6 +852,8 @@ class Introspected
       name = h ? text_member(h, "name") : nil
       kind = h ? text_member(h, "kind") : nil
       return incomplete_type(t) if h.nil? || name.nil? || kind.nil?
+      bad = bad_name(name)
+      return bad if bad
       type_kind = kind_of(kind)
       return incomplete_type(t) if type_kind.nil?
       @kinds[name] = kind
@@ -919,6 +940,8 @@ class Introspected
         x = v.as_h?
         name = x ? text_member(x, "name") : nil
         return incomplete("enumValues", h) if x.nil? || name.nil?
+        bad = bad_name(name)
+        return bad if bad
         t.values << EnumValueDef.new(name, text_member(x, "description"), text_member(x, "deprecationReason"))
         nil
       end
@@ -1000,6 +1023,8 @@ class Introspected
     h = v.as_h?
     name = h ? text_member(h, "name") : nil
     return invalid("Introspection result missing field: #{shown(v)}.") if h.nil? || name.nil?
+    bad = bad_name(name)
+    return bad if bad
     of = h["type"]?
     type = type_ref(of || Any.new(nil), 0)
     return type if type.is_a?(GraphQLError)
@@ -1028,6 +1053,8 @@ class Introspected
     h = v.as_h?
     name = h ? text_member(h, "name") : nil
     return invalid("Introspection result missing input value: #{shown(v)}.") if h.nil? || name.nil?
+    bad = bad_name(name)
+    return bad if bad
     of = h["type"]?
     type = type_ref(of || Any.new(nil), 0)
     return type if type.is_a?(GraphQLError)
@@ -1051,6 +1078,8 @@ class Introspected
     h = v.as_h?
     name = h ? text_member(h, "name") : nil
     return invalid("Introspection result missing directive: #{shown(v)}.") if h.nil? || name.nil?
+    bad = bad_name(name)
+    return bad if bad
     args = inputs(h, "directive args")
     return args if args.is_a?(GraphQLError)
     list = list_member(h, "locations")
@@ -1059,6 +1088,8 @@ class Introspected
     list.each do |l|
       s = l.as_s?
       return incomplete("directive locations", h) if s.nil?
+      bad = bad_name(s)
+      return bad if bad
       locations << s
       nil
     end

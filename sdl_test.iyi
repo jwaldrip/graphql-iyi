@@ -375,6 +375,25 @@ def refused(data : Any, start : String) : Nil
   assert_eq start, text.starts_with?(start) ? start : text
 end
 
+# The refusal of the introspection of `DUMMY` with every *from* named *to*.
+def misnamed(from : String, to : String) : String
+  text = introspected(built(DUMMY)).to_json
+  refusal(JSON.parse(text.gsub("\"" + from + "\"", Any.new(to).to_json)))
+end
+
+# A name goes into SDL and iyi source as it stands, so none gets past import.
+test "introspection with a name that is no Name is refused" do
+  only = "Names must only contain [_a-zA-Z0-9] but "
+  assert_eq only + "\"SomeEnum\\n  puts 1\" does not.", misnamed("SomeEnum", "SomeEnum\n  puts 1")
+  assert_eq only + "\"float; exit\" does not.", misnamed("float", "float; exit")
+  assert_eq only + "\"bar : Int32 = 1, x\" does not.", misnamed("bar", "bar : Int32 = 1, x")
+  assert_eq only + "\"FOO\\nend\" does not.", misnamed("FOO", "FOO\nend")
+  assert_eq only + "\"a b\" does not.", misnamed("SomeDirective", "a b")
+  assert_eq only + "\"QUERY | X\" does not.", misnamed("QUERY", "QUERY | X")
+  assert_eq "Names must start with [_a-zA-Z] but \"1foo\" does not.", misnamed("foo", "1foo")
+  assert_eq "Expected name to be a non-empty string.", misnamed("SomeUnion", "")
+end
+
 test "incomplete introspection is refused, as graphql-js does" do
   refused(JSON.parse("null"), "Invalid or incomplete introspection result. Ensure that you are passing \"data\" property of introspection response and no \"errors\" was returned alongside: null.")
   refused(JSON.parse("{}"), "Invalid or incomplete introspection result. Ensure that you are passing \"data\" property")
