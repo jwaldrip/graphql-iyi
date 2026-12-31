@@ -23,6 +23,7 @@ env:
   # Also named in each stoop step's identity-env: iyi is installed outside the
   # checkout, where stoop does not look, so a new version must change the key.
   IYI_VERSION: 0.22.0
+  NODE_VERSION: 24.24.0
   STOOP_FULL: ${{ github.event_name == 'schedule' && '1' || '0' }}
 
 jobs:
@@ -125,6 +126,43 @@ jobs:
           got=$(curl -s --retry 60 --retry-delay 1 --retry-connrefused localhost:4000/graphql -H 'content-type: application/json' -d '{"query":"{ hello(name: \"ada\") }"}')
           echo "$got"
           test "$got" = '{"data":{"hello":"hello, ada"}}'
+
+  # Real GraphQL clients, and graphql-http's server audit, against a server built
+  # from this library. npm stays inside interop/.
+  interop:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: jwaldrip/stoop@v0
+        with:
+          scope: interop
+          identity-env: |
+            IYI_VERSION
+            NODE_VERSION
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: interop/package-lock.json
+      # Not wrapped: they install what a skip would skip.
+      - name: Install iyi
+        shell: bash
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/iyilang/iyi/master/install.sh | IYI_PREFIX="$HOME/.iyi" sh
+          echo "$HOME/.iyi/bin" >> "$GITHUB_PATH"
+      - name: Install the clients
+        working-directory: interop
+        run: npm ci --no-audit --no-fund
+      # --allow-network: the server and the clients talk over loopback.
+      - name: Clients and audit
+        working-directory: interop
+        shell: stoop sh --allow-network {0}
+        run: |
+          iyi build server.iyi -o "$RUNNER_TEMP/server"
+          "$RUNNER_TEMP/server" sdl > schema.graphql
+          npx --no-install relay-compiler
+          node run.mjs "$RUNNER_TEMP/server"
 
   # Each probes/bad program must fail to build with the message in its .err.
   compile-errors:

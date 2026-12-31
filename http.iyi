@@ -94,12 +94,14 @@ def route(service : Service, request : ::Std::Http::Request, options : HTTPOptio
   return refusal(plain, 406, "None of the accepted content types can carry this response.", "BAD_REQUEST") unless reply
 
   case reply
-  when Reply::V2, Reply::Mixed
+  when Reply::V2
     r.incremental = Incremental::V2
-    incremental(service, r, reply == Reply::V2 ? "; incrementalSpec=v0.2" : "")
-  when Reply::Legacy
+    incremental(service, r, "; incrementalSpec=v0.2")
+  when Reply::Legacy, Reply::Mixed
+    # A client that reads v0.2 says so. One that names no format, as urql does,
+    # predates it: urql 6.0.4 reads a v0.2 `@stream` into the wrong object.
     r.incremental = Incremental::Legacy
-    incremental(service, r, "; deferSpec=20220824")
+    incremental(service, r, reply == Reply::Legacy ? "; deferSpec=20220824" : "")
   when Reply::Apollo
     events(service, r, options.heartbeat_ms)
   when Reply::Sse

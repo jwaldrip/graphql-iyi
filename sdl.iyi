@@ -551,19 +551,21 @@ end
 # directives the schema defines kept. In definition order, or by name when
 # *sorted*. Built-in scalars, built-in directives and introspection types are
 # left out. Parsing the text and printing it again gives the same text.
-pub def print(schema : Schema, sorted : Bool = false) : String
-  Printer.new(schema, sorted).text
+# *incremental* also declares `@defer` and `@stream`, for a tool that knows
+# only the directives the text declares, as relay-compiler does.
+pub def print(schema : Schema, sorted : Bool = false, incremental : Bool = false) : String
+  Printer.new(schema, sorted, incremental).text
 end
 
 class Printer
-  def initialize(@schema : Schema, @sorted : Bool)
+  def initialize(@schema : Schema, @sorted : Bool, @incremental : Bool)
   end
 
   def text : String
     parts = [schema_definition]
     names = [] of String
     @schema.directives.keys.each do |n|
-      names << n unless builtin_directive?(n)
+      names << n if !builtin_directive?(n) || (@incremental && (n == "defer" || n == "stream"))
       nil
     end
     order(names).each do |n|

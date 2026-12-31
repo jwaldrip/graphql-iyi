@@ -1,0 +1,254 @@
+# The server every client in this directory drives.
+#
+#   iyi run server.iyi -- serve 4000   # /graphql, /ws and /sse on 127.0.0.1
+#   iyi run server.iyi -- sdl          # the schema, for Relay's compiler
+import std/http
+import std/http::{Server, Response}
+import std/socket::{IyiSocket}
+import std/text
+import std/tuple
+import std/json::{Any}
+import graphql/dsl::*
+import graphql/execution::{ObjectType, ID, Later, Call, Source}
+import graphql/wire::{Context, GraphQLError, UploadFile}
+import graphql/relay::{Node, GlobalID, Connection, node_field, client_mutation_id}
+import graphql/pubsub::{PubSub}
+import graphql/documents::{PersistedQueries}
+import graphql/http/options::{HTTPOptions}
+import graphql/engine
+import graphql/http
+import graphql/sdl
+import graphql/sse
+import graphql/ws
+
+# How often a quiet stream is written to, which is how a client that left is found.
+HEARTBEAT_MS = 200
+
+class AppCtx
+  getter viewer : String?
+
+  def initialize(@viewer : String?)
+  end
+
+  # The caller's name is the `Authorization` header of a request.
+  def self.from(r : ::Std::Http::Request) : AppCtx
+    AppCtx.new(r.header("Authorization"))
+  end
+
+  # And the `token` of `connection_init`'s payload on a socket.
+  def self.init(payload : Any?) : AppCtx
+    fields = payload ? payload.as_h? : nil
+    token = fields ? fields["token"]? : nil
+    AppCtx.new(token ? token.as_s? : nil)
+  end
+end
+
+impl Context for AppCtx
+end
+
+# A tuple: a constant the server reaches from several threads must be `Share`.
+TITLES = {"Alpha", "Beta", "Gamma", "Delta", "Epsilon"}
+
+class Post
+  graphql_type implements: [Node]
+  field title : String
+
+  def initialize(@key : String, @title : String)
+  end
+
+  def self.find(key : String, ctx : AppCtx) : Post?
+    index = key.to_i?
+    return nil unless index && index >= 1 && index <= TITLES.size
+    Post.new(key, TITLES[index - 1])
+  end
+
+  def self.all : Array(Post)
+    posts = [] of Post
+    TITLES.each do |title|
+      posts << Post.new((posts.size + 1).to_s, title)
+      nil
+    end
+    posts
+  end
+
+  # Slow enough that `@defer` sends it in a later payload.
+  @[Field]
+  def summary(info : Call) : Later(String)
+    title = @title
+    info.async do
+      sleep(100)
+      "About #{title}"
+    end
+  end
+end
+
+impl Node for Post
+  @[Field]
+  def id : ID
+    GlobalID.new("Post", @key).to_id
+  end
+end
+
+struct PostAdded
+  graphql_type
+  field title : String
+
+  def initialize(@title : String)
+  end
+end
+
+class AddPostInput
+  graphql_input
+  client_mutation_id
+  field title : String
+  field topic : String = "posts"
+end
+
+class AddPostPayload
+  graphql_type
+  client_mutation_id
+  field post : Post
+
+  def initialize(@client_mutation_id : String?, @post : Post)
+  end
+end
+
+struct Upload
+  graphql_type "UploadedFile"
+  field filename : String
+  field content_type : String
+  field size : Int32
+  field text : String
+
+  def initialize(file : UploadFile)
+    @filename = file.filename
+    @content_type = file.content_type
+    @size = file.content.bytesize
+    @text = file.content
+  end
+end
+
+class Query
+  graphql_type
+  node_field AppCtx, Post
+
+  def initialize(@bus : PubSub(PostAdded))
+  end
+
+  @[Field]
+  def hello(name : String = "world") : String
+    "hello, " + name
+  end
+
+  @[Field]
+  def viewer(ctx : AppCtx) : String?
+    ctx.viewer
+  end
+
+  @[Field]
+  def posts(page : Page) : Connection(Post)
+    Connection(Post).of(Post.all, page)
+  end
+
+  @[Field]
+  def recent : Array(Post)
+    Post.all
+  end
+
+  @[Field]
+  def slow(info : Call) : Later(String)
+    info.async do
+      sleep(100)
+      "slow done"
+    end
+  end
+
+  # Nullable, so the error leaves the rest of `data` in place.
+  @[Field]
+  def maybe_fail : String | GraphQLError | Nil
+    GraphQLError.new("That field failed.", "BROKEN")
+  end
+
+  # Not nullable, so the error takes `data` with it.
+  @[Field]
+  def fail : String | GraphQLError
+    GraphQLError.new("That field failed.", "BROKEN")
+  end
+
+  # How many subscriptions are listening to *topic* now.
+  @[Field]
+  def listeners(topic : String = "posts") : Int32
+    @bus.subscribers(topic)
+  end
+end
+
+class Mutation
+  graphql_type
+
+  def initialize(@bus : PubSub(PostAdded))
+  end
+
+  @[Field]
+  def add_post(input : AddPostInput) : AddPostPayload
+    @bus.publish(input.topic, PostAdded.new(input.title))
+    AddPostPayload.new(input.client_mutation_id, Post.new("6", input.title))
+  end
+
+  @[Field]
+  def upload(file : UploadFile) : Upload
+    Upload.new(file)
+  end
+
+  @[Field]
+  def upload_many(files : Array(UploadFile)) : Array(Upload)
+    files.map { |file| Upload.new(file) }
+  end
+end
+
+class Subscription
+  graphql_type
+
+  def initialize(@bus : PubSub(PostAdded))
+  end
+
+  # *from* down to zero, then the end.
+  @[Field]
+  def countdown(from : Int32 = 3) : Source(Int32)
+    numbers = Channel(Int32).new(from + 1)
+    left = from
+    while left >= 0
+      numbers.send(left)
+      left -= 1
+    end
+    numbers.close
+    Source(Int32).new(numbers) { }
+  end
+
+  @[Field]
+  def post_added(topic : String = "posts") : Source(PostAdded)
+    @bus.subscribe(topic)
+  end
+end
+
+OPTIONS = HTTPOptions.new(max_uploads: 5, max_batch: 10, heartbeat_ms: HEARTBEAT_MS)
+
+bus = PubSub(PostAdded).new
+engine = GraphqlIyi::Engine.build(query: Query.new(bus), mutation: Mutation.new(bus), subscription: Subscription.new(bus))
+
+mode = Program.args.empty? ? "serve" : Program.args[0]
+if mode == "sdl"
+  # relay-compiler refuses `@defer` and `@stream` unless the schema declares them.
+  puts GraphqlIyi::Sdl.print(engine.schema, incremental: true)
+else
+  port = (Program.args.size > 1 ? Program.args[1].to_i? : nil) || 4000
+  service = PersistedQueries(typeof(engine)).new(engine)
+  streams = GraphqlIyi::Sse::Streams.new(heartbeat_ms: HEARTBEAT_MS)
+  Server.serve(IyiSocket.listen("127.0.0.1", port)) do |request|
+    case request.path
+    when "/graphql" then GraphqlIyi::Http.answer(service, request, OPTIONS) { |r| AppCtx.from(r) }
+    when "/ws"      then GraphqlIyi::Ws.upgrade(service, request) { |r, init| AppCtx.init(init) }
+    when "/sse"     then streams.answer(service, request) { |r| AppCtx.from(r) }
+    else                 Response.new(404, "")
+    end
+  end
+end

@@ -7,8 +7,11 @@ The server implements both incremental delivery formats in use and picks one fro
 |---|---|
 | `multipart/mixed;incrementalSpec=v0.2` | V2, as graphql-js 17 writes it |
 | `multipart/mixed;deferSpec=20220824` | Legacy, as Apollo Router writes it |
+| `multipart/mixed` alone | Legacy: urql sends this |
 
-The code on this page has not been run against Relay or Apollo Client.
+CI runs the Apollo Client 4 and Relay code on this page against a server built from this
+library (`interop/`), with Apollo Client 4.3.12 and relay-runtime 21.0.1. Apollo Client 3 is not
+tested.
 
 ## Apollo Client
 
@@ -31,6 +34,9 @@ Apollo Client 3 reads Legacy and needs no configuration.
 For subscriptions over HTTP, `HttpLink` asks for `subscriptionSpec=1.0` itself.
 
 ## Relay
+
+Relay's compiler knows only the directives the schema file declares, so export it with
+`Sdl.print(engine.schema, incremental: true)`, which declares `@defer` and `@stream`.
 
 Relay leaves the network to the application, so `@defer` and `@stream` work only if the network
 function reads the response and hands Relay one `{label, path, data}` for each deferred fragment or
