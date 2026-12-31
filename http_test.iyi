@@ -26,6 +26,11 @@ class Query
   end
 
   @[Field]
+  def boom : String | GraphQLError | Nil
+    GraphQLError.new("boom")
+  end
+
+  @[Field]
   def numbers : Array(Int32)
     [1, 2, 3]
   end
@@ -372,18 +377,34 @@ UNPARSEABLE = "{\"query\":\"{\"}"
 INVALID     = "{\"query\":\"{ 8f31403dfe404bccbb0e835f2629c6a7 }\"}"
 UNCOERCIBLE = "{\"query\":\"query CoerceFailure($id: ID!){ __typename }\",\"variables\":{\"id\":null}}"
 
-test "graphql-http 572B SHOULD use 200 status code on document parsing failure when accepting application/json" do
-  assert_eq 200, audited(UNPARSEABLE, JSON_TYPE).status
-end
+# Section 5.4 of the September 2026 edition gives a request error its status whatever
+# the media type. Where graphql-http asks otherwise, the test says so.
+RESPONSE_CONTENT = "application/graphql-response+json; charset=utf-8"
 
-test "graphql-http FDE2 SHOULD use 200 status code on document validation failure when accepting application/json" do
-  assert_eq 200, audited(INVALID, JSON_TYPE).status
-end
-
-test "graphql-http 7B9B SHOULD use a status code of 200 on variable coercion failure when accepting application/json" do
-  a = audited(UNCOERCIBLE, JSON_TYPE)
-  assert_eq 200, a.status
+def request_error(body : String, accept : String, status : Int32) : Nil
+  a = audited(body, accept)
+  assert_eq status, a.status
+  assert_eq RESPONSE_CONTENT, a.type
   assert a.has?("errors")
+  assert !a.has?("data")
+end
+
+test "section 5.4: an unparsable document is 400 for application/json too (graphql-http 572B asks 200)" do
+  request_error(UNPARSEABLE, JSON_TYPE, 400)
+end
+
+# graphql-http's "validation failure" document does not parse: a digit starts no name.
+test "section 5.4: graphql-http FDE2's document does not parse, so it is 400 (FDE2 asks 200)" do
+  request_error(INVALID, JSON_TYPE, 400)
+end
+
+test "section 5.4: an invalid document is 422, whichever media type is asked for" do
+  request_error(%({"query":"{ nope }"}), JSON_TYPE, 422)
+  request_error(%({"query":"{ nope }"}), RESPONSE_JSON, 422)
+end
+
+test "section 5.4: uncoercible variables are 422 for application/json too (graphql-http 7B9B asks 200)" do
+  request_error(UNCOERCIBLE, JSON_TYPE, 422)
 end
 
 test "graphql-http 865D SHOULD use 4xx or 5xx status codes on document parsing failure when accepting application/graphql-response+json" do
@@ -414,8 +435,74 @@ test "graphql-http 5E5B SHOULD not contain the data entry on document validation
   assert !a.has?("data")
 end
 
-test "graphql-http 86EE SHOULD use a status code of 400 on variable coercion failure when accepting application/graphql-response+json" do
-  assert_eq 400, audited(UNCOERCIBLE, RESPONSE_JSON).status
+test "section 5.4: uncoercible variables are 422 (graphql-http 86EE asks 400)" do
+  request_error(UNCOERCIBLE, RESPONSE_JSON, 422)
+end
+
+test "section 5.4: an operation that cannot be determined is 422" do
+  request_error(%({"query":"query A { hello } query B { hello }"}), RESPONSE_JSON, 422)
+  request_error(%({"query":"query A { hello }","operationName":"B"}), JSON_TYPE, 422)
+end
+
+test "section 5.4: an execution error is 200, in the media type asked for" do
+  served do |url|
+    a = post(url, query("{ hello boom }"), JSON_TYPE)
+    assert_eq "200 application/json; charset=utf-8", "#{a.status} #{a.type}"
+    assert a.has?("errors") && a.has?("data")
+    b = post(url, query("{ boom }"), RESPONSE_JSON)
+    assert_eq "200 #{RESPONSE_CONTENT}", "#{b.status} #{b.type}"
+  end
+end
+
+test "section 5.1: a caller that ranks application/json over the response type keeps it on an error" do
+  served do |url|
+    a = post(url, query("{ nope }"), "application/json, application/graphql-response+json;q=0.5")
+    assert_eq "422 application/json; charset=utf-8", "#{a.status} #{a.type}"
+    b = post(url, query("{ nope }"), "*/*")
+    assert_eq "422 #{RESPONSE_CONTENT}", "#{b.status} #{b.type}"
+  end
+end
+
+# Refuses every request with the code its query names.
+class Refusing
+end
+
+impl Service for Refusing
+  def call(request : Request, sink : Sink) : Nil
+    sink.push(Payload.new(errors: [GraphQLError.new("refused", request.query)]))
+    nil
+  end
+end
+
+test "section 5.4: a refusal has the status of its cause" do
+  serving(Refusing.new, Channel(String).new(8)) do |url|
+    [{"FORBIDDEN", 403}, {"UNAUTHENTICATED", 403}, {"INTERNAL_SERVER_ERROR", 500}, {"ITS_OWN_POLICY", 422}].each do |pair|
+      assert_eq pair[1], post(url, query(pair[0]), RESPONSE_JSON).status
+      nil
+    end
+  end
+end
+
+test "a caller that takes only multipart reads why it was refused" do
+  served do |url|
+    invalid = "{ ... @defer { nope } }"
+    error = %({"errors":[{"message":"Cannot query field \\"nope\\" on type \\"Query\\".")
+    a = post(url, query(invalid), V2)
+    assert_eq "422 multipart/mixed; boundary=\"-\"; incrementalSpec=v0.2", "#{a.status} #{a.type}"
+    assert a.body.starts_with?("\r\n---\r\nContent-Type: application/json; charset=utf-8\r\n\r\n" + error)
+    assert a.body.ends_with?("\"hasNext\":false}\r\n-----\r\n")
+    b = post(url, query("{"), LEGACY)
+    assert_eq "400 multipart/mixed; boundary=\"-\"; deferSpec=20220824", "#{b.status} #{b.type}"
+    c = post(url, query("subscription { nope }"), APOLLO)
+    assert_eq "422 multipart/mixed; boundary=\"graphql\"; subscriptionSpec=1.0", "#{c.status} #{c.type}"
+    assert c.body.includes?("{\"payload\":null,\"errors\":[")
+    assert c.body.ends_with?("\r\n--graphql--\r\n")
+    # Refused only once its variables are read.
+    d = post(url, query("query($n: String!) { ... @defer { hello(name: $n) } }"), V2)
+    assert_eq 422, d.status
+    # Nothing is wrong with this one: it just cannot be sent as multipart.
+    assert_eq 406, post(url, query("{ hello }"), V2).status
+  end
 end
 
 # The optional ones this server also passes.
@@ -426,16 +513,17 @@ test "graphql-http MAY audits" do
     assert_eq 405, mutation.status
     assert_eq "POST", mutation.allow
     assert_eq 400, post(url, "").status
-    assert_eq 400, post(url, %({"notquery":"{ __typename }"}), RESPONSE_JSON).status
-    assert_eq 400, post(url, %({"qeury":"{ __typename }"})).status
+    # graphql-http suggests 400 for what follows; section 5.4 says 422.
+    assert_eq 422, post(url, %({"notquery":"{ __typename }"}), RESPONSE_JSON).status
+    assert_eq 422, post(url, %({"qeury":"{ __typename }"})).status
     ["{\"obj\":\"ect\"}", "0", "false", "[\"array\"]"].each do |wrong|
-      assert_eq 400, post(url, %({"query":#{wrong}})).status
-      assert_eq 400, post(url, %({"query":"{ __typename }","operationName":#{wrong}})).status
+      assert_eq 422, post(url, %({"query":#{wrong}})).status
+      assert_eq 422, post(url, %({"query":"{ __typename }","operationName":#{wrong}})).status
       nil
     end
     ["\"string\"", "0", "false", "[\"array\"]"].each do |wrong|
-      assert_eq 400, post(url, %({"query":"{ __typename }","variables":#{wrong}})).status
-      assert_eq 400, post(url, %({"query":"{ __typename }","extensions":#{wrong}})).status
+      assert_eq 422, post(url, %({"query":"{ __typename }","variables":#{wrong}})).status
+      assert_eq 422, post(url, %({"query":"{ __typename }","extensions":#{wrong}})).status
       nil
     end
     typed = "query=query+Type(%24name%3A+String!)+%7B+__type(name%3A+%24name)+%7B+name+%7D+%7D&variables=%7B%22name%22%3A%22sometype%22%7D"
@@ -457,17 +545,19 @@ test "a request is read from POST and GET, and refused when it is neither" do
     assert_eq "Accept", a.vary
     b = get(url, "query=query+Q+%7B+hello+%7D&operationName=Q&variables=%7B%7D&extensions=")
     assert_eq %(200 {"data":{"hello":"hello, world"}}), "#{b.status} #{b.body}"
-    assert_eq 400, get(url, "query=%7B+hello+%7D&variables=nope").status
-    assert_eq 400, get(url, "").status
-    assert_eq %(400 {"errors":[{"message":"The body must be a JSON object.","extensions":{"code":"BAD_REQUEST"}}]}), "400 " + post(url, "[1]").body
-    assert_eq 400, post(url, "[1]").status
+    assert_eq 422, get(url, "query=%7B+hello+%7D&variables=nope").status
+    assert_eq 422, get(url, "").status
+    list = post(url, "[1]")
+    assert_eq %(422 {"errors":[{"message":"The body must be a JSON object.","extensions":{"code":"BAD_REQUEST"}}]}), "#{list.status} #{list.body}"
+    cut = post(url, "{\"query\":")
+    assert_eq %(400 {"errors":[{"message":"The body must be JSON.","extensions":{"code":"BAD_REQUEST"}}]}), "#{cut.status} #{cut.body}"
     assert_eq 415, post(url, TYPENAME, nil, "application/graphql-response+json").status
     assert_eq 415, post(url, TYPENAME, nil, "application/json; charset=latin1").status
     put = send("PUT", url, {"Content-Type" => "application/json"}, TYPENAME)
     assert_eq 405, put.status
     assert_eq "GET, POST", put.allow
     for_id = post(url, %({"doc_id":"abc"}), RESPONSE_JSON)
-    assert_eq %(400 {"errors":[{"message":"Must provide query string.","extensions":{"code":"BAD_REQUEST"}}]}), "#{for_id.status} #{for_id.body}"
+    assert_eq %(422 {"errors":[{"message":"Must provide query string.","extensions":{"code":"BAD_REQUEST"}}]}), "#{for_id.status} #{for_id.body}"
     denied = send("POST", url, {"Content-Type" => "application/json", "Authorization" => "bad"}, TYPENAME)
     assert_eq "401 who?", "#{denied.status} #{denied.body}"
   end
@@ -479,12 +569,12 @@ end
 test "a deeply nested query from the network does not take the server down" do
   served do |url|
     deep = "{ hello(name: " + "{a:" * 199 + "1" + "}" * 199 + ") }"
-    assert_eq 200, post(url, query(deep)).status
-    assert_eq 200, post(url, query("{a" * 5000)).status
+    assert_eq 422, post(url, query(deep)).status
+    assert_eq 400, post(url, query("{a" * 5000)).status
     # JSON nested past std/json's limit is not a request, in a body or a URL.
     nest = "[" * 100000 + "]" * 100000
     assert_eq 400, post(url, "{\"query\":\"{ hello }\",\"variables\":{\"a\":#{nest}}}").status
-    assert_eq 400, get(url, "query=%7Bhello%7D&variables=#{"%5B" * 3000}#{"%5D" * 3000}").status
+    assert_eq 422, get(url, "query=%7Bhello%7D&variables=#{"%5B" * 3000}#{"%5D" * 3000}").status
     assert_eq %({"data":{"hello":"hello, x"}}), post(url, query("{ hello(name: \"x\") }")).body
   end
 end
@@ -512,14 +602,14 @@ test "a batch answers each operation in order, with its own context" do
   end
 end
 
-test "a batch that is too long, empty, malformed or not served is 400" do
+test "a batch that is too long, empty, malformed or not served is 422" do
   served do |url|
-    assert_eq 400, post(url, "[#{TYPENAME}]").status
+    assert_eq 422, post(url, "[#{TYPENAME}]").status
   end
   serving(build(Channel(Int32).new(1)), Channel(String).new(8), HTTPOptions.new(max_batch: 2)) do |url|
     assert_eq 200, post(url, "[#{TYPENAME},#{TYPENAME}]").status
     ["[#{TYPENAME},#{TYPENAME},#{TYPENAME}]", "[]", "[1]", "[#{TYPENAME},{}]", "[#{TYPENAME},{\"query\":1}]"].each do |body|
-      assert_eq 400, post(url, body).status
+      assert_eq 422, post(url, body).status
       nil
     end
   end
@@ -862,6 +952,11 @@ test "the transport sends a hash first when persisted, and the query when asked 
   e = build(Channel(Int32).new(1))
   seen = Channel(String).new(32)
   serving(PersistedQueries(typeof(e)).new(e), seen) do |url|
+    # A legacy client of the protocol waits for this inside a 200; others get section 5.4.
+    unknown = %({"extensions":{"persistedQuery":{"version":1,"sha256Hash":"abc"}}})
+    assert_eq 200, post(url, unknown).status
+    assert_eq 422, post(url, unknown, RESPONSE_JSON).status
+    noted(seen)
     over = HTTPTransport.new(url, persisted: true)
     assert_eq %({"data":{"hello":"hello, al"}}), GraphqlIyi::Testing.run(over, %({ hello(name: "al") })).json
     first = noted(seen)

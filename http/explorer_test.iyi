@@ -67,7 +67,8 @@ end
 test "the explorer is off by default" do
   served(HTTPOptions.new) do |url|
     assert_eq 400, get(url, BROWSER).status
-    assert_eq 400, get(url, BROWSER, true).status
+    # Past the guard it is a GET with no query: not a GraphQL request.
+    assert_eq 422, get(url, BROWSER, true).status
   end
 end
 

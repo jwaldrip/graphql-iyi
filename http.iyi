@@ -31,7 +31,11 @@ enum Reply
   Apollo
   Sse
   GraphQL
+  # `application/json` from a caller that does not name the response type: the legacy
+  # client of section 5.1, which gets that type for a 2xx and the response type otherwise.
   Json
+  # `application/json` from a caller that names both and ranks JSON higher.
+  JsonFirst
 end
 
 struct Offer
@@ -64,7 +68,7 @@ end
 
 def route(service : Service, request : ::Std::Http::Request, options : HTTPOptions, context : Proc(::Std::Http::Request, Context | Response)) : Response
   offers = accepted(request.header("Accept"))
-  plain = negotiate(offers, [Reply::GraphQL, Reply::Json]) || Reply::Json
+  plain = whole(offers, [Reply::GraphQL, Reply::Json]) || Reply::Json
   # A browser's own navigation sends no header a guard could ask for, and runs nothing.
   return explorer(request.path) if options.explorer && request.method == "GET" && browsing?(offers)
   if refused = ::GraphqlIyi::Http::Guard.refuse(request, options)
@@ -81,21 +85,24 @@ def route(service : Service, request : ::Std::Http::Request, options : HTTPOptio
   # event stream only for a caller that takes nothing else: urql names
   # `text/event-stream` on every query it sends.
   shape = service.shape(r)
-  # A request that is refused is answered once, to a caller that can read that: with the
-  # status an error has, not as a first part.
-  if shape.incremental? && !r.read_only && negotiate(offers, [Reply::GraphQL, Reply::Json]) && !service.refusals(r).empty?
-    shape = Shape::Single
-  end
+  # A request that is refused is answered once, with the status its error has, not as a
+  # first part of a 200.
+  shape = Shape::Single if shape.incremental? && !service.refusals(r).empty?
   reply = case shape
           when Shape::Events      then negotiate(offers, [Reply::Apollo, Reply::Sse])
-          when Shape::Incremental then negotiate(offers, [Reply::V2, Reply::Legacy, Reply::Mixed, Reply::GraphQL, Reply::Json]) || negotiate(offers, [Reply::Sse])
-          else                         negotiate(offers, [Reply::GraphQL, Reply::Json]) || negotiate(offers, [Reply::Sse])
+          when Shape::Incremental then whole(offers, [Reply::V2, Reply::Legacy, Reply::Mixed, Reply::GraphQL, Reply::Json]) || negotiate(offers, [Reply::Sse])
+          else                         whole(offers, [Reply::GraphQL, Reply::Json]) || negotiate(offers, [Reply::Sse])
           end
   # A response that streams has sent its status before the service can refuse a GET.
   if r.read_only && (shape.events? || ((shape.incremental? || reply == Reply::Sse) && !::GraphqlIyi::Sse.query?(r)))
     return refusal(plain, 405, "Only queries may run over GET.", "METHOD_NOT_ALLOWED", {"Allow" => "POST"})
   end
-  return refusal(plain, 406, "None of the accepted content types can carry this response.", "BAD_REQUEST") unless reply
+  unless reply
+    # A caller that takes only multipart still reads why it was refused.
+    form = negotiate(offers, [Reply::V2, Reply::Legacy, Reply::Mixed, Reply::Apollo])
+    return refused_parts(service, r, form) if form && !service.refusals(r).empty?
+    return refusal(plain, 406, "None of the accepted content types can carry this response.", "BAD_REQUEST")
+  end
 
   case reply
   when Reply::V2
@@ -131,7 +138,7 @@ end
 # answers their results in order. `@defer` and `@stream` run inline, and a
 # subscription is refused.
 def batch(service : Service, request : ::Std::Http::Request, operations : Array(Request), offers : Array(Offer), context : Proc(::Std::Http::Request, Context | Response)) : Response
-  reply = negotiate(offers, [Reply::Json, Reply::GraphQL])
+  reply = whole(offers, [Reply::Json, Reply::GraphQL])
   return refusal(Reply::Json, 406, "A batch is answered as application/json.", "BAD_REQUEST") unless reply
   # Every context is made before anything runs, so a refusal refuses the whole batch.
   i = 0
@@ -168,31 +175,37 @@ end
 # The operation a request carries, the operations of a batch, or the response
 # that refuses it.
 def read_request(request : ::Std::Http::Request, options : HTTPOptions, plain : Reply) : Request | Array(Request) | Response
+  # Section 5.4: JSON that is not a GraphQL request is 422, text that is not JSON 400.
+  malformed = 422
   r = case request.method
       when "GET" then from_url(request.query)
       when "POST"
         type = request.header("Content-Type")
         if options.max_uploads > 0 && form?(type)
+          # A form is the multipart request specification's, which answers 400.
+          malformed = 400
           ::GraphqlIyi::Http::Upload.read(request, options)
         else
           return refusal(plain, 415, "The content type must be application/json.", "BAD_REQUEST") unless json?(type)
           text = request.body
           return refusal(plain, 413, "The body is over #{options.max_body} bytes.", "BAD_REQUEST") if text.bytesize > options.max_body
-          from_body(text, options.max_batch)
+          parsed = JSON.parse?(text)
+          return refusal(plain, 400, "The body must be JSON.", "BAD_REQUEST") if parsed.nil?
+          from_body(parsed, options.max_batch)
         end
       else
         return refusal(plain, 405, "Only GET and POST are served.", "METHOD_NOT_ALLOWED", {"Allow" => "GET, POST"})
       end
   if r.is_a?(GraphQLError)
     extensions = r.extensions
-    status = extensions && extensions.has_key?("limit") ? 413 : 400
+    status = extensions && extensions.has_key?("limit") ? 413 : malformed
     return json(status, Payload.new(errors: [r]).to_any, plain)
   end
   if r.is_a?(Array(Request))
-    return refusal(plain, 400, "Must provide query string.", "BAD_REQUEST") unless r.all? { |one| asks?(one) }
+    return refusal(plain, malformed, "Must provide query string.", "BAD_REQUEST") unless r.all? { |one| asks?(one) }
     return r
   end
-  return refusal(plain, 400, "Must provide query string.", "BAD_REQUEST") unless asks?(r)
+  return refusal(plain, malformed, "Must provide query string.", "BAD_REQUEST") unless asks?(r)
   r.read_only = request.method == "GET"
   r
 end
@@ -215,9 +228,8 @@ def json?(content_type : String?) : Bool
 end
 
 # The operation a JSON body holds, or with `max_batch` the operations of an array.
-def from_body(text : String, max_batch : Int32) : Request | Array(Request) | GraphQLError
-  parsed = JSON.parse?(text)
-  list = parsed && max_batch > 0 ? parsed.as_a? : nil
+def from_body(parsed : Any, max_batch : Int32) : Request | Array(Request) | GraphQLError
+  list = max_batch > 0 ? parsed.as_a? : nil
   if list
     return GraphQLError.new("A batch holds 1 to #{max_batch} operations.", "BAD_REQUEST") if list.empty? || list.size > max_batch
     made = [] of Request
@@ -229,7 +241,7 @@ def from_body(text : String, max_batch : Int32) : Request | Array(Request) | Gra
     end
     return made
   end
-  h = parsed ? parsed.as_h? : nil
+  h = parsed.as_h?
   return GraphQLError.new("The body must be a JSON object.", "BAD_REQUEST") unless h
   request_of(h)
 end
@@ -271,6 +283,13 @@ def accepted(header : String?) : Array(Offer)
   offers
 end
 
+# `negotiate` for a response that is one result: says whether a JSON caller also
+# names the response type.
+def whole(offers : Array(Offer), rows : Array(Reply)) : Reply?
+  reply = negotiate(offers, rows)
+  reply == Reply::Json && named(offers, "application/graphql-response+json") ? Reply::JsonFirst : reply
+end
+
 # The row with the highest quality; among equals the first. Nil when none is accepted.
 def negotiate(offers : Array(Offer), rows : Array(Reply)) : Reply?
   best : Reply? = nil
@@ -288,7 +307,8 @@ end
 
 def quality(offers : Array(Offer), row : Reply) : Float64
   case row
-  when Reply::Json    then named(offers, "application/json") || named(offers, "application/*") || named(offers, "*/*") || 0.0
+  when Reply::Json, Reply::JsonFirst
+    named(offers, "application/json") || named(offers, "application/*") || named(offers, "*/*") || 0.0
   when Reply::GraphQL then named(offers, "application/graphql-response+json") || 0.0
   when Reply::Sse     then named(offers, "text/event-stream") || 0.0
   else
@@ -328,7 +348,8 @@ end
 # ---- writing the response -------------------------------------------------
 
 def json(status : Int32, body : Any, reply : Reply, headers : Hash(String, String) = {} of String => String) : Response
-  headers["Content-Type"] = reply == Reply::GraphQL ? "application/graphql-response+json; charset=utf-8" : "application/json; charset=utf-8"
+  typed = reply == Reply::GraphQL || (reply == Reply::Json && status >= 300)
+  headers["Content-Type"] = typed ? "application/graphql-response+json; charset=utf-8" : "application/json; charset=utf-8"
   headers["Vary"] = "Accept"
   Response.new(status, body.to_json, headers)
 end
@@ -337,12 +358,17 @@ def refusal(reply : Reply, status : Int32, message : String, code : String, head
   json(status, Payload.new(errors: [GraphQLError.new(message, code)]).to_any, reply, headers)
 end
 
-def single(service : Service, r : Request, reply : Reply) : Response
+def answered(service : Service, r : Request) : Array(Payload)
   got = [] of Payload
   stream(service, r) do |p|
     got << p
     true
   end
+  got
+end
+
+def single(service : Service, r : Request, reply : Reply) : Response
+  got = answered(service, r)
   return refusal(reply, 500, "Internal server error.", "INTERNAL_SERVER_ERROR") if got.empty?
   payload = got[0]
   headers = {} of String => String
@@ -355,17 +381,51 @@ def single(service : Service, r : Request, reply : Reply) : Response
   json(status, payload.to_any, reply, headers)
 end
 
-# With data it is 200. A request refused before execution is 400 for
-# `application/graphql-response+json` and 200 for `application/json`.
+# Section 5.4. With data it is 200. A request error, which has none, is a 4xx or 5xx
+# by its cause, whichever media type carries it.
 def status_of(payload : Payload, reply : Reply) : Int32
   return 200 if payload.has_data
   code = payload.errors.empty? ? nil : payload.errors[0].code
   case code
-  when "METHOD_NOT_ALLOWED"        then 405
-  when "PERSISTED_QUERY_NOT_FOUND" then 200
-  when "BAD_REQUEST"               then 400
-  else                                  reply == Reply::GraphQL ? 400 : 200
+  when "GRAPHQL_PARSE_FAILED"         then 400
+  when "UNAUTHENTICATED", "FORBIDDEN" then 403
+  when "METHOD_NOT_ALLOWED"           then 405
+  when "INTERNAL_SERVER_ERROR", "NETWORK_ERROR", "BAD_RESPONSE"
+    500
+    # A legacy client of persisted queries waits for this inside a 200.
+  when "PERSISTED_QUERY_NOT_FOUND" then reply == Reply::Json ? 200 : 422
+  else
+    # Validation, operation selection, coercion, and what a policy refuses.
+    422
   end
+end
+
+# The errors of a refused request as the one part of a multipart response, in the
+# format the caller reads. No resolver runs for a refused request.
+def refused_parts(service : Service, r : Request, form : Reply) : Response
+  got = answered(service, r)
+  return refusal(Reply::Json, 500, "Internal server error.", "INTERNAL_SERVER_ERROR") if got.empty?
+  payload = got[0]
+  status = status_of(payload, Reply::GraphQL)
+  apollo = form == Reply::Apollo
+  boundary = apollo ? "graphql" : "-"
+  spec = case form
+         when Reply::V2     then "; incrementalSpec=v0.2"
+         when Reply::Legacy then "; deferSpec=20220824"
+         when Reply::Apollo then "; subscriptionSpec=1.0"
+         else                    ""
+         end
+  headers = {"Content-Type" => "multipart/mixed; boundary=\"#{boundary}\"" + spec, "Vary" => "Accept"}
+  headers["Allow"] = "POST" if status == 405
+  ::GraphqlIyi::Cache.take(payload)
+  message = if apollo
+              Any.new({"payload" => Any.new(nil), "errors" => Any.new(payload.errors.map { |e| e.to_any })})
+            else
+              payload.has_next = false
+              payload.to_any
+            end
+  delimiter = "\r\n--" + boundary
+  Response.new(status, delimiter + part(message, delimiter) + "--\r\n", headers)
 end
 
 # One part and the delimiter after it, so the reader can parse it at once.
