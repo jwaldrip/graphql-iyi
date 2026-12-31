@@ -11,13 +11,13 @@ A GraphQL server and client library for [iyi](https://iyi.dev). Mark a class wit
 A resolver that takes its time, from [`examples/blog`](examples/blog):
 
 ```crystal examples/blog/posts.iyi
-  @[Field(description: "Slower: ask with @defer")]
-  def comments(info : Call) : Later(Array(String))
-    info.async do
-      sleep(400)
-      ["First.", "Read it twice."]
-    end
+@[Field(description: "Slower: ask with @defer")]
+def comments(info : Call) : Later(Array(String))
+  info.async do
+    sleep(400)
+    ["First.", "Read it twice."]
   end
+end
 ```
 
 A query that does not wait for it:
