@@ -22,3 +22,4 @@
 - Codegen: `gqlgen client`, `server`, `sdl` and `manifest` write typed operations and server stubs from SDL, introspection JSON or a URL; open enums from any module and interfaces that implement interfaces now compile.
 - Sockets: a reserved SSE stream counts stopped operations that are still running against its limit.
 - `cql`: filter and order inputs from stored fields (`graphql_table`), GreenFairy operators with `_and`, `_or` and `_not`, custom filters, authorization on filtered and ordered fields, an in-memory adapter with keyset connections, and bound-argument SQL for Postgres, MySQL and SQLite behind a `Store` trait; no database dependency.
+- Interop: Apollo Client, urql, Relay, graphql-ws, graphql-sse and graphql-http's server audit run against the server in CI; `multipart/mixed` with no format now answers Legacy, and `Sdl.print(incremental: true)` declares `@defer` and `@stream`.
