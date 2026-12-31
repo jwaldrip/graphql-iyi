@@ -1,0 +1,6 @@
+{ motto }: 200 max-age=60, public
+{ seat }: 200 no-store
+https://films.example: 101
+http://films.example: 403
+http://localhost:4000: 403
+70000 bytes: 413

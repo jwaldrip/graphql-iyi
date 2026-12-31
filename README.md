@@ -88,7 +88,7 @@ end
 engine = GraphqlIyi::Engine.build(query: Query.new)
 
 puts "http://localhost:4000/graphql"
-Server.serve(IyiSocket.listen("127.0.0.1", 4000)) do |request|
+Server.serve(IyiSocket.listen("127.0.0.1", 4000), stream_bodies: true) do |request|
   GraphqlIyi::Http.answer(engine, request) { |r| NoContext.new }
 end
 ```
@@ -101,6 +101,8 @@ curl -s localhost:4000/graphql -H 'content-type: application/json' \
 ```json site/recordings/quickstart.json
 {"data":{"films":[{"title":"Contact","year":1997}]}}
 ```
+
+`stream_bodies: true` is what lets `max_body` stop a large body before it is in memory.
 
 `String` is `String!` in the schema and `String?` is `String`. Return `Char` from a field, or list an interface you did not implement, and the program does not build: the compiler names the field and the fix.
 

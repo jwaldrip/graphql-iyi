@@ -25,6 +25,26 @@ server=$!
 { ask -d '{"query":"{ films(first: 1) { title year } }"}'; echo; } > "$out/quickstart.json"
 stop
 
+iyi build public.iyi -o "$work/public"
+"$work/public" > /dev/null &
+server=$!
+# The status and one header of a query, and the status of a socket from an origin.
+cached() { ask -o "$work/body" -w "$1: %{http_code} %header{cache-control}\n" -d "{\"query\":\"$1\"}"; }
+socket() {
+  curl -s -m 1 -o "$work/body" -w "$1: %{http_code}\n" localhost:4000/ws -H "origin: $1" \
+    -H 'connection: upgrade' -H 'upgrade: websocket' -H 'sec-websocket-version: 13' \
+    -H 'sec-websocket-key: dGhlIHNhbXBsZSBub25jZQ==' -H 'sec-websocket-protocol: graphql-transport-ws' || true
+}
+{
+  cached '{ motto }'
+  cached '{ seat }'
+  socket https://films.example
+  socket http://films.example
+  socket http://localhost:4000
+  head -c 70000 /dev/zero | tr '\0' ' ' | ask -o "$work/body" -w '70000 bytes: %{http_code}\n' --data-binary @-
+} > "$out/public.txt"
+stop
+
 (cd ../../examples && iyi build blog/main.iyi -o "$work/blog")
 "$work/blog" > /dev/null &
 server=$!

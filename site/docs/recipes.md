@@ -66,7 +66,7 @@ Then the root lists it:
   expose Post, AppCtx, post, id : ID
 ```
 
-`node_field` writes `node` and `nodes`, which take global IDs. `expose` writes `user(id:)` and `post(id:)`, which hand the argument to `find` as it came, so they take your own keys.
+`node_field` writes `node` and `nodes`, which take global IDs. `expose` writes `user(id:)` and `post(id:)`, which hand the argument to `find` as it came, so they take your own keys. `nodes` takes at most 1000 IDs.
 
 ## Make a slow field deferrable
 
@@ -168,6 +168,8 @@ end
   service = PersistedQueries(typeof(engine)).new(engine)
 ```
 
+It holds 1000 queries or 16 MiB of them, whichever comes first. [Both are yours to set](reference.md#what-is-held-in-memory).
+
 ## Run only the queries you shipped
 
 `gqlgen manifest` writes your operations to a JSON file and `Documents.manifest` reads it. `TrustedDocuments` refuses anything else.
@@ -190,7 +192,40 @@ engine = GraphqlIyi::Engine.build(query: Query.new, subscription: Subscription.n
 OPTIONS = HTTPOptions.new(origins: ["https://app.example"])
 ```
 
-Give the same options to `Http.answer`, and to `Ws.upgrade` as `WSOptions.new(cors: OPTIONS)`. With none, a socket opens only for a page of this server's own. A web page can send some POST requests without asking first, and those are refused unless they carry a header that makes the browser ask.
+Give the same options to `Http.answer`, and to `Ws.upgrade` as `WSOptions.new(cors: OPTIONS)`. With none, a socket opens only for [a page of this server's own](transports.md#which-pages-may-open-a-socket). A web page can send some POST requests without asking first, and those are refused unless they carry a header that makes the browser ask.
+
+## Put it on the internet
+
+A proxy ends TLS in front of this server, and its pages are at `https://films.example`:
+
+```iyi site/samples/public.iyi
+OPTIONS = HTTPOptions.new(public_origins: ["https://films.example"], max_body: 65536)
+SOCKETS = WSOptions.new(cors: OPTIONS)
+
+engine = GraphqlIyi::Engine.build(query: Query.new)
+service = CacheHints(typeof(engine)).new(engine)
+streams = Streams.new(max_body: 65536, max_queued: 16777216)
+
+Server.serve(IyiSocket.listen("127.0.0.1", 4000), stream_bodies: true) do |request|
+  case request.path
+  when "/graphql" then GraphqlIyi::Http.answer(service, request, OPTIONS) { |r| NoContext.new }
+  when "/ws"      then GraphqlIyi::Ws.upgrade(service, request, SOCKETS) { |r, init| NoContext.new }
+  when "/sse"     then streams.answer(service, request) { |r| NoContext.new }
+  else                 Response.new(404, "")
+  end
+end
+```
+
+`motto` has `@cacheControl(maxAge: 60)`, and `seat` adds `scope: PRIVATE`. This is what it says to two queries, to sockets from three origins, and to a body over the limit:
+
+```text site/recordings/public.txt
+{ motto }: 200 max-age=60, public
+{ seat }: 200 no-store
+https://films.example: 101
+http://films.example: 403
+http://localhost:4000: 403
+70000 bytes: 413
+```
 
 ## Watch every field
 

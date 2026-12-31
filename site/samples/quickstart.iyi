@@ -27,6 +27,6 @@ end
 engine = GraphqlIyi::Engine.build(query: Query.new)
 
 puts "http://localhost:4000/graphql"
-Server.serve(IyiSocket.listen("127.0.0.1", 4000)) do |request|
+Server.serve(IyiSocket.listen("127.0.0.1", 4000), stream_bodies: true) do |request|
   GraphqlIyi::Http.answer(engine, request) { |r| NoContext.new }
 end
