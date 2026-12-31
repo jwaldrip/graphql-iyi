@@ -1,5 +1,5 @@
 <p align="center">
-  <a href="https://jwaldrip.github.io/graphql-iyi/"><img src="site/assets/img/readme.jpg" width="100%" alt="graphql-iyi. Your classes are the schema."></a>
+  <a href="https://jwaldrip.github.io/graphql-iyi/"><img src="site/assets/img/card.png" width="100%" alt="graphql-iyi. Your classes are the schema. Bands run from each part of a class to its line in the GraphQL type Post."></a>
 </p>
 
 A GraphQL server and client library for [iyi](https://iyi.dev). Mark a class with `graphql_type` and the compiler reads the GraphQL type from it. The engine answers over HTTP, WebSocket and server-sent events, sends deferred fields as they are ready, and `gqlgen` writes the typed client.
@@ -44,7 +44,7 @@ deferred state 2: Notes on the engine, readers 42, comments ...
 deferred state 3: Notes on the engine, readers 42, comments First. Read it twice.
 ```
 
-<img src="site/assets/img/defer.svg" width="100%" alt="The same three states as three frames of film: first the title, then the title and 42 readers, then the title, the readers and the comments.">
+<img src="site/assets/img/defer.svg" width="100%" alt="The same response on a time line: the title at 0 ms, 42 readers at 100 ms, and the comments at 400 ms.">
 
 ## Install
 
