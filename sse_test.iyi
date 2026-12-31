@@ -10,7 +10,7 @@ import engine
 import execution::{Source, Later, Call}
 import pubsub::{PubSub}
 import sse
-import sse::{Streams, SSETransport}
+import sse::{Streams, SSETransport, SSEStreamTransport}
 import wire::{Context, NoContext, Request, Payload, GraphQLError, Incremental, Service, Sink, stream}
 
 class Query
@@ -208,12 +208,76 @@ end
 test "a GET runs no mutation, and only JSON may be posted" do
   served(0) do |url, bus|
     got = status_of("GET", url + "/?query=mutation%7Bshout(word%3A%22a%22)%7D", {"Accept" => "text/event-stream"})
+    assert got.starts_with?("405 ")
     assert got.includes?("METHOD_NOT_ALLOWED")
+    assert status_of("GET", url + "/events?query=mutation%7Bshout(word%3A%22a%22)%7D").starts_with?("405 ")
     assert whole(url, body_of("mutation { shout(word: \"a\") }")).includes?(%({"data":{"shout":"a!"}}))
     assert status_of("POST", url, {"Content-Type" => "text/plain"}, body_of("{ hello }")).starts_with?("415 ")
     assert status_of("POST", url, post_headers, "[1]").starts_with?("400 ")
     assert status_of("GET", url + "/?query=%7Bhello%7D&variables=nope").starts_with?("400 ")
     assert status_of("PUT", url).starts_with?("405 ")
+  end
+end
+
+# Collects an operation's payloads as JSON, stopping after *most* (0: never).
+def collect(service : SSEStreamTransport, query : String, most : Int32 = 0, incremental : Incremental = Incremental::Off) : Array(String)
+  got = [] of String
+  stream(service, Request.new(query, incremental: incremental)) do |p|
+    got << p.to_any.to_json
+    most == 0 || got.size < most
+  end
+  got
+end
+
+test "single connection: a client runs many operations on one stream, and stops one" do
+  served(5) do |url, bus|
+    group do |g|
+      link = SSEStreamTransport.connect(g, url + "/events")
+      raise "no stream" unless link.is_a?(SSEStreamTransport)
+      heard = [] of String
+      g.spawn(unit: :same) do
+        collect(link, posts("a"), 2).each { |s| heard << s; nil }
+        nil
+      end
+      settle(bus, "a", 1)
+      # Another operation runs while the subscription waits.
+      assert_eq [%({"data":{"hello":"hello, you"}})], collect(link, "{ hello }")
+      assert_eq [%({"errors":[{"message":"Cannot query field \\"nope\\" on type \\"Query\\".","locations":[{"line":1,"column":3}],"extensions":{"code":"GRAPHQL_VALIDATION_FAILED"}}]})], collect(link, "{ nope }")
+      deferred = collect(link, "{ hello ... on Query @defer { slow } }", 0, Incremental::V2)
+      assert_eq 2, deferred.size
+      bus.publish("a", "one")
+      bus.publish("a", "two")
+      # The second event is the last it wants: it is told to stop, and the source is closed.
+      settle(bus, "a", 0)
+      while heard.size < 2
+        sleep(2)
+      end
+      assert_eq [%({"data":{"posts":"one"}}), %({"data":{"posts":"two"}})], heard
+      link.close
+      assert_eq [%({"errors":[{"message":"The event stream is closed.","extensions":{"code":"NETWORK_ERROR"}}]})], collect(link, "{ hello }")
+      g.cancel_children
+    end
+    nil
+  end
+end
+
+test "single connection: cancelling a request stops the operation on the server" do
+  served(5) do |url, bus|
+    group do |g|
+      link = SSEStreamTransport.connect(g, url + "/events")
+      raise "no stream" unless link.is_a?(SSEStreamTransport)
+      request = Request.new(posts("b"))
+      g.spawn(unit: :same) do
+        stream(link, request) { |p| true }
+        nil
+      end
+      settle(bus, "b", 1)
+      request.cancel.cancel
+      settle(bus, "b", 0)
+      link.close
+      g.cancel_children
+    end
+    nil
   end
 end
 

@@ -480,6 +480,8 @@ pub class Fragment
   property failed : Bool
   property ended : Bool # a stream that has no more items to come
   property start : Int32
+  # Items a stream has put in payloads so far.
+  property delivered : Int32
   # Closes the `Source` a stream reads.
   property close : Proc(Nil)?
 
@@ -491,6 +493,7 @@ pub class Fragment
     @failed = false
     @ended = true
     @start = 0
+    @delivered = 0
     @close = nil
   end
 
@@ -1152,7 +1155,10 @@ pub class Exec
       items << w.result
       errors.concat(w.errors)
     end
-    p.incremental << IncrementalEntry.new(f.id, [] of Any, nil, items, errors) unless items.empty?
+    unless items.empty?
+      p.incremental << IncrementalEntry.new(f.id, [] of Any, nil, items, errors, start: f.start + f.delivered)
+      f.delivered += items.size
+    end
     if failure
       p.completed << CompletedEntry.new(f.id, failure.errors)
       drop(f)
@@ -1571,27 +1577,35 @@ pub class Exec
     GraphQLError.new("Response data may not nest deeper than #{MAX_DEPTH} levels.", "GRAPHQL_VALIDATION_FAILED")
   end
 
-  # Whether *v* holds more levels than *room*.
-  private def deeper?(v : Any, room : Int32) : Bool
-    return false unless v.as_h? || v.as_a?
+  # What keeps a scalar's own JSON from being written: more levels than *room*, or a float
+  # JSON has no text for.
+  private def unwritable(v : Any, room : Int32) : GraphQLError?
+    return not_finite(v) unless v.as_h? || v.as_a?
     todo = [{v, 1}]
     while entry = todo.pop?
       value, level = entry
       if h = value.as_h?
-        return true if level > room
+        return too_deep if level > room
         h.each do |_, x|
           todo << {x, level + 1}
           nil
         end
       elsif a = value.as_a?
-        return true if level > room
+        return too_deep if level > room
         a.each do |x|
           todo << {x, level + 1}
           nil
         end
+      elsif bad = not_finite(value)
+        return bad
       end
     end
-    false
+    nil
+  end
+
+  private def not_finite(v : Any) : GraphQLError?
+    f = v.raw
+    f.is_a?(Float64) && !f.finite? ? internal("Float cannot represent non numeric value: #{f}") : nil
   end
 
   def complete(slot : Slot, picks : FieldGroup, v : Nil) : Nil
@@ -1636,14 +1650,23 @@ pub class Exec
     leaf(slot, Any.new(v.value))
   end
 
+  # A name the schema's enum does not list, an open enum's `Unknown` among them, is an error.
   def complete(slot : Slot, picks : FieldGroup, v : Enum) : Nil
-    leaf(slot, Any.new(Names.enum_output(v)))
+    name = Names.enum_output(v)
+    t = @schema.type?(slot.type.name)
+    if t && t.kind.enum? && !t.values.any? { |e| e.name == name }
+      fail(slot, picks, internal("Enum \"#{t.name}\" cannot represent value: #{name}"))
+    else
+      leaf(slot, Any.new(name))
+    end
   end
 
-  # The `JSON` scalar, written as it is.
+  # The `JSON` scalar, and what a custom scalar serializes to, written as it is.
   def complete(slot : Slot, picks : FieldGroup, v : Any) : Nil
-    if deeper?(v, MAX_DEPTH - slot.depth)
-      fail(slot, picks, too_deep)
+    if v.raw.nil?
+      complete(slot, picks, nil)
+    elsif bad = unwritable(v, MAX_DEPTH - slot.depth)
+      fail(slot, picks, bad)
     else
       leaf(slot, v)
     end

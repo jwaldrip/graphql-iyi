@@ -1,0 +1,75 @@
+module blog/posts
+
+# A post, and the `posts` it gives a user.
+
+import graphql/dsl::*
+import graphql/execution::{ObjectType, ID, Call, Later}
+import graphql/relay::{Node, GlobalID, Connection}
+import blog/app_ctx::{AppCtx}
+import blog/store::{PostRow}
+import blog/users::{User}
+
+# A struct of strings is `Share`, so a post can be published to other requests.
+pub struct Post
+  graphql_type implements: [Node], description: "A blog post"
+
+  field title : String
+  field body : String
+
+  def initialize(row : PostRow)
+    @key = row.key
+    @author = row.author
+    @title = row.title
+    @body = row.body
+  end
+
+  # Every author asked for in one request is read in one batch.
+  @[Field]
+  def author(ctx : AppCtx) : Later(User?)
+    ctx.users.load(@author).map { |row| row ? User.new(row) : nil }
+  end
+
+  @[Field(description: "Slow to count: ask with @defer")]
+  def readers(info : Call) : Later(Int32)
+    key = @key
+    info.async do
+      sleep(100)
+      key.size * 21
+    end
+  end
+
+  @[Field(description: "Slower: ask with @defer")]
+  def comments(info : Call) : Later(Array(String))
+    info.async do
+      sleep(400)
+      ["First.", "Read it twice."]
+    end
+  end
+
+  def self.find(key : String, ctx : AppCtx) : Post?
+    row = ctx.store.post(key)
+    row ? Post.new(row) : nil
+  end
+end
+
+impl Node for Post
+  @[Field]
+  def id : ID
+    GlobalID.new("Post", @key).to_id
+  end
+end
+
+# `on` is the user.
+pub class UserPosts
+  graphql_extend User
+
+  @[Field(description: "What this user wrote", complexity: 2)]
+  def posts(ctx : AppCtx, page : Page) : Connection(Post)
+    mine = [] of Post
+    ctx.store.posts.each do |row|
+      mine << Post.new(row) if row.author == on.key
+      nil
+    end
+    Connection(Post).of(mine, page)
+  end
+end

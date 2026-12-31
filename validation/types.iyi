@@ -1,7 +1,7 @@
 module validation/types
 
 import coercion
-import ast::{Value, ListValue, ObjectValue, TypeKind}
+import ast::{Value, ListValue, ObjectValue, TypeKind, Directive}
 import wire::{GraphQLError}
 import schema::{Schema, TypeDef, TypeRef, FieldDef, InputValueDef, DirectiveDef, introspection_type?}
 
@@ -41,6 +41,7 @@ class Checker
 
   def run : Array(GraphQLError)
     root_types
+    applied(@schema.applied, "SCHEMA")
     @schema.directives.values.each do |d|
       directive(d)
       nil
@@ -51,6 +52,46 @@ class Checker
     end
     finite_values
     @errors
+  end
+
+  # A directive applied in the schema: defined, allowed there, once unless repeatable, and
+  # given the arguments it takes. What is not defined would be left out of the exported SDL.
+  private def applied(list : Array(Directive), location : String) : Nil
+    seen = {} of String => Bool
+    list.each do |used|
+      d = @schema.directives[used.name]?
+      if d.nil?
+        report("Unknown directive \"@#{used.name}\".")
+      else
+        report("Directive \"@#{used.name}\" may not be used on #{location}.") unless d.locations.includes?(location)
+        report("The directive \"@#{used.name}\" can only be used once at this location.") if seen[used.name]? && !d.repeatable
+        seen[used.name] = true
+        directive_arguments(d, used)
+      end
+      nil
+    end
+  end
+
+  private def directive_arguments(d : DirectiveDef, used : Directive) : Nil
+    used.arguments.each do |a|
+      if takes = d.args.find { |x| x.name == a.name }
+        if @schema.type?(takes.type.name)
+          Coercion.check_default(@schema, takes.type, a.value, "Argument \"@#{d.name}(#{a.name}:)\" has invalid value").each do |e|
+            @errors << GraphQLError.new(e.text, "GRAPHQL_VALIDATION_FAILED", e.locations)
+            nil
+          end
+        end
+      else
+        report("Unknown argument \"#{a.name}\" on directive \"@#{d.name}\".")
+      end
+      nil
+    end
+    d.args.each do |takes|
+      if required?(takes) && !used.arguments.any? { |a| a.name == takes.name }
+        report("Argument \"@#{d.name}(#{takes.name}:)\" of type \"#{takes.type.to_s}\" is required, but it was not provided.")
+      end
+      nil
+    end
   end
 
   private def report(text : String) : Nil
@@ -95,7 +136,52 @@ class Checker
   private def directive(d : DirectiveDef) : Nil
     name(d.name)
     report("Directive @#{d.name} must include 1 or more locations.") if d.locations.empty?
+    report("Directive @#{d.name} cannot reference itself.") if references_itself?(d)
+    applied(d.directives, "DIRECTIVE_DEFINITION")
     arguments("@" + d.name, d.args)
+  end
+
+  # Whether using *d* uses *d*: through the directives on its definition, its arguments and
+  # their types (spec 3.13).
+  private def references_itself?(d : DirectiveDef) : Bool
+    used = [] of Directive
+    types = [] of String
+    taken(d, used, types)
+    seen = {} of String => Bool
+    seen_types = {} of String => Bool
+    while true
+      if u = used.pop?
+        return true if u.name == d.name
+        next if seen[u.name]?
+        seen[u.name] = true
+        if other = @schema.directives[u.name]?
+          taken(other, used, types)
+        end
+      elsif name = types.pop?
+        next if seen_types[name]?
+        seen_types[name] = true
+        t = @schema.type?(name)
+        next if t.nil?
+        used.concat(t.directives)
+        t.values.each { |v| used.concat(v.directives); nil }
+        t.input_fields.each do |f|
+          used.concat(f.directives)
+          types << f.type.name
+          nil
+        end
+      else
+        return false
+      end
+    end
+  end
+
+  private def taken(d : DirectiveDef, used : Array(Directive), types : Array(String)) : Nil
+    used.concat(d.directives)
+    d.args.each do |a|
+      used.concat(a.directives)
+      types << a.type.name
+      nil
+    end
   end
 
   # The arguments of a field or a directive; *owner* is `T.f` or `@d`.
@@ -110,6 +196,7 @@ class Checker
       report("The type of #{coordinate} must be Input Type but got: #{a.type.to_s}.") if input == false
       report("Required argument #{coordinate} cannot be deprecated.") if required?(a) && a.deprecated
       default(coordinate, a) if input == true
+      applied(a.directives, "ARGUMENT_DEFINITION")
       nil
     end
   end
@@ -169,6 +256,7 @@ class Checker
 
   private def type(t : TypeDef) : Nil
     name(t.name) unless introspection_type?(t.name)
+    applied(t.directives, location(t.kind))
     case t.kind
     when TypeKind::Object
       fields(t)
@@ -187,6 +275,17 @@ class Checker
     end
   end
 
+  private def location(kind : TypeKind) : String
+    case kind
+    when TypeKind::Scalar    then "SCALAR"
+    when TypeKind::Object    then "OBJECT"
+    when TypeKind::Interface then "INTERFACE"
+    when TypeKind::Union     then "UNION"
+    when TypeKind::Enum      then "ENUM"
+    else                          "INPUT_OBJECT"
+    end
+  end
+
   private def fields(t : TypeDef) : Nil
     report("Type #{t.name} must define one or more fields.") if t.fields.empty?
     seen = {} of String => Bool
@@ -199,6 +298,7 @@ class Checker
         report("The type of #{coordinate} must be Output Type but got: #{f.type.to_s}.") if found.kind.input_object?
       end
       arguments(coordinate, f.args)
+      applied(f.directives, "FIELD_DEFINITION")
       nil
     end
   end
@@ -318,6 +418,7 @@ class Checker
       else
         name(v.name)
       end
+      applied(v.directives, "ENUM_VALUE")
       nil
     end
   end
@@ -334,6 +435,7 @@ class Checker
       report("The type of #{coordinate} must be Input Type but got: #{f.type.to_s}.") if input == false
       report("Required input field #{coordinate} cannot be deprecated.") if required?(f) && f.deprecated
       default(coordinate, f) if input == true
+      applied(f.directives, "INPUT_FIELD_DEFINITION")
       if t.one_of
         report("OneOf input field #{coordinate} must be nullable.") if f.type.non_null?
         report("OneOf input field #{coordinate} cannot have a default value.") if f.default

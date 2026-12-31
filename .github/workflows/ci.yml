@@ -116,6 +116,15 @@ jobs:
         working-directory: examples
         shell: stoop sh --allow-network {0}
         run: iyi run typed.iyi | diff typed.out -
+      - name: Blog client is current
+        working-directory: examples
+        shell: stoop sh {0}
+        run: iyi run tools/gqlgen.iyi -- client --schema blog/schema.graphql --documents 'blog/*.graphql' --out blog/gen --check
+      # HTTP, WebSocket and a transport of its own (custom_transport.iyi), end to end.
+      - name: Blog
+        working-directory: examples
+        shell: stoop sh --allow-network {0}
+        run: iyi run blog/main.iyi -- check | diff blog.out -
       - name: By hand
         working-directory: examples
         shell: stoop sh --allow-network {0}

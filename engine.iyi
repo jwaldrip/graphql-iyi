@@ -69,9 +69,47 @@ pub class Engine(Q, M, S)
     p
   end
 
+  # The request's variables coerced, or why the operation cannot run with them.
+  private def variables(p : Prepared, op : OperationDefinition, request : Request) : Hash(String, Any) | Array(GraphQLError)
+    vars = Coercion.variables(@schema, op, request.variables)
+    return vars if vars.is_a?(Array(GraphQLError))
+    bad = Coercion.directive_nulls(@schema, p.document, op, vars)
+    bad.empty? ? vars : bad
+  end
+
   private def refuse(sink : Sink, errors : Array(GraphQLError)) : Nil
     sink.push(Payload.new(errors: errors))
     nil
+  end
+
+  # The operation a request runs with its variables coerced, or why it does not run.
+  private def ready(request : Request) : Tuple(Prepared, OperationDefinition, Hash(String, Any)) | Array(GraphQLError)
+    source = request.query
+    return [GraphQLError.new("Must provide query string.", "BAD_REQUEST")] if source.nil?
+    p = prepare(source)
+    return [p] if p.is_a?(GraphQLError)
+    ops = p.document.definitions.select { |d| d.is_a?(OperationDefinition) }
+    name = request.operation_name
+    op = ops.find { |d| d.is_a?(OperationDefinition) && (name.nil? || d.name == name) }
+    # The method is refused whatever else is wrong with the operation: a GET
+    # that would not be a query is a 405, not a validation answer.
+    if request.read_only && op.is_a?(OperationDefinition) && (name || ops.size == 1) && !op.kind.query?
+      return [GraphQLError.new("Only queries may run over GET.", "METHOD_NOT_ALLOWED")]
+    end
+    return p.errors unless p.errors.empty?
+    unless op.is_a?(OperationDefinition) && (name || ops.size == 1)
+      text = if name
+               "Unknown operation named \"#{name}\"."
+             elsif ops.empty?
+               "Must provide an operation."
+             else
+               "Must provide operation name if query contains multiple operations."
+             end
+      return [GraphQLError.new(text, "OPERATION_RESOLUTION_FAILURE")]
+    end
+    vars = variables(p, op, request)
+    return vars if vars.is_a?(Array(GraphQLError))
+    {p, op, vars}
   end
 
   private def unconfigured(sink : Sink, kind : String) : Nil
@@ -91,34 +129,18 @@ impl Service for Engine(Q, M, S) forall Q, M, S
     p.incremental ? Shape::Incremental : Shape::Single
   end
 
+  def refusals(request : Request) : Array(GraphQLError)
+    got = ready(request)
+    return got if got.is_a?(Array(GraphQLError))
+    Validation::Limits.check(@schema, got[0].document, got[1], got[2], @limits)
+  end
+
   def call(request : Request, sink : Sink) : Nil
     hooks = request.context.hooks
     hooks.each { |h| h.on_request(request) }
-    source = request.query
-    return refuse(sink, [GraphQLError.new("Must provide query string.", "BAD_REQUEST")]) if source.nil?
-    p = prepare(source)
-    return refuse(sink, [p]) if p.is_a?(GraphQLError)
-    ops = p.document.definitions.select { |d| d.is_a?(OperationDefinition) }
-    name = request.operation_name
-    op = ops.find { |d| d.is_a?(OperationDefinition) && (name.nil? || d.name == name) }
-    # The method is refused whatever else is wrong with the operation: a GET
-    # that would not be a query is a 405, not a validation answer.
-    if request.read_only && op.is_a?(OperationDefinition) && (name || ops.size == 1) && !op.kind.query?
-      return refuse(sink, [GraphQLError.new("Only queries may run over GET.", "METHOD_NOT_ALLOWED")])
-    end
-    return refuse(sink, p.errors) unless p.errors.empty?
-    unless op.is_a?(OperationDefinition) && (name || ops.size == 1)
-      text = if name
-               "Unknown operation named \"#{name}\"."
-             elsif ops.empty?
-               "Must provide an operation."
-             else
-               "Must provide operation name if query contains multiple operations."
-             end
-      return refuse(sink, [GraphQLError.new(text, "OPERATION_RESOLUTION_FAILURE")])
-    end
-    vars = Coercion.variables(@schema, op, request.variables)
-    return refuse(sink, vars) if vars.is_a?(Array(GraphQLError))
+    got = ready(request)
+    return refuse(sink, got) if got.is_a?(Array(GraphQLError))
+    p, op, vars = got
     over = Validation::Limits.check(@schema, p.document, op, vars, @limits)
     return refuse(sink, over) unless over.empty?
     hooks.each do |h|

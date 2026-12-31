@@ -195,16 +195,20 @@ pub struct IncrementalEntry
   getter items : Array(Any)?
   getter errors : Array(GraphQLError)
   getter extensions : Hash(String, Any)?
+  # The list index of the first of `items`, where known. V2 does not write it; Legacy sends it
+  # at the end of the path, and may send one item twice.
+  getter start : Int32?
 
-  def initialize(@id : String, @sub_path : Array(Any), @data : Any?, @items : Array(Any)?, @errors : Array(GraphQLError), @extensions : Hash(String, Any)? = nil)
+  def initialize(@id : String, @sub_path : Array(Any), @data : Any?, @items : Array(Any)?, @errors : Array(GraphQLError), @extensions : Hash(String, Any)? = nil, @start : Int32? = nil)
   end
 end
 
 pub struct CompletedEntry
   getter id : String
   getter errors : Array(GraphQLError)
+  getter extensions : Hash(String, Any)?
 
-  def initialize(@id : String, @errors : Array(GraphQLError) = [] of GraphQLError)
+  def initialize(@id : String, @errors : Array(GraphQLError) = [] of GraphQLError, @extensions : Hash(String, Any)? = nil)
   end
 end
 
@@ -254,6 +258,9 @@ pub class Payload
           e["data"] = p.data || Any.new(nil)
         end
         e["errors"] = Any.new(p.errors.map { |x| x.to_any }) unless p.errors.empty?
+        if x = p.extensions
+          e["extensions"] = Any.new(x)
+        end
         Any.new(e)
       })
     end
@@ -261,6 +268,9 @@ pub class Payload
       h["completed"] = Any.new(@completed.map { |p|
         e = {"id" => Any.new(p.id)}
         e["errors"] = Any.new(p.errors.map { |x| x.to_any }) unless p.errors.empty?
+        if x = p.extensions
+          e["extensions"] = Any.new(x)
+        end
         Any.new(e)
       })
     end
@@ -290,13 +300,15 @@ pub class Payload
       id = (i = e["id"]?) ? i.as_s? : nil
       items = (l = e["items"]?) ? l.as_a? : nil
       found = list(e["errors"]?).map { |x| GraphQLError.from_any(x) }
-      payload.incremental << IncrementalEntry.new(id || "", list(e["subPath"]?), e["data"]?, items, found)
+      extensions = (x = e["extensions"]?) ? x.as_h? : nil
+      payload.incremental << IncrementalEntry.new(id || "", list(e["subPath"]?), e["data"]?, items, found, extensions)
       nil
     end
     list(h["completed"]?).each do |e|
       id = (i = e["id"]?) ? i.as_s? : nil
       found = list(e["errors"]?).map { |x| GraphQLError.from_any(x) }
-      payload.completed << CompletedEntry.new(id || "", found)
+      extensions = (x = e["extensions"]?) ? x.as_h? : nil
+      payload.completed << CompletedEntry.new(id || "", found, extensions)
       nil
     end
     payload
@@ -323,6 +335,13 @@ pub trait Service
   # A request that will be refused is Single. Runs no resolver.
   def shape(request : Request) : Shape
     Shape::Unknown
+  end
+
+  # Why the request will not run, as far as can be said without running it or making its
+  # context; empty when nothing says so. A transport that answers before the result does
+  # asks first.
+  def refusals(request : Request) : Array(GraphQLError)
+    [] of GraphQLError
   end
 end
 

@@ -87,6 +87,11 @@ impl Service for PersistedQueries(S) forall S
     resolve(request) ? Shape::Single : @inner.shape(request)
   end
 
+  def refusals(request : Request) : Array(GraphQLError)
+    no = resolve(request)
+    no ? [no] : @inner.refusals(request)
+  end
+
   def call(request : Request, sink : Sink) : Nil
     if no = resolve(request)
       sink.push(Payload.new(errors: [no]))
@@ -128,6 +133,11 @@ impl Service for TrustedDocuments(S) forall S
 
   def shape(request : Request) : Shape
     resolve(request) ? Shape::Single : @inner.shape(request)
+  end
+
+  def refusals(request : Request) : Array(GraphQLError)
+    no = resolve(request)
+    no ? [no] : @inner.refusals(request)
   end
 
   def call(request : Request, sink : Sink) : Nil

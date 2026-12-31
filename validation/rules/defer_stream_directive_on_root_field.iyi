@@ -33,12 +33,13 @@ pub class DeferStreamDirectiveOnRootFieldRule
           @ctx.report.error("Stream directive cannot be used on root #{kind} type \"#{root}\".", [stream.loc])
         end
       when FragmentSpread
+        # Each spread's own `@defer`, before asking whether the fragment has been walked.
+        clean = false if refuse_defer(s.directives, kind, root)
         next if visited.includes?(s.name)
         visited << s.name
         names << s.name
         d = @ctx.fragment(s.name)
         next unless d
-        clean = false if refuse_defer(s.directives, kind, root)
         open << Open.new(d.selections, nil) unless @checked.includes?(s.name)
       when InlineFragment
         clean = false if refuse_defer(s.directives, kind, root)

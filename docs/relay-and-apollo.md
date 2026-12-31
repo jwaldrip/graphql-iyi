@@ -36,7 +36,8 @@ For subscriptions over HTTP, `HttpLink` asks for `subscriptionSpec=1.0` itself.
 ## Relay
 
 Relay's compiler knows only the directives the schema file declares, so export it with
-`Sdl.print(engine.schema, incremental: true)`, which declares `@defer` and `@stream`.
+`Sdl.print(engine.schema, incremental: true)` or `gqlgen sdl --schema ... --incremental`, which
+declare `@defer` and `@stream`.
 
 Relay leaves the network to the application, so `@defer` and `@stream` work only if the network
 function reads the response and hands Relay one `{label, path, data}` for each deferred fragment or

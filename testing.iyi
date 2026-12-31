@@ -67,4 +67,8 @@ impl Service for WithContext
   def shape(request : Request) : Shape
     @service.shape(request)
   end
+
+  def refusals(request : Request) : Array(GraphQLError)
+    @service.refusals(request)
+  end
 end

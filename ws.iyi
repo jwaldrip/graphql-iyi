@@ -7,6 +7,7 @@ import std/json::{JSON, Any}
 import std/text
 import wire::{Service, Sink, Request, Payload, Context, GraphQLError, Incremental, BlockSink}
 import encoding::{Encoder, Decoder}
+import cache
 import http/guard
 import http/options::{HTTPOptions}
 
@@ -69,7 +70,9 @@ end
 pub def request_of(h : Hash(String, Any)) : Request | GraphQLError
   r = Request.new
   r.query = string_member(h, "query")!
-  r.operation_name = string_member(h, "operationName")!
+  name = string_member(h, "operationName")!
+  # An empty string is the parameter left out (GraphQL over HTTP, 4).
+  r.operation_name = name && !name.empty? ? name : nil
   document = string_member(h, "documentId")!
   document = string_member(h, "doc_id")! if document.nil?
   document = string_member(h, "id")! if document.nil?
@@ -390,6 +393,8 @@ class Session
       return false
     end
     op.answered = true
+    # A cache hint is for `Cache-Control`, which a socket's message has none of.
+    ::GraphqlIyi::Cache.take(payload)
     values = encoder.encode(payload)
     i = 0
     while i < values.size
@@ -464,8 +469,8 @@ end
 
 # --- the client ----------------------------------------------------------------------------------
 
-# What has arrived for one of a `WSTransport`'s operations and not been read.
-class Inbox
+# :nodoc: what has arrived for one operation of a multiplexed transport and not been read.
+pub class Inbox
   getter answers : Incoming
   getter items : Array(Payload)
   # Holds one token while there is something new to look at.
@@ -595,7 +600,10 @@ pub class WSTransport
         @socket.close
         break
       end
-      handle(got.data)
+      unless handle(got.data)
+        @socket.close(4400, "Invalid message received")
+        break
+      end
     end
     nil
   end
@@ -616,13 +624,15 @@ pub class WSTransport
     nil
   end
 
-  private def handle(data : String) : Nil
+  # False when the message is not one of the protocol's.
+  private def handle(data : String) : Bool
     parsed = JSON.parse?(data)
     h = parsed ? parsed.as_h? : nil
-    return unless h
+    return false unless h
     kind = (k = h["type"]?) ? k.as_s? : nil
     id = (i = h["id"]?) ? i.as_s? : nil
     case kind
+    when "pong"
     when "connection_ack"
       @ready.send(true) if @ready.send_ready?
     when "ping"
@@ -648,8 +658,11 @@ pub class WSTransport
         @inboxes.delete(id)
         box.finish
       end
+    else
+      return false
     end
-    nil
+    return false if id.nil? && (kind == "next" || kind == "error" || kind == "complete")
+    true
   end
 
   private def write(message : Hash(String, Any)) : Bool

@@ -112,6 +112,14 @@ class Rules
       else
         @type_names[name] = definition.name_loc
       end
+      if name.starts_with?("__")
+        report("Name \"#{name}\" must not begin with \"__\", which is reserved by GraphQL introspection.", definition.name_loc)
+      end
+    end
+    if definition.kind.scalar? && builtin_scalar?(name)
+      if d = definition.directives.find { |x| x.name == "specifiedBy" }
+        report("The built-in scalar \"#{name}\" must not be given \"@specifiedBy\".", d.loc)
+      end
     end
     if definition.kind.enum?
       definition.values.each do |v|
@@ -269,6 +277,16 @@ class Rules
         nil
       end
     end
+    # The two the model reads into fields of its own take a string.
+    if (name == "deprecated" && a_reason?(used)) || name == "specifiedBy"
+      used.arguments.each do |a|
+        v = a.value
+        unless v.is_a?(StringValue) || v.is_a?(Variable)
+          report("Argument \"@#{name}(#{a.name}:)\" has invalid value: a String is required, found: #{language_value(v)}.", a.loc)
+        end
+        nil
+      end
+    end
     seen = {} of String => Loc
     told = {} of String => Bool
     used.arguments.each do |a|
@@ -294,6 +312,14 @@ class Rules
         nil
       end
     end
+  end
+
+  private def a_reason?(used : Directive) : Bool
+    used.arguments.any? { |a| a.name == "reason" }
+  end
+
+  private def language_value(v : Value) : String
+    Language.print_value(v)
   end
 
   # Recurses once per level of the literal, which the parser bounds.
@@ -485,7 +511,8 @@ def fill(schema : Schema, definition : TypeDefinition) : Nil
   nil
 end
 
-def extend_directive(schema : Schema, definition : DirectiveDefinition) : Nil
+# :nodoc: shared with `dsl`'s `sdl:`.
+pub def extend_directive(schema : Schema, definition : DirectiveDefinition) : Nil
   d = schema.directives[definition.name]?
   return nil if d.nil?
   applied = [] of Directive
@@ -513,7 +540,8 @@ def value_def(value : EnumValueDefinition) : EnumValueDef
   EnumValueDef.new(value.name, value.description, deprecation(value.directives), others(value.directives))
 end
 
-def directive_def(definition : DirectiveDefinition) : DirectiveDef
+# :nodoc: shared with `dsl`'s `sdl:`.
+pub def directive_def(definition : DirectiveDefinition) : DirectiveDef
   args = definition.arguments.map { |a| input_def(a) }
   DirectiveDef.new(definition.name, args, definition.locations, definition.repeatable, definition.description, deprecation(definition.directives), others(definition.directives))
 end
@@ -735,7 +763,8 @@ class Printer
   end
 end
 
-def string_value(value : String, block : Bool) : Value
+# :nodoc:
+pub def string_value(value : String, block : Bool) : Value
   made = [StringValue.new(value, block)] of Value
   made[0]
 end

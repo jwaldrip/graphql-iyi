@@ -1,0 +1,56 @@
+query Feed {
+  me {
+    name
+    email
+  }
+  posts(first: 2) {
+    totalCount
+    edges {
+      node {
+        ...PostCard
+      }
+    }
+    pageInfo {
+      hasNextPage
+    }
+  }
+}
+
+fragment PostCard on Post {
+  id
+  title
+  author {
+    name
+    email
+    posts {
+      totalCount
+    }
+  }
+}
+
+query Article($id: ID!) {
+  post(id: $id) {
+    title
+    ... @defer(label: "readers") {
+      readers
+    }
+    ... @defer(label: "comments") {
+      comments
+    }
+  }
+}
+
+mutation Publish($input: NewPost!) {
+  publish(input: $input) {
+    ...PostCard
+  }
+}
+
+subscription Published {
+  published {
+    title
+    author {
+      name
+    }
+  }
+}
