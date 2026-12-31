@@ -73,11 +73,13 @@ pub class Scaffold
     stand_ins(types, by_name)
     ordered = by_name.keys.sorted.map { |n| by_name[n] }
     name_types(ordered)
+    interfaces, circle = Sdl.interface_order(ordered.select { |t| t.kind == TypeKind::Interface })
+    @errors << circle if circle
     return "" unless @errors.empty?
     blocks = [] of String
     ordered.each { |t| enum_block(blocks, t) if t.kind == TypeKind::Enum; nil }
     ordered.each { |t| scalar_block(blocks, t) if t.kind == TypeKind::Scalar && @scalars[t.name]?.nil? && library_scalar(t.name).nil?; nil }
-    interfaces = interface_order(ordered)
+    # Each after those it implements, so what a shape asks of them is known.
     interfaces.each { |t| interface_block(blocks, t); nil }
     ordered.each { |t| input_block(blocks, t) if t.kind == TypeKind::InputObject; nil }
     ordered.each { |t| union_block(blocks, t) if t.kind == TypeKind::Union; nil }
@@ -338,7 +340,7 @@ pub class Scaffold
       nil
     end
     # The most basic first: its parameters' order is every implementer's.
-    supers = sorted_by_depth(supers)
+    supers = Sdl.interface_order(supers)[0]
     fields = [] of FieldDef
     supers.each do |i|
       i.fields.each do |f|
@@ -421,32 +423,6 @@ pub class Scaffold
       end
     end
     {ordered, notes.empty? ? nil : notes.join("\n")}
-  end
-
-  private def sorted_by_depth(types : Array(TypeDef)) : Array(TypeDef)
-    made = [] of TypeDef
-    names = types.map { |x| x.name }.sorted
-    names.each do |n|
-      add_interface(n, types, made)
-      nil
-    end
-    made
-  end
-
-  private def add_interface(name : String, types : Array(TypeDef), made : Array(TypeDef)) : Nil
-    return if made.any? { |x| x.name == name }
-    t = types.find { |x| x.name == name }
-    return if t.nil?
-    t.interfaces.sorted.each do |n|
-      add_interface(n, types, made) unless n == name
-      nil
-    end
-    made << t unless made.any? { |x| x.name == name }
-    nil
-  end
-
-  private def interface_order(ordered : Array(TypeDef)) : Array(TypeDef)
-    sorted_by_depth(ordered.select { |t| t.kind == TypeKind::Interface })
   end
 
   # ---- blocks ----
