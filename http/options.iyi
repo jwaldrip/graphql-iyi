@@ -13,8 +13,13 @@ pub struct HTTPOptions
   getter max_upload_size : Int32
   getter explorer : Bool
   getter heartbeat_ms : Int32
+  # The origins this server's own pages are served from, as a browser writes them
+  # ("https://api.example"). For a server behind a proxy that ends TLS or rewrites
+  # `Host`, and any server that should not guess. Only the WebSocket check reads it.
+  getter public_origins : List(String)
 
-  def initialize(origins : Array(String) = [] of String, @credentials : Bool = false, @require_preflight : Bool = true, @max_batch : Int32 = 0, @max_body : Int32 = 1048576, @max_uploads : Int32 = 0, @max_upload_size : Int32 = 10485760, @explorer : Bool = false, @heartbeat_ms : Int32 = 5000)
+  def initialize(origins : Array(String) = [] of String, @credentials : Bool = false, @require_preflight : Bool = true, @max_batch : Int32 = 0, @max_body : Int32 = 1048576, @max_uploads : Int32 = 0, @max_upload_size : Int32 = 10485760, @explorer : Bool = false, @heartbeat_ms : Int32 = 5000, public_origins : Array(String) = [] of String)
     @origins = List(String).new(origins)
+    @public_origins = List(String).new(public_origins)
   end
 end

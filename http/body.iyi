@@ -1,0 +1,50 @@
+module http/body
+
+import std/http
+import std/http::{HTTPError}
+import std/socket::{SocketError}
+
+# Reading a request's body without holding more of it than will be served.
+#
+# The limit bounds what is read from the connection only when the server leaves
+# the body there: give `Server.serve` `stream_bodies: true`. Otherwise std has
+# the whole body, up to the server's `max_body` (64 MiB), before any handler runs,
+# and a lower `max_body:` on `Server.serve` is what bounds that.
+
+# A body no longer than the limit.
+pub struct Body
+  getter text : String
+  # The request as whoever handles it next should see it: its body in hand.
+  getter request : ::Std::Http::Request
+
+  def initialize(@text : String, @request : ::Std::Http::Request)
+  end
+end
+
+# *request*'s body read to at most *limit* bytes. A longer one is an error of
+# status 413, found as soon as more than *limit* bytes have arrived; one that
+# cannot be read is of status 400.
+pub def read(request : ::Std::Http::Request, limit : Int32) : Body | HTTPError
+  reader = request.body_io
+  # Read already, so in hand or gone.
+  if reader.finished?
+    text = request.body
+    return too_large(limit) if text.bytesize > limit
+    return Body.new(text, request)
+  end
+  got = reader.read_all(limit.to_i64)
+  unless got.is_a?(String)
+    return too_large(limit) if got.is_a?(HTTPError) && got.status == 413
+    return HTTPError.new(got.message, 400)
+  end
+  # A body that was on the connection is no longer there for `Request#body`.
+  return Body.new(got, request) if request.body.bytesize == got.bytesize
+  held = ::Std::Http::Request.new(request.method, request.path, request.query, request.headers, got, request.version, remote_address: request.remote_address)
+  held.peer_certificates = request.peer_certificates
+  held.tls_resumed = request.tls_resumed?
+  Body.new(got, held)
+end
+
+def too_large(limit : Int32) : HTTPError
+  HTTPError.new("The body is over #{limit} bytes.", 413)
+end

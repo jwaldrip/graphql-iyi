@@ -11,6 +11,7 @@ import std/random::{Random}
 import cache
 import sse
 import encoding::{Encoder, Decoder}
+import http/body
 import http/explorer
 import http/guard
 import http/options::{HTTPOptions}
@@ -53,7 +54,8 @@ end
 # `@defer`, `@stream` and subscription responses are written as they are
 # produced. The block makes the request's context, once for each operation of a
 # batch, or answers a Response (a 401, a redirect) that is sent as it is, with
-# the CORS headers added.
+# the CORS headers added. A JSON body over `max_body` is 413: serve with
+# `stream_bodies: true` so that no more of it than that is ever read.
 pub def answer(service : Service, request : ::Std::Http::Request, options : HTTPOptions = HTTPOptions.new, &context : ::Std::Http::Request -> Context | Response) : Response
   got = route(service, request, options, context)
   ::GraphqlIyi::Http::Guard.headers(request, options).each do |name, value|
@@ -74,6 +76,14 @@ def route(service : Service, request : ::Std::Http::Request, options : HTTPOptio
   return explorer(request.path) if options.explorer && request.method == "GET" && browsing?(offers)
   if refused = ::GraphqlIyi::Http::Guard.refuse(request, options)
     return refused
+  end
+  # Read under the limit here; from now on the request has its body in hand.
+  if request.method == "POST" && json?(request.header("Content-Type"))
+    got = ::GraphqlIyi::Http::Body.read(request, options.max_body)
+    unless got.is_a?(::GraphqlIyi::Http::Body::Body)
+      return refusal(plain, got.status, got.reason, "BAD_REQUEST")
+    end
+    request = got.request
   end
   r = read_request(request, options, plain)
   return r if r.is_a?(Response)
@@ -188,9 +198,7 @@ def read_request(request : ::Std::Http::Request, options : HTTPOptions, plain : 
           ::GraphqlIyi::Http::Upload.read(request, options)
         else
           return refusal(plain, 415, "The content type must be application/json.", "BAD_REQUEST") unless json?(type)
-          text = request.body
-          return refusal(plain, 413, "The body is over #{options.max_body} bytes.", "BAD_REQUEST") if text.bytesize > options.max_body
-          parsed = JSON.parse?(text)
+          parsed = JSON.parse?(request.body)
           return refusal(plain, 400, "The body must be JSON.", "BAD_REQUEST") if parsed.nil?
           from_body(parsed, options.max_batch)
         end
@@ -379,7 +387,13 @@ def single(service : Service, r : Request, reply : Reply) : Response
   end
   status = status_of(payload, reply)
   headers["Allow"] = "POST" if status == 405
-  json(status, payload.to_any, reply, headers)
+  got_back = json(status, payload.to_any, reply, headers)
+  # Kept by one viewer's browser (`CacheHints(private_max_age: true)`): not for the next
+  # one, as far as the usual credentials say who that is.
+  if (kept = headers["Cache-Control"]?) && kept.ends_with?("private")
+    got_back.headers["Vary"] = "Accept, Authorization, Cookie"
+  end
+  got_back
 end
 
 # Section 5.4. With data it is 200, or 294 (partial success) with errors beside
