@@ -1,0 +1,11 @@
+query: Ada <ada@example.com> reads 2 of 2: Notes on the engine by Ada <ada@example.com> (posts: 1); Compilers by Grace <hidden> (posts: 1) [Not allowed to read email.]
+loader: the authors of both posts were read in one batch
+deferred state 1: Notes on the engine, readers ..., comments ...
+deferred state 2: Notes on the engine, readers 42, comments ...
+deferred state 3: Notes on the engine, readers 42, comments First. Read it twice.
+mutation: published Shipping by Ada <ada@example.com> (posts: 2)
+mutation: published Second thoughts by Ada <ada@example.com> (posts: 3)
+event: Shipping by Ada
+event: Second thoughts by Ada
+custom transport: nobody reads 2 of 4: Notes on the engine by Ada <hidden> (posts: 3); Compilers by Grace <hidden> (posts: 1) [Not allowed to read email.]
+BLOG OK

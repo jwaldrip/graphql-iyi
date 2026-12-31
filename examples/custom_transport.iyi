@@ -1,0 +1,77 @@
+module custom_transport
+
+# A transport of your own: newline-delimited JSON over TCP, one connection per
+# request. A client transport implements `Service`; a server one is a loop that
+# builds a `Request`, calls the service and writes what the sink is given.
+
+import std/socket::{IyiSocket}
+import std/json::{JSON, Any}
+import graphql/wire::{Service, Sink, BlockSink, Request, Payload, Context, GraphQLError}
+import graphql/ws::{request_of, payload_of}
+
+pub class Lines
+  def initialize(@port : Int32)
+  end
+end
+
+impl Service for Lines
+  def call(request : Request, sink : Sink) : Nil
+    socket = IyiSocket.connect("127.0.0.1", @port)
+    unless socket.is_a?(IyiSocket)
+      sink.push(Payload.new(errors: [GraphQLError.new("No server.", "NETWORK_ERROR")]))
+      return
+    end
+    socket.send(Any.new(payload_of(request)).to_json + "\n")
+    each_line(socket) do |line|
+      parsed = JSON.parse?(line)
+      payload = parsed ? Payload.from_any(parsed) : nil
+      payload ? sink.push(payload) : false
+    end
+    socket.close
+  end
+end
+
+# Gives the block each line *socket* sends until the block answers false or the peer closes.
+def each_line(socket : IyiSocket, &block : String -> Bool) : Nil
+  held = ""
+  while true
+    got = socket.read(65536)
+    break unless got.is_a?(String) && got.bytesize > 0
+    held += got
+    while at = held.byte_index("\n")
+      # `byte_index` and `[]` both count bytes.
+      return unless block.call(held[0, at])
+      held = held[at + 1, held.bytesize - at - 1]
+    end
+  end
+  nil
+end
+
+# Serves *service* on *listener* until it closes; *context* makes each request's.
+pub def serve(listener : IyiSocket, service : Service, context : -> Context) : Nil
+  group do |g|
+    while true
+      socket = listener.accept
+      break unless socket.is_a?(IyiSocket)
+      answer(g, socket, service, context)
+    end
+  end
+end
+
+# A def of its own: a local captured inside a loop body is one variable for every turn.
+def answer(g : IyiGroup, socket : IyiSocket, service : Service, context : -> Context) : Nil
+  g.spawn(unit: :same) do
+    each_line(socket) do |line|
+      parsed = JSON.parse?(line)
+      request = (h = parsed ? parsed.as_h? : nil) ? request_of(h) : nil
+      if request.is_a?(Request)
+        request.context = context.call
+        service.call(request, BlockSink.new(->(p : Payload) { socket.send(p.to_any.to_json + "\n").is_a?(Int32) }))
+      end
+      false
+    end
+    socket.close
+    nil
+  end
+  nil
+end

@@ -1,0 +1,25 @@
+module blog/app_ctx
+
+# One context per request: who is asking, and loaders that batch for that request.
+
+import graphql/execution::{Loader}
+import graphql/wire::{Context}
+import blog/store::{Store, UserRow}
+
+pub class AppCtx
+  getter store : Store
+  getter viewer : String?
+  getter users : Loader(String, UserRow)
+
+  def initialize(@store : Store, @viewer : String?)
+    @users = loader_of(@store)
+  end
+
+  # A `def` of its own, so the block captures the store and nothing else.
+  private def loader_of(store : Store) : Loader(String, UserRow)
+    Loader(String, UserRow).new { |keys| store.users(keys) }
+  end
+end
+
+impl Context for AppCtx
+end

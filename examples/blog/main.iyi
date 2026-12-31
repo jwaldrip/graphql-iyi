@@ -1,0 +1,171 @@
+module blog/main
+
+# The whole path: the engine behind HTTP, WebSocket and a transport of its own,
+# and the client gqlgen typed from `ops.graphql` talking to each.
+#
+#   iyi run blog/main.iyi           serves on :4000 (`X-Viewer: ada` signs in)
+#   iyi run blog/main.iyi -- check  runs every step and prints what came back
+
+import std/http
+import std/http::{Server, Response}
+import std/socket::{IyiSocket}
+import std/file
+import graphql/http
+import graphql/http::{HTTPTransport}
+import graphql/ws
+import graphql/ws::{WSTransport}
+import graphql/client::{Client}
+import graphql/pubsub::{PubSub}
+import graphql/sdl
+import graphql/execution::{ID}
+import graphql/wire::{Context}
+import custom_transport
+import custom_transport::{Lines}
+import blog/store::{Store}
+import blog/app_ctx::{AppCtx}
+import blog/posts::{Post}
+import blog/schema::{build_engine}
+import blog/gen/ops::{FeedQuery, FeedData, ArticleQuery, PublishMutation, PublishedSubscription}
+import blog/gen/types::{NewPost, PostCard}
+
+def check(ok : Bool, what : String) : Nil
+  return if ok
+  puts "BLOG FAILED: " + what
+  exit 1
+end
+
+# One feed, as both transports must answer it.
+def told(data : FeedData?) : String
+  return "no data" if data.nil?
+  me = data.me
+  posts = data.posts.edges.map do |edge|
+    node = edge.node
+    node ? card(node.post_card) : "-"
+  end
+  "#{me ? "#{me.name} <#{me.email || "hidden"}>" : "nobody"} reads #{posts.size} of #{data.posts.total_count || 0}: #{posts.join("; ")}"
+end
+
+def card(post : PostCard) : String
+  by = post.author
+  return post.title unless by
+  "#{post.title} by #{by.name} <#{by.email || "hidden"}> (posts: #{by.posts.total_count || 0})"
+end
+
+def feed(client : Client) : String
+  result = FeedQuery.new.run(client)
+  # Grace's email is hers alone: the field is null and says why.
+  errors = result.errors.map { |e| e.text }.uniq
+  "#{told(result.data)}#{errors.empty? ? "" : " [#{errors.join(", ")}]"}"
+end
+
+def deferred(client : Client) : Nil
+  states = 0
+  ArticleQuery.new(ID.new("p1")).each(client) do |result|
+    states += 1
+    check(result.errors.empty?, "the deferred query failed")
+    if (data = result.data) && (post = data.post)
+      readers = post.readers
+      comments = post.comments
+      puts "deferred state #{states}: #{post.title}, readers #{readers ? readers.readers.to_s : "..."}, comments #{comments ? comments.comments.join(" ") : "..."}"
+    end
+    true
+  end
+  check(states == 3, "the deferred query arrived in #{states} states")
+end
+
+# Subscribes over one socket, publishes twice over HTTP, and prints what arrived.
+def subscribed(g : IyiGroup, url : String, http : Client, bus : PubSub(Post)) : Nil
+  socket = WSTransport.connect(g, url)
+  check(socket.is_a?(WSTransport), "no WebSocket")
+  return unless socket.is_a?(WSTransport)
+  heard = [] of String
+  done = Channel(Nil).new(1)
+  g.spawn(unit: :same) do
+    PublishedSubscription.new.subscribe(Client.new(socket)) do |result|
+      if data = result.data
+        by = data.published.author
+        heard << "#{data.published.title} by #{by ? by.name : "-"}"
+      end
+      heard.size < 2
+    end
+    done.send(nil)
+    nil
+  end
+  while bus.subscribers("posts") == 0
+    sleep(5)
+  end
+  publish(http, "Shipping")
+  publish(http, "Second thoughts")
+  done.receive
+  socket.close
+  heard.each { |line| puts "event: " + line; nil }
+  check(heard.size == 2, "#{heard.size} events arrived")
+end
+
+def publish(client : Client, title : String) : Nil
+  result = PublishMutation.new(NewPost.new("...", title)).run(client)
+  data = result.data
+  check(result.errors.empty? && !data.nil?, "publishing failed")
+  puts "mutation: published #{card(data.publish.post_card)}" if data
+end
+
+def run_check : Nil
+  store = Store.new
+  bus = PubSub(Post).new
+  engine = build_engine(bus)
+  check(File.read("blog/schema.graphql") == GraphqlIyi::Sdl.print(engine.schema, sorted: true) + "\n", "blog/schema.graphql is not the engine's schema")
+
+  web = IyiSocket.listen("127.0.0.1", 0)
+  lines = IyiSocket.listen("127.0.0.1", 0)
+  url = "http://127.0.0.1:#{web.local_port}"
+  group do |g|
+    g.spawn do
+      Server.serve(web) do |request|
+        case request.path
+        when "/graphql" then GraphqlIyi::Http.answer(engine, request) { |r| AppCtx.new(store, r.header("X-Viewer")) }
+        when "/ws"      then GraphqlIyi::Ws.upgrade(engine, request) { |r, init| AppCtx.new(store, nil) }
+        else                 Response.new(404, "")
+        end
+      end
+    end
+    g.spawn(unit: :same) do
+      CustomTransport.serve(lines, engine, context_maker(store))
+    end
+
+    http = Client.new(HTTPTransport.new(url + "/graphql", {"X-Viewer" => "ada"}))
+    first = feed(http)
+    puts "query: " + first
+    check(store.batches == 1, "authors were read in #{store.batches} batches, not one")
+    puts "loader: the authors of both posts were read in one batch"
+    deferred(http)
+    subscribed(g, "ws://127.0.0.1:#{web.local_port}/ws", http, bus)
+
+    again = feed(http)
+    custom = Client.new(Lines.new(lines.local_port))
+    over_lines = feed(custom)
+    # Over the custom transport no one is signed in, so no email is shown.
+    puts "custom transport: " + over_lines
+    check(over_lines == again.gsub("ada@example.com", "hidden").gsub("Ada <hidden> reads", "nobody reads"), "the custom transport answered something else")
+    g.cancel_children
+  end
+  puts "BLOG OK"
+end
+
+def context_maker(store : Store) : -> Context
+  -> : Context { AppCtx.new(store, nil) }
+end
+
+def serve : Nil
+  store = Store.new
+  engine = build_engine(PubSub(Post).new)
+  puts "http://localhost:4000/graphql, ws://localhost:4000/ws"
+  Server.serve(IyiSocket.listen("127.0.0.1", 4000)) do |request|
+    case request.path
+    when "/graphql" then GraphqlIyi::Http.answer(engine, request) { |r| AppCtx.new(store, r.header("X-Viewer")) }
+    when "/ws"      then GraphqlIyi::Ws.upgrade(engine, request) { |r, init| AppCtx.new(store, nil) }
+    else                 Response.new(404, "")
+    end
+  end
+end
+
+Program.args.size > 0 && Program.args[0] == "check" ? run_check : serve

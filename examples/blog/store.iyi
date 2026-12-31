@@ -1,0 +1,93 @@
+module blog/store
+
+# The rows. One store serves every request, so what changes is behind a lock.
+
+import std/mutex::{Mutex}
+
+pub struct UserRow
+  getter key : String
+  getter name : String
+  getter email : String
+
+  def initialize(@key : String, @name : String, @email : String)
+  end
+end
+
+pub struct PostRow
+  getter key : String
+  getter author : String
+  getter title : String
+  getter body : String
+
+  def initialize(@key : String, @author : String, @title : String, @body : String)
+  end
+end
+
+pub class Store
+  def initialize
+    @posts = Mutex(Array(PostRow)).new do
+      [
+        PostRow.new("p1", "ada", "Notes on the engine", "It runs what it is given."),
+        PostRow.new("p2", "grace", "Compilers", "A translator for people."),
+      ]
+    end
+    # The size of each batch of users read.
+    @batches = Mutex(Array(Int32)).new { [] of Int32 }
+  end
+
+  def user(key : String) : UserRow?
+    case key
+    when "ada"   then UserRow.new("ada", "Ada", "ada@example.com")
+    when "grace" then UserRow.new("grace", "Grace", "grace@example.com")
+    else              nil
+    end
+  end
+
+  def users(keys : Array(String)) : Hash(String, UserRow)
+    size = keys.size
+    @batches.lock { |b| b << size; nil }
+    found = {} of String => UserRow
+    keys.each do |k|
+      if row = user(k)
+        found[k] = row
+      end
+      nil
+    end
+    found
+  end
+
+  def batches : Int32
+    n = @batches.get { |b| b.size }
+    n.is_a?(Int32) ? n : 0
+  end
+
+  def posts : Array(PostRow)
+    got = @posts.get { |p| p.size }
+    size = got.is_a?(Int32) ? got : 0
+    rows = [] of PostRow
+    i = 0
+    while i < size
+      if row = at(i)
+        rows << row
+      end
+      i += 1
+    end
+    rows
+  end
+
+  def post(key : String) : PostRow?
+    posts.find { |p| p.key == key }
+  end
+
+  def add(author : String, title : String, body : String) : PostRow
+    n = @posts.get { |p| p.size }
+    row = PostRow.new("p#{(n.is_a?(Int32) ? n : 0) + 1}", author, title, body)
+    @posts.lock { |p| p << row; nil }
+    row
+  end
+
+  private def at(i : Int32) : PostRow?
+    got = @posts.get { |p| p[i]? }
+    got.is_a?(PostRow) ? got : nil
+  end
+end
