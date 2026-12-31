@@ -3,7 +3,7 @@ name: CI
 on:
   pull_request:
   push:
-    branches: [main, slice/h2]
+    branches: [main]
   # A file trace cannot see the clock or the toolchain's own files, so every
   # command runs again each night.
   schedule:

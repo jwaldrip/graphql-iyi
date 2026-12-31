@@ -20,15 +20,8 @@ export async function run({ title, checks }) {
     const limit = new Promise((_, reject) => {
       timer = setTimeout(() => reject(new Error(`no result within ${CHECK_TIMEOUT_MS} ms`)), CHECK_TIMEOUT_MS);
     });
-    const real = globalThis.fetch;
-    globalThis.fetch = async (...args) => {
-      const res = await real(...args);
-      if (res.status === 294) console.log(`saw 294 in ${title} :: ${name}`);
-      return res;
-    };
     try {
       await Promise.race([body(), limit]);
-      globalThis.fetch = real;
     } catch (error) {
       failed.push({ name, error });
     } finally {
