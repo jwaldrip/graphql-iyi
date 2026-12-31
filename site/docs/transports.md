@@ -2,16 +2,18 @@
 
 One server can answer on all of them:
 
-```iyi interop/server.iyi
-  Server.serve(IyiSocket.listen("127.0.0.1", port)) do |request|
-    case request.path
-    when "/graphql" then GraphqlIyi::Http.answer(service, request, OPTIONS) { |r| AppCtx.from(r) }
-    when "/ws"      then GraphqlIyi::Ws.upgrade(service, request) { |r, init| AppCtx.init(init) }
-    when "/sse"     then streams.answer(service, request) { |r| AppCtx.from(r) }
-    else                 Response.new(404, "")
-    end
+```iyi site/samples/public.iyi
+Server.serve(IyiSocket.listen("127.0.0.1", 4000), stream_bodies: true) do |request|
+  case request.path
+  when "/graphql" then GraphqlIyi::Http.answer(service, request, OPTIONS) { |r| NoContext.new }
+  when "/ws"      then GraphqlIyi::Ws.upgrade(service, request, SOCKETS) { |r, init| NoContext.new }
+  when "/sse"     then streams.answer(service, request) { |r| NoContext.new }
+  else                 Response.new(404, "")
   end
+end
 ```
+
+[The whole of it](recipes.md#put-it-on-the-internet) is a recipe.
 
 ## HTTP
 
@@ -48,11 +50,30 @@ A multipart answer or an event stream has sent 200 before anything runs. A singl
 
 `Ws.upgrade` speaks `graphql-transport-ws`, and the older `subscriptions-transport-ws` unless you turn it off. The block sees `connection_init`'s payload. It runs once to admit the socket, where answering a `GraphQLError` closes it with 4403, and again for each operation, so that each has its own loaders.
 
-A browser sends cookies with a socket from any page. The `Origin` is therefore checked first, against `WSOptions`' `cors`.
+### Which pages may open a socket
+
+A browser sends cookies with a socket from any page and asks no one first, so the server checks `Origin`. A refused page gets 403.
+
+| `Origin` | Opens |
+|---|---|
+| None, so not a browser | Yes |
+| `https://` and this request's `Host` | Yes |
+| `http://` and this request's `Host` | Only on `localhost`, `*.localhost`, `127.0.0.1` or `[::1]` |
+| One in `origins` | Yes. Without `credentials`, your block does not see `Cookie` or `Authorization` |
+| Any other | Only under `*` without `credentials`, and also without those headers |
+
+Behind a proxy that rewrites `Host`, or on plain `http` under another name, say where your pages are with `public_origins`. It replaces the second and third rows:
+
+```iyi site/samples/public.iyi
+OPTIONS = HTTPOptions.new(public_origins: ["https://films.example"], max_body: 65536)
+SOCKETS = WSOptions.new(cors: OPTIONS)
+```
 
 ## Server-sent events
 
 `Sse.answer` gives each operation its own event stream. `Sse::Streams` also takes a reserved stream that carries many. Keep one `Streams` for the process.
+
+A GET on either runs queries only. A reserved stream that nobody opens is dropped after a minute, and [what waits on the streams is bounded](reference.md#event-stream-options) for each and for all of them.
 
 ## Clients that run against it
 

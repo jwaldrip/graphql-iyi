@@ -23,6 +23,10 @@
 - **Do not turn the depth limits off for strangers.** An operation uses stack for every level it nests, and without `max_depth` and `max_fragment_depth` a deep enough one ends the process. The defaults are safe.
 - **Integers past 64 bits in JSON variables arrive rounded,** because iyi's JSON reads them as floats. Send them as strings.
 - **Uploads are read into memory.** The size limit is the guard.
+- **`max_body` does not bound memory on its own.** `Server.serve` reads a whole body first, up to 64 MiB, unless it has `stream_bodies: true`. [Give it that](reference.md#bodies).
+- **`nodes` takes at most 1000 IDs.** More is a `BAD_USER_INPUT` error, and the length of the list counts toward the query's cost.
+- **Large queries are not cached.** One whose [estimated size](reference.md#what-is-held-in-memory) is over 2 MiB is parsed each time, and a persisted one over 64 KiB is sent each time.
+- **A page on plain `http` cannot open a WebSocket** except on this machine, until you name it in [`public_origins`](transports.md#which-pages-may-open-a-socket). The library cannot tell whether a request came over TLS.
 
 ## What iyi does not allow yet
 

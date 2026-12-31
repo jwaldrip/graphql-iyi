@@ -108,4 +108,6 @@ A labelled `@defer` is a nilable property. It is nil until every field in it has
 
 `HTTPTransport` takes `persisted: true` to send queries as hashes and `use_get: true` to send them by GET. It is for one thread.
 
+The two event stream clients hold at most `max_event` bytes of one event, 16777216 unless you say otherwise. A longer one ends an `SSETransport` operation with a `BAD_RESPONSE` error, and closes an `SSEStreamTransport`'s stream.
+
 There is no normalized cache.

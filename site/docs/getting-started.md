@@ -45,7 +45,7 @@ end
 engine = GraphqlIyi::Engine.build(query: Query.new)
 
 puts "http://localhost:4000/graphql"
-Server.serve(IyiSocket.listen("127.0.0.1", 4000)) do |request|
+Server.serve(IyiSocket.listen("127.0.0.1", 4000), stream_bodies: true) do |request|
   GraphqlIyi::Http.answer(engine, request) { |r| NoContext.new }
 end
 ```
@@ -67,6 +67,7 @@ curl -s localhost:4000/graphql -H 'content-type: application/json' \
 - `graphql_type` made each class a GraphQL object type, named after the class.
 - `field title : String` stores a value and exposes it. `String` is `String!` in GraphQL, and `String?` is `String`.
 - `@[Field]` exposed a method. Its parameters are the field's arguments, and `first : Int32 = 10` has a default that the schema shows.
+- `stream_bodies: true` leaves each body on the connection until the library reads it, so a body over [`max_body`](reference.md#http-options) is refused before the rest is read. Without it the server holds the whole body first, up to 64 MiB.
 - The block given to `Http.answer` makes the context for one request: who is asking, and the loaders that batch for them. `NoContext` is for a server that needs neither.
 
 ## Ask it without a server

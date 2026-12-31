@@ -1,0 +1,44 @@
+# A server for the open internet, behind a proxy that ends TLS. record.sh asks it
+# the questions docs/recipes.md shows.
+import std/http
+import std/http::{Server, Response}
+import std/socket::{IyiSocket}
+import graphql/dsl::*
+import graphql/engine
+import graphql/cache::{CacheHints}
+import graphql/http
+import graphql/http/options::{HTTPOptions}
+import graphql/sse::{Streams}
+import graphql/wire::{NoContext}
+import graphql/ws
+import graphql/ws::{WSOptions}
+
+class Query
+  graphql_type
+
+  @[Field(directives: "@cacheControl(maxAge: 60)")]
+  def motto : String
+    "Your classes are the schema."
+  end
+
+  @[Field(directives: "@cacheControl(maxAge: 60, scope: PRIVATE)")]
+  def seat : String
+    "14C"
+  end
+end
+
+OPTIONS = HTTPOptions.new(public_origins: ["https://films.example"], max_body: 65536)
+SOCKETS = WSOptions.new(cors: OPTIONS)
+
+engine = GraphqlIyi::Engine.build(query: Query.new)
+service = CacheHints(typeof(engine)).new(engine)
+streams = Streams.new(max_body: 65536, max_queued: 16777216)
+
+Server.serve(IyiSocket.listen("127.0.0.1", 4000), stream_bodies: true) do |request|
+  case request.path
+  when "/graphql" then GraphqlIyi::Http.answer(service, request, OPTIONS) { |r| NoContext.new }
+  when "/ws"      then GraphqlIyi::Ws.upgrade(service, request, SOCKETS) { |r, init| NoContext.new }
+  when "/sse"     then streams.answer(service, request) { |r| NoContext.new }
+  else                 Response.new(404, "")
+  end
+end
