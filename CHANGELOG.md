@@ -21,3 +21,4 @@
 - HTTP extras: batches, multipart uploads, CORS, a CSRF guard and an optional GraphiQL page; WebSocket upgrades check `Origin`; operations per socket and a client's unread payloads are capped; queries prefer JSON over SSE.
 - Codegen: `gqlgen client`, `server`, `sdl` and `manifest` write typed operations and server stubs from SDL, introspection JSON or a URL; open enums from any module and interfaces that implement interfaces now compile.
 - Sockets: a reserved SSE stream counts stopped operations that are still running against its limit.
+- `cql`: filter and order inputs from stored fields (`graphql_table`), GreenFairy operators with `_and`, `_or` and `_not`, custom filters, authorization on filtered and ordered fields, an in-memory adapter with keyset connections, and bound-argument SQL for Postgres, MySQL and SQLite behind a `Store` trait; no database dependency.
