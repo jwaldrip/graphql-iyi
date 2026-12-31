@@ -79,6 +79,39 @@ jobs:
       - shell: stoop sh {0}
         run: iyi fmt --check .
 
+  # What docs.iyi.dev does with a release: build the docs, then import each module
+  # alone from another package.
+  docs:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: jwaldrip/stoop@v0
+        with:
+          scope: docs
+          identity-env: IYI_VERSION
+      # Not wrapped: it installs the toolchain, which a skip would skip.
+      - name: Install iyi
+        shell: bash
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/iyilang/iyi/master/install.sh | IYI_PREFIX="$HOME/.iyi" sh
+          echo "$HOME/.iyi/bin" >> "$GITHUB_PATH"
+      - name: Docs build
+        shell: stoop sh {0}
+        run: iyi doc --json . > /dev/null
+      - name: Each module imports alone
+        shell: stoop sh {0}
+        run: |
+          package="$PWD"
+          consumer="$(mktemp -d)"
+          printf 'module consumer\n\nrequire github.com/jwaldrip/graphql-iyi v0.1.0 as graphql\n\nreplace github.com/jwaldrip/graphql-iyi => %s\n' "$package" > "$consumer/iyi.mod"
+          failed=0
+          for file in $(find . -name '*.iyi' ! -name '*_test.iyi' ! -path './cmd/*' ! -path './examples/*' ! -path './fixtures/*' ! -path './probes/*' ! -path './site/*' ! -path './interop/*'); do
+            module="${file#./}"
+            echo "import graphql/${module%.iyi}::*" > "$consumer/check.iyi"
+            (cd "$consumer" && iyi check check.iyi) || { echo "== ${module} does not import alone"; failed=1; }
+          done
+          exit "$failed"
+
   # The three runs PATH.md names.
   examples:
     runs-on: ubuntu-24.04
