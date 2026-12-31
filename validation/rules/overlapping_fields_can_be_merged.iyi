@@ -1,0 +1,747 @@
+module validation/rules/overlapping_fields_can_be_merged
+
+import std/set
+import ast::*
+import schema::{TypeRef, FieldDef}
+import validation/rules/walk::{Rule, Open, has_selection_set?, composite_type?}
+import validation/rules/context::{Checker}
+
+# Fields that share a response name can be answered as one.
+#
+# graphql-js v17.2.0's algorithm and its work budget, without fragment
+# arguments (the parser has none). Where graphql-js recurses, this keeps a list
+# of tasks: fragments can chain far deeper than a fiber's stack.
+
+# Work shared by every comparison in a document before validation gives up.
+BUDGET = 500_000
+# Longer names and reasons are cut in messages.
+MAX_DETAIL = 1000
+# Field locations kept on each side of a nested conflict.
+MAX_NODES = 20
+
+# One field as a selection set sees it.
+class Occurrence
+  getter id : Int32
+  # The type the field is read on, nil when unknown.
+  getter parent : String?
+  getter node : Field
+  getter found : FieldDef?
+  # A leaf without arguments or `@stream`.
+  getter simple : Bool
+  getter stream : Directive?
+  property args : String?
+  property stream_args : String?
+
+  def initialize(@id : Int32, @parent : String?, @node : Field, @found : FieldDef?, @simple : Bool, @stream : Directive?)
+  end
+end
+
+# The fields of one response name in one selection set.
+class Group
+  getter fields : Array(Occurrence)
+  property all_simple : Bool?
+
+  def initialize
+    @fields = [] of Occurrence
+  end
+end
+
+# A selection set's fields, inline fragments flattened into them, and the
+# fragments it spreads.
+class Collected
+  getter id : Int32
+  # The type the set was read on.
+  getter parent : String?
+  getter keys : Array(String)
+  getter groups : Hash(String, Group)
+  getter spreads : Array(FragmentSpread)
+  # The names spread, each once, and as a set.
+  getter spread_keys : Array(String)
+  getter spread_names : Set(String)
+  property fragments : Array(FragmentDefinition)?
+
+  def initialize(@id : Int32, @parent : String?)
+    @keys = [] of String
+    @groups = {} of String => Group
+    @spreads = [] of FragmentSpread
+    @spread_keys = [] of String
+    @spread_names = Set(String).new
+  end
+end
+
+class Conflict
+  getter name : String
+  getter reason : String
+  getter fields1 : Array(Loc)
+  getter fields2 : Array(Loc)
+
+  def initialize(@name : String, @reason : String, @fields1 : Array(Loc), @fields2 : Array(Loc))
+  end
+end
+
+class Sink
+  getter conflicts : Array(Conflict)
+
+  def initialize
+    @conflicts = [] of Conflict
+  end
+end
+
+trait Task
+  abstract def step(rule : OverlappingFieldsCanBeMergedRule) : Nil
+end
+
+# Each pair of fields of one response name in one set.
+class Within
+  def initialize(@set : Collected, @sink : Sink)
+    @key = 0
+    @i = 0
+    @j = 0
+  end
+end
+
+impl Task for Within
+  def step(rule : OverlappingFieldsCanBeMergedRule) : Nil
+    while @key < @set.keys.size
+      name = @set.keys[@key]
+      group = @set.groups[name]
+      fields = group.fields
+      if @j == 0
+        if fields.size < 2 || rule.all_simple?(group)
+          @key += 1
+          next
+        end
+        @i = 0
+        @j = 1
+      end
+      a = fields[@i]
+      b = fields[@j]
+      @j += 1
+      if @j >= fields.size
+        @i += 1
+        @j = @i + 1
+        if @j >= fields.size
+          @key += 1
+          @j = 0
+        end
+      end
+      rule.push(self)
+      rule.compare(false, name, a, b, @sink)
+      return nil
+    end
+    nil
+  end
+end
+
+# A set's spread fragments, each against the set's own fields and the fragments
+# after it.
+class SpreadWithin
+  def initialize(@set : Collected, @fragments : Array(FragmentDefinition), @sink : Sink)
+    @i = 0
+    @j = 0
+  end
+end
+
+impl Task for SpreadWithin
+  def step(rule : OverlappingFieldsCanBeMergedRule) : Nil
+    return nil if @i >= @fragments.size
+    if @j == 0
+      @j = @i + 1
+      rule.push(self)
+      rule.push(SelectionsAndFragment.new(false, @set, @fragments[@i], @sink))
+      return nil
+    end
+    if @j >= @fragments.size
+      @i += 1
+      @j = 0
+      rule.push(self)
+      return nil
+    end
+    other = @fragments[@j]
+    @j += 1
+    rule.push(self)
+    rule.push(TwoFragments.new(false, @fragments[@i], other, @sink))
+    nil
+  end
+end
+
+# Two sets' fields against each other, name by name.
+class Between
+  def initialize(@exclusive : Bool, @first : Collected, @second : Collected, @sink : Sink)
+    @names = nil
+    @n = 0
+    @i = 0
+    @j = 0
+    @open = false
+  end
+
+  @names : Array(String)?
+end
+
+impl Task for Between
+  def step(rule : OverlappingFieldsCanBeMergedRule) : Nil
+    names = @names
+    if names.nil?
+      names = rule.overlap(@first, @second)
+      @names = names
+    end
+    while @n < names.size
+      name = names[@n]
+      left = @first.groups[name]
+      right = @second.groups[name]
+      unless @open
+        if rule.skip_between?(left, right)
+          rule.spend(1)
+          @n += 1
+          next
+        end
+        @open = true
+        @i = 0
+        @j = 0
+      end
+      a = left.fields[@i]
+      b = right.fields[@j]
+      @j += 1
+      if @j >= right.fields.size
+        @j = 0
+        @i += 1
+        if @i >= left.fields.size
+          @open = false
+          @n += 1
+        end
+      end
+      rule.push(self)
+      rule.compare(@exclusive, name, a, b, @sink)
+      return nil
+    end
+    rule.overlap_spreads(@first, @second) unless @exclusive
+    nil
+  end
+end
+
+# A set against a fragment's fields, then against what the fragment spreads.
+class SelectionsAndFragment
+  def initialize(@exclusive : Bool, @set : Collected, @fragment : FragmentDefinition, @sink : Sink)
+  end
+end
+
+impl Task for SelectionsAndFragment
+  def step(rule : OverlappingFieldsCanBeMergedRule) : Nil
+    rule.spend(1)
+    return nil if @set.keys.empty? && (@exclusive || @set.spreads.empty?)
+    return nil if rule.compared?(@set, @fragment, @exclusive)
+    other = rule.fragment_set(@fragment)
+    return nil if other.id == @set.id
+    referenced = rule.fragments_of(other)
+    rule.push(EachWithSelections.new(@exclusive, @set, referenced, @sink)) unless referenced.empty?
+    rule.push(Between.new(@exclusive, @set, other, @sink))
+    nil
+  end
+end
+
+# `SelectionsAndFragment` for each fragment of a list.
+class EachWithSelections
+  def initialize(@exclusive : Bool, @set : Collected, @fragments : Array(FragmentDefinition), @sink : Sink)
+    @i = 0
+  end
+end
+
+impl Task for EachWithSelections
+  def step(rule : OverlappingFieldsCanBeMergedRule) : Nil
+    return nil if @i >= @fragments.size
+    fragment = @fragments[@i]
+    @i += 1
+    rule.push(self)
+    rule.push(SelectionsAndFragment.new(@exclusive, @set, fragment, @sink))
+    nil
+  end
+end
+
+# Two fragments' fields, then each against what the other spreads.
+class TwoFragments
+  def initialize(@exclusive : Bool, @first : FragmentDefinition, @second : FragmentDefinition, @sink : Sink)
+  end
+end
+
+impl Task for TwoFragments
+  def step(rule : OverlappingFieldsCanBeMergedRule) : Nil
+    rule.spend(2)
+    return nil if @first.object_id == @second.object_id
+    return nil if rule.paired?(@first, @second, @exclusive)
+    one = rule.fragment_set(@first)
+    two = rule.fragment_set(@second)
+    spread_one = rule.fragments_of(one)
+    spread_two = rule.fragments_of(two)
+    rule.push(EachPair.new(@exclusive, spread_one, [@second], @sink)) unless spread_one.empty?
+    rule.push(EachPair.new(@exclusive, [@first], spread_two, @sink)) unless spread_two.empty?
+    rule.push(Between.new(@exclusive, one, two, @sink))
+    nil
+  end
+end
+
+# `TwoFragments` for every pair of two lists.
+class EachPair
+  def initialize(@exclusive : Bool, @firsts : Array(FragmentDefinition), @seconds : Array(FragmentDefinition), @sink : Sink)
+    @i = 0
+    @j = 0
+  end
+end
+
+impl Task for EachPair
+  def step(rule : OverlappingFieldsCanBeMergedRule) : Nil
+    return nil if @i >= @firsts.size || @seconds.empty?
+    a = @firsts[@i]
+    b = @seconds[@j]
+    @j += 1
+    if @j >= @seconds.size
+      @j = 0
+      @i += 1
+    end
+    rule.push(self)
+    rule.push(TwoFragments.new(@exclusive, a, b, @sink))
+    nil
+  end
+end
+
+# The selection sets of two fields that are otherwise alike.
+class Subfields
+  def initialize(@exclusive : Bool, @one : Occurrence, @two : Occurrence, @sink : Sink)
+  end
+end
+
+impl Task for Subfields
+  def step(rule : OverlappingFieldsCanBeMergedRule) : Nil
+    first = rule.subset(@one)
+    spread_first = rule.fragments_of(first)
+    second = rule.subset(@two)
+    spread_second = rule.fragments_of(second)
+    rule.push(EachPair.new(@exclusive, spread_first, spread_second, @sink)) unless spread_first.empty? || spread_second.empty?
+    rule.push(EachWithSelections.new(@exclusive, second, spread_first, @sink)) unless spread_first.empty?
+    rule.push(EachWithSelections.new(@exclusive, first, spread_second, @sink)) unless spread_second.empty?
+    rule.push(Between.new(@exclusive, first, second, @sink))
+    nil
+  end
+end
+
+# Folds the conflicts below two fields into one at theirs.
+class Fold
+  def initialize(@name : String, @one : Loc, @two : Loc, @below : Sink, @sink : Sink)
+  end
+end
+
+impl Task for Fold
+  def step(rule : OverlappingFieldsCanBeMergedRule) : Nil
+    below = @below.conflicts
+    return nil if below.empty?
+    message = ""
+    i = 0
+    while i < below.size
+      message += " and " unless message.empty?
+      message += "subfields \"#{abbreviate(below[i].name)}\" conflict because #{below[i].reason}"
+      break if message.size > MAX_DETAIL
+      i += 1
+    end
+    first = [@one]
+    second = [@two]
+    below.each do |c|
+      retain(first, c.fields1)
+      retain(second, c.fields2)
+      nil
+    end
+    @sink.conflicts << Conflict.new(@name, abbreviate(message), first, second)
+    nil
+  end
+end
+
+# Adds the deepest of *more* while *into* has room.
+def retain(into : Array(Loc), more : Array(Loc)) : Nil
+  room = MAX_NODES - into.size
+  return nil if room <= 0
+  i = more.size > room ? more.size - room : 0
+  while i < more.size
+    into << more[i]
+    i += 1
+  end
+  nil
+end
+
+def abbreviate(text : String) : String
+  text.size > MAX_DETAIL ? text[0, MAX_DETAIL] + "..." : text
+end
+
+# A value written so that two literals that mean the same compare equal.
+def value_key(v : Value) : String
+  return "{" + arguments_key(v.fields) + "}" if v.is_a?(ObjectValue)
+  case v
+  when Variable     then "$" + v.name
+  when IntValue     then "i" + v.raw
+  when FloatValue   then "f" + v.raw
+  when StringValue  then (v.block ? "b" : "s") + v.value.size.to_s + ":" + v.value
+  when BooleanValue then v.value ? "true" : "false"
+  when EnumValue    then "e" + v.name
+  when ListValue    then "[" + v.items.map { |x| value_key(x) }.join(",") + "]"
+  else                   "null"
+  end
+end
+
+# Arguments by name, repeats in the order written.
+def arguments_key(args : Array(Argument)) : String
+  ordered = args.size < 2 ? args : stable(args)
+  ordered.map { |a| a.name + ":" + value_key(a.value) }.join(",")
+end
+
+def stable(args : Array(Argument)) : Array(Argument)
+  numbered = [] of Tuple(String, Int32)
+  i = 0
+  while i < args.size
+    numbered << {args[i].name, i}
+    i += 1
+  end
+  numbered.sorted { |a, b| a[0] == b[0] ? a[1] - b[1] : (a[0] < b[0] ? -1 : 1) }.map { |n| args[n[1]] }
+end
+
+pub class OverlappingFieldsCanBeMergedRule
+  def initialize(@ctx : Checker)
+    @budget = BUDGET
+    @stack = [] of Task
+    @sets = {} of UInt64 => Collected
+    @count = 0
+    @fields = 0
+    @with_selections = {} of String => Bool
+    @with_fragments = {} of String => Bool
+    @overlaps = {} of Int64 => Array(String)
+    @spread_overlaps = {} of Int64 => Int32
+    @ids = {} of UInt64 => Int32
+  end
+
+  # --- the engine of it ------------------------------------------------------
+
+  def push(task : Task) : Nil
+    @stack << task
+    nil
+  end
+
+  def spend(cost : Int32) : Nil
+    return nil if @budget < 0
+    @budget -= cost
+    @ctx.report.stop("Validation aborted.") if @budget < 0
+    nil
+  end
+
+  # Every conflict within one selection set.
+  def check(selections : Array(Selection)) : Nil
+    set = collect(@ctx.types.parent_type, selections)
+    sink = Sink.new
+    if !set.spreads.empty? && (!set.keys.empty? || set.spreads.size > 1)
+      push(SpreadWithin.new(set, fragments_of(set), sink))
+    end
+    push(Within.new(set, sink))
+    while !@stack.empty? && !@ctx.report.aborted
+      @stack.pop.step(self)
+    end
+    return nil if @ctx.report.aborted
+    sink.conflicts.each do |c|
+      locs = [] of Loc
+      c.fields1.each do |l|
+        locs << l
+        nil
+      end
+      c.fields2.each do |l|
+        locs << l
+        nil
+      end
+      @ctx.report.error("Fields \"#{abbreviate(c.name)}\" conflict because #{c.reason}. Use different aliases on the fields to fetch both if this was intentional.", locs)
+      nil
+    end
+    nil
+  end
+
+  # --- collecting ------------------------------------------------------------
+
+  private def known(name : String?) : String?
+    name && @ctx.schema.type?(name) ? name : nil
+  end
+
+  # A parsed set is read on one type; one a caller shares is read again for the
+  # other.
+  def collect(parent : String?, selections : Array(Selection)) : Collected
+    held = @sets[selections.object_id]?
+    return held if held && held.parent == parent
+    @count += 1
+    set = Collected.new(@count, parent)
+    open = [Open.new(selections, nil)]
+    types = [parent]
+    while !open.empty?
+      top = open[open.size - 1]
+      if top.index >= top.selections.size
+        open.pop
+        types.pop
+        next
+      end
+      s = top.selections[top.index]
+      top.index += 1
+      on = types[types.size - 1]
+      case s
+      when Field
+        add(set, on, s)
+      when FragmentSpread
+        if @ctx.fragment(s.name)
+          set.spreads << s
+          unless set.spread_names.includes?(s.name)
+            set.spread_names << s.name
+            set.spread_keys << s.name
+          end
+        end
+      when InlineFragment
+        condition = s.type_condition
+        open << Open.new(s.selections, nil)
+        types << (condition ? known(condition) : on)
+      end
+    end
+    @sets[selections.object_id] = set unless held
+    set
+  end
+
+  private def add(set : Collected, parent : String?, node : Field) : Nil
+    found = parent && composite_type?(@ctx.schema, parent) ? @ctx.schema.field_on(parent, node.name) : nil
+    stream = node.directives.find { |d| d.name == "stream" }
+    simple = node.arguments.empty? && !has_selection_set?(node) && stream.nil?
+    key = node.response_key
+    unless group = set.groups[key]?
+      group = Group.new
+      set.groups[key] = group
+      set.keys << key
+    end
+    @fields += 1
+    group.fields << Occurrence.new(@fields, parent, node, found, simple, stream)
+    nil
+  end
+
+  # The fragments a set spreads, each once.
+  def fragments_of(set : Collected) : Array(FragmentDefinition)
+    if held = set.fragments
+      return held
+    end
+    made = [] of FragmentDefinition
+    seen = Set(String).new
+    set.spreads.each do |s|
+      spend(1)
+      unless seen.includes?(s.name)
+        seen << s.name
+        if d = @ctx.fragment(s.name)
+          made << d
+        end
+      end
+      nil
+    end
+    set.fragments = made
+    made
+  end
+
+  def fragment_set(fragment : FragmentDefinition) : Collected
+    collect(known(fragment.type_condition), fragment.selections)
+  end
+
+  def subset(field : Occurrence) : Collected
+    found = field.found
+    collect(found ? known(found.type.name) : nil, field.node.selections)
+  end
+
+  # --- what was already compared ---------------------------------------------
+
+  private def fragment_id(fragment : FragmentDefinition) : Int32
+    if held = @ids[fragment.object_id]?
+      return held
+    end
+    id = @ids.size + 1
+    @ids[fragment.object_id] = id
+    id
+  end
+
+  private def pair(a : Int32, b : Int32) : Int64
+    a.to_i64 * 1_000_000_000_i64 + b.to_i64
+  end
+
+  # A pair compared while exclusive is compared again when it is not.
+  private def seen?(held : Bool?, exclusive : Bool) : Bool
+    return false if held.nil?
+    exclusive || !held
+  end
+
+  def compared?(set : Collected, fragment : FragmentDefinition, exclusive : Bool) : Bool
+    key = "#{set.id}:#{fragment_id(fragment)}"
+    return true if seen?(@with_selections[key]?, exclusive)
+    @with_selections[key] = exclusive
+    false
+  end
+
+  def paired?(a : FragmentDefinition, b : FragmentDefinition, exclusive : Bool) : Bool
+    x = fragment_id(a)
+    y = fragment_id(b)
+    return true if seen?(@with_fragments["#{x}:#{y}"]?, exclusive) || seen?(@with_fragments["#{y}:#{x}"]?, exclusive)
+    @with_fragments["#{x}:#{y}"] = exclusive
+    false
+  end
+
+  # The response names two sets both have.
+  def overlap(first : Collected, second : Collected) : Array(String)
+    return [] of String if first.keys.empty? || second.keys.empty?
+    key = pair(first.id, second.id)
+    if held = @overlaps[key]?
+      return held
+    end
+    made = [] of String
+    first.keys.each do |name|
+      spend(1)
+      made << name if second.groups.has_key?(name)
+      nil
+    end
+    @overlaps[key] = made
+    made
+  end
+
+  # Spreads of one fragment in both sets never conflict without arguments, but
+  # graphql-js charges for looking.
+  def overlap_spreads(first : Collected, second : Collected) : Nil
+    return nil if first.spread_keys.empty? || second.spread_keys.empty?
+    key = pair(first.id, second.id)
+    held = @spread_overlaps[key]?
+    if held.nil?
+      shared = 0
+      first.spread_keys.each do |name|
+        spend(1)
+        shared += 1 if second.spread_names.includes?(name)
+        nil
+      end
+      @spread_overlaps[key] = shared
+      held = shared
+    end
+    spend(held) if held > 0
+    nil
+  end
+
+  # --- fields ----------------------------------------------------------------
+
+  private def types_conflict?(one : TypeRef, two : TypeRef) : Bool
+    a = one
+    b = two
+    while true
+      return false if a.object_id == b.object_id
+      spend(1)
+      if a.wrap.list? || b.wrap.list?
+        return true unless a.wrap.list? && b.wrap.list?
+      elsif a.non_null? || b.non_null?
+        return true unless a.non_null? && b.non_null?
+      else
+        return false if a.name == b.name
+        return leaf?(a.name) || leaf?(b.name)
+      end
+      inner_a = a.of
+      inner_b = b.of
+      return false unless inner_a && inner_b
+      a = inner_a
+      b = inner_b
+    end
+    false
+  end
+
+  private def leaf?(name : String) : Bool
+    t = @ctx.schema.type?(name)
+    t ? t.kind.scalar? || t.kind.enum? : false
+  end
+
+  private def compatible?(a : Occurrence, b : Occurrence) : Bool
+    return false unless a.simple && b.simple && a.node.name == b.node.name
+    x = a.found
+    y = b.found
+    return x.nil? && y.nil? unless x && y
+    !types_conflict?(x.type, y.type)
+  end
+
+  def all_simple?(group : Group) : Bool
+    held = group.all_simple
+    return held unless held.nil?
+    first = group.fields[0]
+    made = group.fields.all? { |f| compatible?(first, f) }
+    group.all_simple = made
+    made
+  end
+
+  def skip_between?(left : Group, right : Group) : Bool
+    compatible?(left.fields[0], right.fields[0]) && (left.fields.size == 1 || all_simple?(left)) && (right.fields.size == 1 || all_simple?(right))
+  end
+
+  private def object?(name : String?) : Bool
+    return false unless name
+    t = @ctx.schema.type?(name)
+    t ? t.kind.object? : false
+  end
+
+  private def key_of(field : Occurrence) : String
+    if held = field.args
+      return held
+    end
+    spend(field.node.arguments.size)
+    made = arguments_key(field.node.arguments)
+    field.args = made
+    made
+  end
+
+  private def stream_key(field : Occurrence, stream : Directive) : String
+    if held = field.stream_args
+      return held
+    end
+    made = arguments_key(stream.arguments)
+    field.stream_args = made
+    made
+  end
+
+  # Whether two fields of one response name conflict, queueing what is below
+  # them when they do not.
+  def compare(parents_exclusive : Bool, name : String, a : Occurrence, b : Occurrence, sink : Sink) : Nil
+    p = a.parent
+    q = b.parent
+    exclusive = parents_exclusive || (p != q && object?(p) && object?(q))
+    spend(2)
+    return nil if compatible?(a, b)
+    unless exclusive
+      one = a.node.name
+      two = b.node.name
+      return conflict(sink, name, "\"#{abbreviate(one)}\" and \"#{abbreviate(two)}\" are different fields", a, b) if one != two
+      return conflict(sink, name, "they have differing arguments", a, b) if key_of(a) != key_of(b)
+    end
+    s = a.stream
+    t = b.stream
+    if s || t
+      reason = "they have overlapping stream directives"
+      if s && t && stream_key(a, s) == stream_key(b, t)
+        reason += ". See https://github.com/graphql/defer-stream-wg/discussions/100"
+      end
+      return conflict(sink, name, reason, a, b)
+    end
+    x = a.found
+    y = b.found
+    if x && y && types_conflict?(x.type, y.type)
+      return conflict(sink, name, "they return conflicting types \"#{x.type}\" and \"#{y.type}\"", a, b)
+    end
+    if has_selection_set?(a.node) && has_selection_set?(b.node)
+      below = Sink.new
+      push(Fold.new(name, a.node.loc, b.node.loc, below, sink))
+      push(Subfields.new(exclusive, a, b, below))
+    end
+    nil
+  end
+
+  private def conflict(sink : Sink, name : String, reason : String, a : Occurrence, b : Occurrence) : Nil
+    sink.conflicts << Conflict.new(name, reason, [a.node.loc], [b.node.loc])
+    nil
+  end
+end
+
+impl Rule for OverlappingFieldsCanBeMergedRule
+  def enter_selection_set(selections : Array(Selection)) : Nil
+    return nil if selections.empty?
+    return nil if selections.size == 1 && !selections[0].is_a?(InlineFragment)
+    check(selections)
+  end
+end

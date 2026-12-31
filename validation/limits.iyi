@@ -1,0 +1,290 @@
+module validation/limits
+
+import std/json::{Any}
+import ast::{Document, OperationDefinition, FragmentDefinition, Selection, Field, FragmentSpread, InlineFragment, Value, Variable, IntValue, ListValue}
+import wire::{GraphQLError, Location}
+import schema::{Schema, FieldDef, InputValueDef}
+
+# What an operation may cost. 0 is no limit.
+#
+# The executor uses stack for every level of an operation and a fiber has
+# 256 KiB of it: unguarded, the server process dies at 85 nested list fields,
+# 122 nested objects or 443 chained fragments. Keep `max_depth` and
+# `max_fragment_depth` well under those, and never 0 for untrusted clients.
+pub struct Limits
+  # Tokens in one document, refused while it is parsed.
+  getter max_tokens : Int32
+  # Nested fields on one path; fragments add no level. What is under `__schema`
+  # and `__type` may go to `INTROSPECTION_DEPTH` whatever this says, so that the
+  # standard introspection query of GraphiQL and code generators still runs.
+  getter max_depth : Int32
+  # The sum over the operation's fields of `complexity` (or 1) plus what is
+  # under the field, times its `first` or `last` argument or the length of a list
+  # of IDs it takes, the schema's defaults included. A field read on an
+  # interface costs what the dearest type implementing it would charge.
+  getter max_complexity : Int32
+  # Aliased fields, counted once for every place a fragment puts them.
+  getter max_aliases : Int32
+  # false refuses `__schema` and `__type`; `__typename` is always allowed.
+  getter introspection : Bool
+  # Fragments, spread or inline, inside one another on one path.
+  getter max_fragment_depth : Int32
+
+  def initialize(@max_tokens : Int32 = 15000, @max_depth : Int32 = 32, @max_complexity : Int32 = 100_000, @max_aliases : Int32 = 0, @introspection : Bool = true, @max_fragment_depth : Int32 = 64)
+  end
+end
+
+# How deep introspection may go under a smaller `max_depth`: the standard query is 15.
+INTROSPECTION_DEPTH = 32
+
+# Runs after variables are coerced and before any resolver, since a cost may depend on them.
+pub def check(schema : Schema, document : Document, operation : OperationDefinition, variables : Hash(String, Any), limits : Limits) : Array(GraphQLError)
+  return [] of GraphQLError if limits.max_depth <= 0 && limits.max_complexity <= 0 && limits.max_aliases <= 0 && limits.max_fragment_depth <= 0 && limits.introspection
+  walk = Walk.new(schema, document, variables)
+  total = walk.run(operation)
+  errors = [] of GraphQLError
+  at = [Location.new(operation.loc.line, operation.loc.column)]
+  if !limits.introspection && (name = walk.introspected)
+    errors << refusal("Introspection is disabled: \"#{name}\" is not allowed.", at)
+  end
+  if (name = walk.cycle) && (limits.max_depth > 0 || limits.max_fragment_depth > 0)
+    errors << refusal("Fragment \"#{name}\" spreads itself.", at)
+  end
+  if limits.max_depth > 0
+    meta = limits.max_depth > INTROSPECTION_DEPTH ? limits.max_depth : INTROSPECTION_DEPTH
+    if total.depth > limits.max_depth
+      errors << refusal("Operation is #{total.depth} fields deep, over the max_depth limit of #{limits.max_depth}.", at)
+    elsif total.meta > meta
+      errors << refusal("Operation is #{total.meta} fields deep in introspection, over the limit of #{meta}.", at)
+    end
+  end
+  if limits.max_fragment_depth > 0 && total.fragments > limits.max_fragment_depth
+    errors << refusal("Operation nests #{total.fragments} fragments, over the max_fragment_depth limit of #{limits.max_fragment_depth}.", at)
+  end
+  if limits.max_complexity > 0 && total.cost > limits.max_complexity
+    errors << refusal("Operation costs #{total.cost}, over the max_complexity limit of #{limits.max_complexity}.", at)
+  end
+  if limits.max_aliases > 0 && total.aliases > limits.max_aliases
+    errors << refusal("Operation has #{total.aliases} aliases, over the max_aliases limit of #{limits.max_aliases}.", at)
+  end
+  errors
+end
+
+def refusal(text : String, at : Array(Location)) : GraphQLError
+  GraphQLError.new(text, "GRAPHQL_VALIDATION_FAILED", at)
+end
+
+# Sums stop here: far past any limit, and short of overflowing when added.
+CEILING = 1_000_000_000_000_i64
+
+def add(a : Int64, b : Int64) : Int64
+  a + b > CEILING ? CEILING : a + b
+end
+
+def multiply(a : Int64, b : Int64) : Int64
+  b > 1 && a > CEILING // b ? CEILING : a * b
+end
+
+# One selection set being summed, and its totals once every selection is in.
+class Frame
+  getter selections : Array(Selection)
+  # The type the selections are read on; "" when the schema does not know it.
+  getter type : String
+  # What the set hangs from; nil for the operation's own.
+  getter origin : Selection?
+  property index : Int32
+  property depth : Int32
+  # The deepest path through `__schema` or `__type`; 0 when there is none.
+  property meta : Int32
+  property fragments : Int32
+  property cost : Int64
+  property aliases : Int64
+
+  def initialize(@selections : Array(Selection), @type : String, @origin : Selection?)
+    @index = 0
+    @depth = 0
+    @meta = 0
+    @fragments = 0
+    @cost = 0_i64
+    @aliases = 0_i64
+  end
+end
+
+# Sums an operation with a stack of its own, so that the check cannot overflow
+# on the operations it is there to refuse. A fragment is summed once however
+# often it is spread.
+class Walk
+  # The first `__schema` or `__type` asked for, and the first fragment found inside itself.
+  getter introspected : String?
+  getter cycle : String?
+
+  def initialize(@schema : Schema, document : Document, @variables : Hash(String, Any))
+    @definitions = {} of String => FragmentDefinition
+    document.definitions.each do |d|
+      @definitions[d.name] = d if d.is_a?(FragmentDefinition)
+      nil
+    end
+    @summed = {} of String => Frame
+    @open = {} of String => Bool
+    @stack = [] of Frame
+    @implementors = {} of String => Array(String)
+  end
+
+  def run(operation : OperationDefinition) : Frame
+    root = case
+           when operation.kind.query?    then @schema.query
+           when operation.kind.mutation? then @schema.mutation || ""
+           else                               @schema.subscription || ""
+           end
+    @stack << Frame.new(operation.selections, root, nil)
+    while true
+      top = @stack[@stack.size - 1]
+      if top.index < top.selections.size
+        s = top.selections[top.index]
+        top.index += 1
+        enter(top, s)
+      else
+        @stack.pop
+        return top if @stack.empty?
+        leave(@stack[@stack.size - 1], top)
+      end
+    end
+  end
+
+  private def enter(top : Frame, s : Selection) : Nil
+    case s
+    when Field
+      name = s.name
+      @introspected ||= name if name == "__schema" || name == "__type"
+      if s.selections.empty?
+        field(top, s, 0, 0, 0, 0_i64, 0_i64)
+      else
+        found = @schema.field_on(top.type, name)
+        @stack << Frame.new(s.selections, found ? found.type.name : "", s)
+      end
+    when InlineFragment
+      @stack << Frame.new(s.selections, s.type_condition || top.type, s)
+    when FragmentSpread
+      if done = @summed[s.name]?
+        fragment(top, done)
+      elsif @open.has_key?(s.name)
+        @cycle ||= s.name
+      elsif d = @definitions[s.name]?
+        @open[s.name] = true
+        @stack << Frame.new(d.selections, d.type_condition, s)
+      end
+    end
+    nil
+  end
+
+  private def leave(parent : Frame, child : Frame) : Nil
+    s = child.origin
+    case s
+    when Field          then field(parent, s, child.depth, child.meta, child.fragments, child.cost, child.aliases)
+    when InlineFragment then fragment(parent, child)
+    when FragmentSpread
+      @open.delete(s.name)
+      @summed[s.name] = child
+      fragment(parent, child)
+    end
+    nil
+  end
+
+  private def field(into : Frame, node : Field, depth : Int32, meta : Int32, fragments : Int32, cost : Int64, aliases : Int64) : Nil
+    charged = price(@schema.field_on(into.type, node.name), node, cost)
+    implementors(into.type).each do |name|
+      if f = @schema.field_on(name, node.name)
+        theirs = price(f, node, cost)
+        charged = theirs if theirs > charged
+      end
+      nil
+    end
+    if node.name == "__schema" || node.name == "__type"
+      # Its own depth counts against the introspection limit alone.
+      into.depth = 1 if into.depth < 1
+      into.meta = depth + 1 if depth + 1 > into.meta
+    else
+      into.depth = depth + 1 if depth + 1 > into.depth
+      into.meta = meta + 1 if meta > 0 && meta + 1 > into.meta
+    end
+    into.fragments = fragments if fragments > into.fragments
+    into.cost = add(into.cost, charged)
+    into.aliases = add(into.aliases, add(aliases, node.alias_name ? 1_i64 : 0_i64))
+    nil
+  end
+
+  private def fragment(into : Frame, child : Frame) : Nil
+    into.depth = child.depth if child.depth > into.depth
+    into.meta = child.meta if child.meta > into.meta
+    into.fragments = child.fragments + 1 if child.fragments + 1 > into.fragments
+    into.cost = add(into.cost, child.cost)
+    into.aliases = add(into.aliases, child.aliases)
+    nil
+  end
+
+  # The object types an interface can be, whose own definitions of a field are
+  # what run; none for any other type.
+  private def implementors(type : String) : Array(String)
+    if held = @implementors[type]?
+      return held
+    end
+    found = @schema.type?(type)
+    names = found && found.kind.interface? ? @schema.possible(type) : [] of String
+    @implementors[type] = names
+    names
+  end
+
+  # What a field costs under one definition of it, *cost* being what is under it.
+  private def price(found : FieldDef?, node : Field, cost : Int64) : Int64
+    own = found ? found.complexity || 1 : 1
+    multiply(add(own < 0 ? 0_i64 : own.to_i64, cost), found ? count(found, node) : 1_i64)
+  end
+
+  # How many times over a field's cost counts: the largest of `first`, `last` and
+  # the length of each list of IDs, and 1 when none says more.
+  private def count(found : FieldDef, node : Field) : Int64
+    most = 1_i64
+    found.args.each do |d|
+      pages = d.name == "first" || d.name == "last"
+      if pages || (d.type.list? && d.type.name == "ID")
+        n = pages ? number(effective(node, d)) : length(effective(node, d))
+        most = n > CEILING ? CEILING : n if n > most
+      end
+      nil
+    end
+    most
+  end
+
+  # What the resolver will get for an argument: what is written, a variable's
+  # value, or the schema's default when neither gives one.
+  private def effective(node : Field, d : InputValueDef) : Value | Any | Nil
+    written : Value? = nil
+    node.arguments.each do |a|
+      written = a.value if a.name == d.name
+      nil
+    end
+    if v = written
+      return v unless v.is_a?(Variable)
+      return @variables[v.name] if @variables.has_key?(v.name)
+    end
+    d.default
+  end
+
+  private def number(v : Value | Any | Nil) : Int64
+    case v
+    when IntValue then v.raw.to_i64? || (v.raw.starts_with?("-") ? 1_i64 : CEILING)
+    when Any      then v.as_i64? || 1_i64
+    else               1_i64
+    end
+  end
+
+  private def length(v : Value | Any | Nil) : Int64
+    case v
+    when ListValue then v.items.size.to_i64
+    when Any
+      items = v.as_a?
+      items ? items.size.to_i64 : 1_i64
+    else 1_i64
+    end
+  end
+end

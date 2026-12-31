@@ -1,0 +1,34 @@
+module validation/rules/unique_input_field_names
+
+import ast::*
+import validation/rules/walk::{Rule}
+import validation/rules/context::{Checker}
+
+# No object literal names a field twice.
+pub class UniqueInputFieldNamesRule
+  def initialize(@ctx : Checker)
+    @open = [] of Hash(String, Loc)
+  end
+end
+
+impl Rule for UniqueInputFieldNamesRule
+  def enter_object_value : Nil
+    @open << {} of String => Loc
+    nil
+  end
+
+  def leave_object_value : Nil
+    @open.pop
+    nil
+  end
+
+  def enter_object_field(node : Argument) : Nil
+    known = @open[@open.size - 1]
+    if first = known[node.name]?
+      @ctx.report.error("There can be only one input field named \"#{node.name}\".", [first, node.loc])
+    else
+      known[node.name] = node.loc
+    end
+    nil
+  end
+end

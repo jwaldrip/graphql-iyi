@@ -1,0 +1,11 @@
+fragment NodeBits on Node {
+  id
+  ... on Film {
+    title
+  }
+}
+
+fragment FilmBits on Film {
+  group
+  type
+}

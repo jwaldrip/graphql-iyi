@@ -1,0 +1,173 @@
+module audit_net_test
+
+# One case for each transport defect the conformance audit reproduced.
+
+import std/http
+import std/http::{Server, HTTP, Response}
+import std/socket::{IyiSocket}
+import std/websocket::{WebSocket}
+import std/json::{JSON, Any}
+import dsl::*
+import engine
+import testing
+import sse
+import sse::{Streams, SSETransport}
+import ws
+import ws::{WSTransport, request_of}
+import cache::{CacheHints}
+import http
+import http::{HTTPTransport}
+import http/options::{HTTPOptions}
+import client::{Client}
+import wire::{Request, Payload, GraphQLError, NoContext, UploadFile, stream}
+
+class Query
+  graphql_type
+  @[Field(directives: "@cacheControl(maxAge: 60)")]
+  def price : Int32
+    7
+  end
+end
+
+class Mutation
+  graphql_type
+  @[Field]
+  def size(file : UploadFile) : String
+    "#{file.filename} #{file.content_type} #{file.content.bytesize}"
+  end
+end
+
+# `size(file:)` as a typed client asks for it.
+class Size
+  graphql_data
+  field size : String
+end
+
+# Serves *use* every transport of one engine, its cache hints included.
+def served(&use : String -> Nil) : Nil
+  e = GraphqlIyi::Engine.build(query: Query.new, mutation: Mutation.new)
+  hinted = CacheHints(typeof(e)).new(e)
+  streams = Streams.new(4, 0)
+  options = HTTPOptions.new(max_uploads: 2)
+  socket = IyiSocket.listen("127.0.0.1", 0)
+  url = "http://127.0.0.1:#{socket.local_port}"
+  group do |g|
+    g.spawn do
+      Server.serve(socket) do |request|
+        case request.path
+        when "/events" then streams.answer(hinted, request) { |r| NoContext.new }
+        when "/sse"    then GraphqlIyi::Sse.answer(hinted, request, 0) { |r| NoContext.new }
+        else                GraphqlIyi::Http.answer(hinted, request, options) { |r| NoContext.new }
+        end
+      end
+    end
+    g.spawn(unit: :same) do
+      raise "the test took over 20 s" if sleep(20000).nil?
+      nil
+    end
+    use.call(url)
+    g.cancel_children
+  end
+  nil
+end
+
+def said(method : String, url : String, headers : Hash(String, String) = {} of String => String, body : String = "") : String
+  got = HTTP.request(method, url, headers, body)
+  raise "no answer: " + got.message unless got.is_a?(Response)
+  "#{got.status} #{got.body}"
+end
+
+def json : Hash(String, String)
+  {"Content-Type" => "application/json"}
+end
+
+test "an empty operationName is one left out" do
+  r = request_of({"query" => Any.new("{ price }"), "operationName" => Any.new("")})
+  assert r.is_a?(Request)
+  assert r.operation_name.nil? if r.is_a?(Request)
+end
+
+test "a single connection refuses on the POST what GraphQL over HTTP refuses" do
+  served do |url|
+    token = said("PUT", url + "/events").split(' ')[1]
+    headers = json
+    headers["X-GraphQL-Event-Stream-Token"] = token
+    invalid = said("POST", url + "/events", headers, %({"query":"{ nope }","extensions":{"operationId":"1"}}))
+    # graphql-sse's PROTOCOL.md leaves request problems to GraphQL over HTTP: section 5.4.
+    assert invalid.starts_with?("422 ")
+    assert invalid.includes?("GRAPHQL_VALIDATION_FAILED")
+    assert said("POST", url + "/events", headers, %({"query":"{","extensions":{"operationId":"2"}})).starts_with?("400 ")
+    assert said("POST", url + "/events", headers, %({"extensions":{"operationId":"3"}})).starts_with?("422 ")
+    # A `GET` that carries an operation runs it on the stream and opens none.
+    assert said("GET", url + "/events?query=%7Bprice%7D&extensions=%7B%22operationId%22%3A%224%22%7D&token=" + token).starts_with?("202 ")
+    assert said("GET", url + "/events?query=mutation%7Ba%7D&extensions=%7B%22operationId%22%3A%225%22%7D&token=" + token).starts_with?("405 ")
+  end
+end
+
+test "a cache hint never reaches an event stream" do
+  served do |url|
+    got = said("POST", url + "/sse", {"Content-Type" => "application/json", "Accept" => "text/event-stream"}, %({"query":"{ price }"}))
+    assert got.includes?(%(data: {"data":{"price":7}}))
+  end
+end
+
+test "a distinct client takes a complete event that has no data" do
+  socket = IyiSocket.listen("127.0.0.1", 0)
+  url = "http://127.0.0.1:#{socket.local_port}/"
+  group do |g|
+    g.spawn do
+      Server.serve(socket) do |request|
+        Response.new(200, "event: next\ndata: {\"data\":{\"a\":1}}\n\nevent: complete\n\n", {"Content-Type" => "text/event-stream"})
+      end
+    end
+    got = [] of String
+    stream(SSETransport.new(url), Request.new("{ a }")) do |p|
+      got << p.to_any.to_json
+      true
+    end
+    assert_eq %({"data":{"a":1}}), got.join(" ")
+    g.cancel_children
+  end
+end
+
+test "a socket client closes on a message that is not the protocol's" do
+  socket = IyiSocket.listen("127.0.0.1", 0)
+  url = "ws://127.0.0.1:#{socket.local_port}/"
+  closed = Channel(Int32).new(1)
+  group do |g|
+    g.spawn do
+      Server.serve(socket) do |request|
+        WebSocket.upgrade(request, ["graphql-transport-ws"]) do |ws|
+          ws.receive
+          ws.send(%({"type":"connection_ack"}))
+          ws.send("not json")
+          while ws.receive.is_a?(::Std::Websocket::Message)
+          end
+          code = ws.close_code
+          closed.send(code ? code.to_i32 : 0) if closed.send_ready?
+          nil
+        end
+      end
+    end
+    g.spawn(unit: :same) do
+      link = WSTransport.connect(g, url)
+      assert link.is_a?(WSTransport)
+      nil
+    end
+    assert_eq 4400, closed.receive
+    g.cancel_children
+  end
+end
+
+test "a typed client's file goes up as a multipart request" do
+  served do |url|
+    client = Client.new(HTTPTransport.new(url + "/graphql"))
+    file = UploadFile.new("a\"b.txt", "text/plain", "héllo")
+    request = Request.new("mutation($file: Upload!) { size(file: $file) }", variables: {"file" => GraphqlIyi::Dsl::Encode.from(file)})
+    result = client.call(request, Size)
+    assert_eq "", result.errors.map { |e| e.text }.join(";")
+    data = result.data
+    assert data.size == "a%22b.txt text/plain 6" if data
+    assert !data.nil?
+  end
+end

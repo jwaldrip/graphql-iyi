@@ -1,0 +1,361 @@
+module wire
+
+pub import std/json
+import std/json::{JSON, Any, Builder}
+
+pub struct Location
+  getter line : Int32
+  getter column : Int32
+
+  def initialize(@line : Int32, @column : Int32)
+  end
+end
+
+pub struct GraphQLError
+  getter text : String
+  getter code : String?
+  getter locations : Array(Location)
+  getter path : Array(Any)?
+  getter extensions : Hash(String, Any)?
+
+  def initialize(@text : String, @code : String? = nil, @locations : Array(Location) = [] of Location, @path : Array(Any)? = nil, @extensions : Hash(String, Any)? = nil)
+  end
+
+  def at(path : Array(Any), locations : Array(Location)) : GraphQLError
+    GraphQLError.new(@text, @code, locations, path, @extensions)
+  end
+
+  def to_any : Any
+    h = {"message" => Any.new(@text)}
+    unless @locations.empty?
+      h["locations"] = Any.new(@locations.map { |l| Any.new({"line" => Any.new(l.line.to_i64), "column" => Any.new(l.column.to_i64)}) })
+    end
+    if p = @path
+      h["path"] = Any.new(p)
+    end
+    ext = {} of String => Any
+    if e = @extensions
+      e.each { |k, v| ext[k] = v }
+    end
+    if c = @code
+      ext["code"] = Any.new(c)
+    end
+    h["extensions"] = Any.new(ext) unless ext.empty?
+    Any.new(h)
+  end
+
+  # The inverse of `to_any`, for an error another server wrote.
+  def self.from_any(v : Any) : GraphQLError
+    h = v.as_h? || {} of String => Any
+    code : String? = nil
+    extensions : Hash(String, Any)? = nil
+    if (x = h["extensions"]?) && (given = x.as_h?)
+      rest = {} of String => Any
+      given.each do |k, value|
+        k == "code" && (s = value.as_s?) ? (code = s) : (rest[k] = value)
+        nil
+      end
+      extensions = rest unless rest.empty?
+    end
+    locations = list(h["locations"]?).map do |l|
+      line = (x = l["line"]?) ? x.as_i? : nil
+      column = (y = l["column"]?) ? y.as_i? : nil
+      Location.new(line || 0, column || 0)
+    end
+    text = (m = h["message"]?) ? m.as_s? : nil
+    path = (p = h["path"]?) ? p.as_a? : nil
+    GraphQLError.new(text || "Unknown error.", code, locations, path, extensions)
+  end
+end
+
+# The elements of a JSON list that may be absent.
+def list(v : Any?) : Array(Any)
+  (v ? v.as_a? : nil) || [] of Any
+end
+
+impl Error for GraphQLError
+  def message : String
+    @text
+  end
+end
+
+# Called around one request. An instance belongs to one request, so it may hold state.
+pub trait Hooks
+  def on_request(request : Request) : Nil
+  end
+
+  # After validation: what a depth, cost or allowlist policy refuses. nil goes on.
+  def on_validated(request : Request) : GraphQLError?
+    nil
+  end
+
+  # *path* is the response path; nil lets the resolver run.
+  def before_field(parent : String, field : String, path : Array(Any)) : GraphQLError?
+    nil
+  end
+
+  def after_field(parent : String, field : String, path : Array(Any), error : GraphQLError?) : Nil
+  end
+
+  # The last word on an error before it is sent (masking, codes).
+  def on_error(error : GraphQLError) : GraphQLError
+    error
+  end
+
+  # Every payload, the incremental ones and each subscription event too.
+  def on_payload(payload : Payload) : Nil
+  end
+end
+
+# The application's per-request value. Implement it on any class.
+pub trait Context
+  def hooks : Array(Hooks)
+    [] of Hooks
+  end
+end
+
+pub class NoContext
+end
+
+impl Context for NoContext
+end
+
+# Which incremental format the caller can read. Off: @defer/@stream run inline.
+pub enum Incremental
+  Off
+  V2
+  Legacy
+end
+
+pub class Cancel
+  getter cancelled : Bool
+
+  def initialize
+    @cancelled = false
+    @hooks = [] of Proc(Nil)
+  end
+
+  def on_cancel(&block : -> Nil) : Nil
+    @cancelled ? block.call : (@hooks << block)
+    nil
+  end
+
+  def cancel : Nil
+    return if @cancelled
+    @cancelled = true
+    @hooks.each { |h| h.call }
+  end
+end
+
+pub class UploadFile
+  getter filename : String
+  getter content_type : String
+  getter content : String
+
+  def initialize(@filename : String, @content_type : String, @content : String)
+  end
+end
+
+pub class Request
+  property query : String?
+  property operation_name : String?
+  property variables : Hash(String, Any)
+  property extensions : Hash(String, Any)
+  property document_id : String?
+  property context : Context
+  property incremental : Incremental
+  property read_only : Bool
+  # Multipart upload parts by the token that stands for them in `variables`.
+  property uploads : Hash(String, UploadFile)
+  getter cancel : Cancel
+
+  def initialize(@query : String? = nil, @variables : Hash(String, Any) = {} of String => Any, @operation_name : String? = nil, @extensions : Hash(String, Any) = {} of String => Any, @context : Context = NoContext.new, @incremental : Incremental = Incremental::Off, @document_id : String? = nil, @read_only : Bool = false)
+    @cancel = Cancel.new
+    @uploads = {} of String => UploadFile
+  end
+end
+
+pub struct PendingEntry
+  getter id : String
+  getter path : Array(Any)
+  getter label : String?
+  # A stream's: how many items the client already has. Only Legacy writes it.
+  getter start : Int32
+  # A `@stream`'s rather than a `@defer`'s. Legacy writes a failed one differently.
+  getter stream : Bool
+
+  def initialize(@id : String, @path : Array(Any), @label : String?, @start : Int32 = 0, @stream : Bool = false)
+  end
+end
+
+pub struct IncrementalEntry
+  getter id : String
+  getter sub_path : Array(Any)
+  getter data : Any?
+  getter items : Array(Any)?
+  getter errors : Array(GraphQLError)
+  getter extensions : Hash(String, Any)?
+  # The list index of the first of `items`, where known. V2 does not write it; Legacy sends it
+  # at the end of the path, and may send one item twice.
+  getter start : Int32?
+
+  def initialize(@id : String, @sub_path : Array(Any), @data : Any?, @items : Array(Any)?, @errors : Array(GraphQLError), @extensions : Hash(String, Any)? = nil, @start : Int32? = nil)
+  end
+end
+
+pub struct CompletedEntry
+  getter id : String
+  getter errors : Array(GraphQLError)
+  getter extensions : Hash(String, Any)?
+
+  def initialize(@id : String, @errors : Array(GraphQLError) = [] of GraphQLError, @extensions : Hash(String, Any)? = nil)
+  end
+end
+
+# One message of a response. A plain response is one Payload with has_next nil.
+pub class Payload
+  property data : Any?
+  property has_data : Bool
+  property errors : Array(GraphQLError)
+  property extensions : Hash(String, Any)
+  property pending : Array(PendingEntry)
+  property incremental : Array(IncrementalEntry)
+  property completed : Array(CompletedEntry)
+  property has_next : Bool?
+
+  def initialize(@data : Any? = nil, @has_data : Bool = false, @errors : Array(GraphQLError) = [] of GraphQLError, @has_next : Bool? = nil)
+    @extensions = {} of String => Any
+    @pending = [] of PendingEntry
+    @incremental = [] of IncrementalEntry
+    @completed = [] of CompletedEntry
+  end
+
+  # The v0.2 shape, which is also the plain shape when nothing is incremental.
+  def to_any : Any
+    h = {} of String => Any
+    unless @errors.empty?
+      h["errors"] = Any.new(@errors.map { |e| e.to_any })
+    end
+    if @has_data
+      h["data"] = @data || Any.new(nil)
+    end
+    unless @pending.empty?
+      h["pending"] = Any.new(@pending.map { |p|
+        e = {"id" => Any.new(p.id), "path" => Any.new(p.path)}
+        if l = p.label
+          e["label"] = Any.new(l)
+        end
+        Any.new(e)
+      })
+    end
+    unless @incremental.empty?
+      h["incremental"] = Any.new(@incremental.map { |p|
+        e = {"id" => Any.new(p.id)}
+        e["subPath"] = Any.new(p.sub_path) unless p.sub_path.empty?
+        if i = p.items
+          e["items"] = Any.new(i)
+        else
+          e["data"] = p.data || Any.new(nil)
+        end
+        e["errors"] = Any.new(p.errors.map { |x| x.to_any }) unless p.errors.empty?
+        if x = p.extensions
+          e["extensions"] = Any.new(x)
+        end
+        Any.new(e)
+      })
+    end
+    unless @completed.empty?
+      h["completed"] = Any.new(@completed.map { |p|
+        e = {"id" => Any.new(p.id)}
+        e["errors"] = Any.new(p.errors.map { |x| x.to_any }) unless p.errors.empty?
+        if x = p.extensions
+          e["extensions"] = Any.new(x)
+        end
+        Any.new(e)
+      })
+    end
+    h["extensions"] = Any.new(@extensions) unless @extensions.empty?
+    n = @has_next
+    h["hasNext"] = Any.new(n) unless n.nil?
+    Any.new(h)
+  end
+
+  # The inverse of `to_any`: nil when *v* is not a response.
+  def self.from_any(v : Any) : Payload?
+    h = v.as_h?
+    return nil unless h && (h.has_key?("data") || h.has_key?("errors") || h.has_key?("hasNext"))
+    more = (n = h["hasNext"]?) ? n.as_bool? : nil
+    errors = list(h["errors"]?).map { |e| GraphQLError.from_any(e) }
+    payload = Payload.new(h["data"]?, h.has_key?("data"), errors, more)
+    if (x = h["extensions"]?) && (given = x.as_h?)
+      payload.extensions = given
+    end
+    list(h["pending"]?).each do |e|
+      id = (i = e["id"]?) ? i.as_s? : nil
+      label = (l = e["label"]?) ? l.as_s? : nil
+      payload.pending << PendingEntry.new(id || "", list(e["path"]?), label)
+      nil
+    end
+    list(h["incremental"]?).each do |e|
+      id = (i = e["id"]?) ? i.as_s? : nil
+      items = (l = e["items"]?) ? l.as_a? : nil
+      found = list(e["errors"]?).map { |x| GraphQLError.from_any(x) }
+      extensions = (x = e["extensions"]?) ? x.as_h? : nil
+      payload.incremental << IncrementalEntry.new(id || "", list(e["subPath"]?), e["data"]?, items, found, extensions)
+      nil
+    end
+    list(h["completed"]?).each do |e|
+      id = (i = e["id"]?) ? i.as_s? : nil
+      found = list(e["errors"]?).map { |x| GraphQLError.from_any(x) }
+      extensions = (x = e["extensions"]?) ? x.as_h? : nil
+      payload.completed << CompletedEntry.new(id || "", found, extensions)
+      nil
+    end
+    payload
+  end
+end
+
+# Where payloads go. False: the reader is gone, stop.
+pub trait Sink
+  abstract def push(payload : Payload) : Bool
+end
+
+# What kind of response a request will have, for a transport that must choose before it starts.
+pub enum Shape
+  Unknown
+  Single
+  Incremental
+  Events
+end
+
+# Anything that answers GraphQL requests: the engine, and every client transport.
+pub trait Service
+  abstract def call(request : Request, sink : Sink) : Nil
+
+  # A request that will be refused is Single. Runs no resolver.
+  def shape(request : Request) : Shape
+    Shape::Unknown
+  end
+
+  # Why the request will not run, as far as can be said without running it or making its
+  # context; empty when nothing says so. A transport that answers before the result does
+  # asks first.
+  def refusals(request : Request) : Array(GraphQLError)
+    [] of GraphQLError
+  end
+end
+
+pub class BlockSink
+  def initialize(@block : Proc(Payload, Bool))
+  end
+end
+
+impl Sink for BlockSink
+  def push(payload : Payload) : Bool
+    @block.call(payload)
+  end
+end
+
+pub def stream(service : Service, request : Request, &block : Payload -> Bool) : Nil
+  service.call(request, BlockSink.new(block))
+end

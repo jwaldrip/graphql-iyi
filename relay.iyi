@@ -1,0 +1,277 @@
+module relay
+
+import std/base64::{Base64}
+import std/json::{Any}
+import wire::{GraphQLError}
+import schema::{TypeRef, FieldDef}
+import ast::{TypeKind}
+import execution::{ObjectType, Call, ID}
+import dsl::{graphql_type, graphql_interface, field, Field, Registry, Page}
+
+# Relay's object identification: an object one `ID` finds again. Write the type's `id` in
+# `impl Node for User`, as `GlobalID.new("User", key).to_id`.
+pub trait Node : ObjectType
+  graphql_interface description: "An object with a globally unique ID."
+  @[Field]
+  abstract def id : ID
+end
+
+# What a `Node`'s `id` holds: the type's GraphQL name and its key, as Base64 of `type:key`.
+pub struct GlobalID
+  getter type : String
+  getter key : String
+
+  def initialize(@type : String, @key : String)
+  end
+
+  # An id that is not one `to_id` writes is `BAD_USER_INPUT`. A key may hold colons.
+  def self.decode(id : ID) : GlobalID | GraphQLError
+    text = Base64.decode?(id.value)
+    at = text.is_a?(String) ? text.index(":") : nil
+    return GraphQLError.new("Not a global ID.", "BAD_USER_INPUT") if !text.is_a?(String) || at.nil? || at == 0
+    # `index` and `[]` count bytes, so a key that is not ASCII is taken whole.
+    GlobalID.new(text[0, at], text[at + 1, text.bytesize - at - 1])
+  end
+
+  def to_id : ID
+    ID.new(Base64.encode(@type + ":" + @key))
+  end
+end
+
+# Where a page sits in its list, as the connections specification names it.
+pub struct PageInfo
+  graphql_type
+  field has_next_page : Bool
+  field has_previous_page : Bool
+  field start_cursor : String?
+  field end_cursor : String?
+
+  def initialize(@has_next_page : Bool, @has_previous_page : Bool, @start_cursor : String?, @end_cursor : String?)
+  end
+end
+
+# One object of a page and the cursor that names its position: `UserEdge` for `Edge(User)`.
+pub struct Edge(T)
+  getter node : T
+  getter cursor : String
+
+  def initialize(@node : T, @cursor : String)
+  end
+
+  def self.gql_name : String
+    T.gql_name + "Edge"
+  end
+
+  def self.gql_describe(reg : Registry) : Nil
+    if t = reg.open(TypeKind::Object, gql_name, nil)
+      t.fields << FieldDef.new("node", reg.ref(T).nullable)
+      t.fields << FieldDef.new("cursor", reg.ref(String))
+    end
+  end
+end
+
+impl ObjectType for Edge(T) forall T
+  def gql_type : String
+    Edge(T).gql_name
+  end
+
+  def gql_resolve(call : Call) : Nil
+    call.name == "node" ? call.complete(@node) : call.complete(@cursor)
+  end
+end
+
+# A page of a list. `edges` and `pageInfo` are what Relay asks for; `nodes` and
+# `totalCount` are what other clients ask for beside them. A connection with fields of its
+# own is an ordinary type.
+pub class Connection(T)
+  getter edges : Array(Edge(T))
+  getter page_info : PageInfo
+  @total : Int32?
+  @count : Proc(Int32)?
+
+  # For data already paged: the source has cut *edges* and knows *page_info*.
+  # `totalCount` is *total*, or null.
+  def initialize(@edges : Array(Edge(T)), @page_info : PageInfo, @total : Int32? = nil)
+  end
+
+  # `totalCount` is *total_count*'s answer. The block runs only when a query selects it.
+  def initialize(@edges : Array(Edge(T)), @page_info : PageInfo, &@count : -> Int32)
+  end
+
+  # Relay's slicing algorithm over a list already in memory. `totalCount` is its size.
+  # A cursor names a position in *items*; one that names none is ignored.
+  def self.of(items : Array(T), page : Page) : Connection(T)
+    from, upto = between(items.size, page)
+    lo, hi = window(from, upto, page)
+    Connection(T).new(cut(items, lo, hi), info(items.size, from, upto, lo, hi, page), items.size)
+  end
+
+  # The same, for a list that is a part of a longer one: `totalCount` is the block's.
+  def self.of(items : Array(T), page : Page, &total_count : -> Int32) : Connection(T)
+    from, upto = between(items.size, page)
+    lo, hi = window(from, upto, page)
+    Connection(T).new(cut(items, lo, hi), info(items.size, from, upto, lo, hi, page), &total_count)
+  end
+
+  # The block given to `new` runs on the first ask, and once.
+  def total_count : Int32?
+    if count = @count
+      @total = count.call
+      @count = nil
+    end
+    @total
+  end
+
+  # ApplyCursorsToEdges: what is left of `0...size` after `after`, then before `before`.
+  # A `before` that `after` removed is not among the edges, so it cuts nothing.
+  private def self.between(size : Int32, page : Page) : {Int32, Int32}
+    from = 0
+    upto = size
+    if a = page.after
+      if i = position(a, from, upto)
+        from = i + 1
+      end
+    end
+    if b = page.before
+      if i = position(b, from, upto)
+        upto = i
+      end
+    end
+    {from, upto}
+  end
+
+  # EdgesToReturn: `first` keeps the head of what is left, then `last` keeps the tail.
+  private def self.window(from : Int32, upto : Int32, page : Page) : {Int32, Int32}
+    first = page.first
+    last = page.last
+    # `Page.from` refuses these from a client; this is a `Page` built by hand.
+    raise "`first` and `last` must not be negative." if (first && first < 0) || (last && last < 0)
+    lo = from
+    hi = upto
+    hi = lo + first if first && hi - lo > first
+    lo = hi - last if last && hi - lo > last
+    {lo, hi}
+  end
+
+  # HasPreviousPage and HasNextPage. Both count what the cursors left, before `first` and
+  # `last` cut it. Without the count, a cursor that removed something answers true.
+  private def self.info(size : Int32, from : Int32, upto : Int32, lo : Int32, hi : Int32, page : Page) : PageInfo
+    first = page.first
+    last = page.last
+    previous = last ? upto - from > last : from > 0
+    following = first ? upto - from > first : upto < size
+    PageInfo.new(following, previous, lo < hi ? cursor(lo) : nil, lo < hi ? cursor(hi - 1) : nil)
+  end
+
+  private def self.cut(items : Array(T), lo : Int32, hi : Int32) : Array(Edge(T))
+    Array(Edge(T)).new(hi - lo) { |i| Edge(T).new(items[lo + i], cursor(lo + i)) }
+  end
+
+  private def self.cursor(at : Int32) : String
+    Base64.encode("cursor:#{at}")
+  end
+
+  # The position *text* is the cursor of, when it is in `from...upto`.
+  private def self.position(text : String, from : Int32, upto : Int32) : Int32?
+    plain = Base64.decode?(text)
+    return nil unless plain.is_a?(String) && plain.starts_with?("cursor:")
+    at = plain[7, plain.size - 7].to_i?
+    at && at >= from && at < upto && cursor(at) == text ? at : nil
+  end
+
+  def self.gql_name : String
+    T.gql_name + "Connection"
+  end
+
+  def self.gql_describe(reg : Registry) : Nil
+    if t = reg.open(TypeKind::Object, gql_name, nil)
+      t.fields << FieldDef.new("edges", reg.ref(Array(Edge(T))))
+      t.fields << FieldDef.new("nodes", reg.ref(Array(T)))
+      t.fields << FieldDef.new("pageInfo", reg.ref(PageInfo))
+      t.fields << FieldDef.new("totalCount", reg.ref(Int32).nullable)
+    end
+  end
+end
+
+impl ObjectType for Connection(T) forall T
+  def gql_type : String
+    Connection(T).gql_name
+  end
+
+  def gql_resolve(call : Call) : Nil
+    case call.name
+    when "edges"      then call.complete(@edges)
+    when "nodes"      then call.complete(@edges.map { |e| e.node })
+    when "pageInfo"   then call.complete(@page_info)
+    when "totalCount" then call.complete(total_count)
+    end
+  end
+end
+
+# Relay's mutation convention, one line in the input and one in the payload: the input
+# takes an optional `clientMutationId`, and the payload answers the one it was given.
+#
+#     class AddShipInput
+#       graphql_input
+#       client_mutation_id
+#       field name : String
+#     end
+#
+#     class AddShipPayload
+#       graphql_type
+#       client_mutation_id
+#       def initialize(@client_mutation_id : String?)
+#       end
+#     end
+pub macro client_mutation_id
+  ::GraphqlIyi::Dsl.field client_mutation_id : ::String?
+end
+
+# The most IDs `Query.nodes` looks up in one selection. `Limits` also charges the
+# length of the list to the operation's cost.
+MAX_NODES = 1000
+
+# What `nodes` answers for *asked* IDs before it looks any up.
+pub def refused_nodes(asked : Int32) : GraphQLError?
+  return nil if asked <= MAX_NODES
+  GraphQLError.new("nodes takes at most #{MAX_NODES} ids, not #{asked}.", "BAD_USER_INPUT")
+end
+
+# `Query.node(id:)` and `Query.nodes(ids:)` over types that write
+# `def self.find(key : String, ctx : AppCtx) : T | GraphQLError | Nil`.
+# A type whose `find` answers a `Later` needs a hand-written `node` that maps it.
+pub macro node_field(context, *types)
+  @[::GraphqlIyi::Dsl::Field(description: "Fetches an object by its global ID.")]
+  def node(ctx : {{ context }}, id : ::GraphqlIyi::Execution::ID) : ::GraphqlIyi::Relay::Node | ::GraphqlIyi::Wire::GraphQLError | Nil
+    g = ::GraphqlIyi::Relay::GlobalID.decode(id)
+    return g if g.is_a?(::GraphqlIyi::Wire::GraphQLError)
+    {% for t in types %}
+      return {{ t }}.find(g.key, ctx) if g.type == {{ t }}.gql_name
+    {% end %}
+    nil
+  end
+  @[::GraphqlIyi::Dsl::Field(description: "Fetches objects by their global IDs, null where there is none.")]
+  def nodes(ctx : {{ context }}, ids : Array(::GraphqlIyi::Execution::ID)) : Array(::GraphqlIyi::Relay::Node | ::GraphqlIyi::Wire::GraphQLError | Nil) | ::GraphqlIyi::Wire::GraphQLError
+    refused = ::GraphqlIyi::Relay.refused_nodes(ids.size)
+    return refused if refused
+    found = [] of ::GraphqlIyi::Relay::Node | ::GraphqlIyi::Wire::GraphQLError | Nil
+    ids.each { |id| found << node(ctx, id); nil }
+    found
+  end
+
+  # The listed types are in the schema even when no other field answers one.
+  def self.gql_reach(reg : ::GraphqlIyi::Dsl::Registry) : Nil
+    {% for t in types %}
+      reg.describe({{ t }})
+    {% end %}
+  end
+end
+
+# `expose User, AppCtx, user, id : ID`: the field `user(id: ID!): User`, answered by
+# `User.find`.
+pub macro expose(type, context, as_name, by)
+  @[::GraphqlIyi::Dsl::Field]
+  def {{ as_name }}(ctx : {{ context }}, {{ by }}) : {{ type }} | ::GraphqlIyi::Wire::GraphQLError | Nil
+    {{ type }}.find({{ by.var }}.to_s, ctx)
+  end
+end

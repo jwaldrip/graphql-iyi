@@ -1,0 +1,136 @@
+module validation/rules/single_field_subscriptions
+
+import std/set
+import ast::*
+import validation/rules/walk::{Rule, Open}
+import validation/rules/context::{Checker, shorten}
+
+# A subscription selects one root field, not an introspection one, with no
+# `@skip` or `@include` on the way to it.
+pub class SingleFieldSubscriptionsRule
+  def initialize(@ctx : Checker)
+  end
+end
+
+# The root fields of one subscription by response name, fragments spread.
+class RootFields
+  getter keys : Array(String)
+  getter groups : Hash(String, Array(Loc))
+  getter names : Hash(String, String)
+  getter forbidden : Array(Loc)
+
+  def initialize(@ctx : Checker, @root : String)
+    @keys = [] of String
+    @groups = {} of String => Array(Loc)
+    @names = {} of String => String
+    @forbidden = [] of Loc
+    @spread = Set(String).new
+    @open = [] of Open
+  end
+
+  def collect(selections : Array(Selection)) : Nil
+    push(selections)
+    while !@open.empty? && !@ctx.report.aborted
+      top = @open[@open.size - 1]
+      if top.index < top.selections.size
+        s = top.selections[top.index]
+        top.index += 1
+        visit(s)
+      else
+        @open.pop
+      end
+    end
+    nil
+  end
+
+  private def push(selections : Array(Selection)) : Nil
+    @ctx.spend(selections.object_id, selections.size)
+    selections.each do |s|
+      @ctx.spend(s.directives.object_id, s.directives.size) unless s.directives.empty?
+      nil
+    end
+    @open << Open.new(selections, nil)
+    nil
+  end
+
+  private def visit(s : Selection) : Nil
+    return nil unless included?(s.directives)
+    case s
+    when Field
+      key = s.response_key
+      unless found = @groups[key]?
+        found = [] of Loc
+        @groups[key] = found
+        @keys << key
+        @names[key] = s.name
+      end
+      found << s.loc
+    when InlineFragment
+      push(s.selections) if applies?(s.type_condition)
+    when FragmentSpread
+      d = @ctx.fragment(s.name)
+      return nil unless d && applies?(d.type_condition)
+      return nil if @spread.includes?(s.name)
+      @spread << s.name
+      push(d.selections)
+    end
+    nil
+  end
+
+  private def included?(directives : Array(Directive)) : Bool
+    skip = directives.find { |d| d.name == "skip" }
+    if skip
+      @forbidden << skip.loc
+      return false
+    end
+    include_given = directives.find { |d| d.name == "include" }
+    if include_given
+      @forbidden << include_given.loc
+      return false
+    end
+    true
+  end
+
+  private def applies?(condition : String?) : Bool
+    return true if condition.nil? || condition == @root
+    @ctx.abstract?(condition) && @ctx.subtype?(condition, @root)
+  end
+end
+
+impl Rule for SingleFieldSubscriptionsRule
+  def enter_operation(node : OperationDefinition) : Nil
+    return nil unless node.kind.subscription?
+    root = @ctx.schema.subscription
+    return nil unless root && @ctx.schema.type?(root)
+    fields = RootFields.new(@ctx, root)
+    fields.collect(node.selections)
+    return nil if @ctx.report.aborted
+    name = node.name
+    who = name ? "Subscription \"#{shorten(name)}\"" : "Anonymous Subscription"
+    unless fields.forbidden.empty?
+      @ctx.report.error("#{who} must not use `@skip` or `@include` directives in the top level selection.", fields.forbidden)
+      return nil
+    end
+    if fields.keys.empty?
+      @ctx.report.error("#{who} must select one top level field.", [node.selections_loc])
+    elsif fields.keys.size > 1
+      extra = [] of Loc
+      i = 1
+      while i < fields.keys.size
+        fields.groups[fields.keys[i]].each do |l|
+          extra << l
+          nil
+        end
+        i += 1
+      end
+      @ctx.report.error("#{who} must select only one top level field.", extra)
+    end
+    fields.keys.each do |key|
+      if fields.names[key].starts_with?("__")
+        @ctx.report.error("#{who} must not select an introspection top level field.", fields.groups[key])
+      end
+      nil
+    end
+    nil
+  end
+end

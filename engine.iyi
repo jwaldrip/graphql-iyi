@@ -1,0 +1,232 @@
+@[Unsafe("Engine is trusted Share when its roots are: the schema and options are frozen by build")]
+module engine
+
+import std/mutex::{Mutex}
+import std/json::{Any}
+import ast::*
+import language
+import shelf::{Shelf}
+import validation/rules
+import validation/types
+import validation/limits
+import validation/limits::{Limits}
+import coercion
+import introspection
+import wire::{Service, Shape, Sink, Request, Payload, GraphQLError, Context}
+import schema::{Schema}
+import execution::{Exec, ObjectType, AddedField}
+import dsl::{Registry}
+
+# A document that parsed, with what validation said of it.
+@[Share]
+pub class Prepared
+  getter document : Document
+  getter errors : Array(GraphQLError)
+  # Whether `@defer` or `@stream` is written anywhere in it.
+  getter incremental : Bool
+
+  def initialize(@document : Document, @errors : Array(GraphQLError))
+    @incremental = document.definitions.any? { |d| (d.is_a?(OperationDefinition) || d.is_a?(FragmentDefinition)) && incremental?(d.selections) }
+  end
+end
+
+def incremental?(selections : Array(Selection)) : Bool
+  todo = [selections]
+  while sels = todo.pop?
+    sels.each do |s|
+      return true if s.directives.any? { |d| d.name == "defer" || d.name == "stream" }
+      todo << s.selections unless s.is_a?(FragmentSpread)
+      nil
+    end
+  end
+  false
+end
+
+# What the prepared-document cache may hold: entries, bytes in all, and bytes for
+# one. A document over the last is parsed and validated every time it is sent.
+CACHED_DOCUMENTS =           1000
+CACHED_BYTES     = 67_108_864_i64
+CACHED_ENTRY     =  2_097_152_i64
+
+@[Share]
+pub class Engine(Q, M, S)
+  getter schema : Schema
+  getter limits : Limits
+
+  def initialize(@query : Q, @mutation : M, @subscription : S, @schema : Schema, @added : Hash(String, AddedField), @limits : Limits)
+    @prepared = Mutex(Shelf(Prepared)).new { Shelf(Prepared).new(CACHED_DOCUMENTS, CACHED_BYTES, CACHED_ENTRY) }
+  end
+
+  # Whether the document of this text is held prepared.
+  def cached?(source : String) : Bool
+    held = @prepared.get { |h| h.take(source) }
+    held.is_a?(Prepared)
+  end
+
+  # What the held documents are taken to weigh.
+  def cached_bytes : Int64
+    held = @prepared.get { |h| h.bytes }
+    held.is_a?(Int64) ? held : 0_i64
+  end
+
+  # Parsed and validated once per text.
+  def prepare(source : String) : Prepared | GraphQLError
+    held = @prepared.get { |h| h.take(source) }
+    return held if held.is_a?(Prepared)
+    document = Language.parse(source, @limits.max_tokens)
+    return document.to_error if document.is_a?(Language::SyntaxError)
+    remember(source, document)
+  end
+
+  def remember(source : String, document : Document) : Prepared
+    p = Prepared.new(document, Validation::Rules.check(@schema, document))
+    cost = weight(source)
+    @prepared.lock do |h|
+      h.put(source, p, cost)
+      nil
+    end
+    p
+  end
+
+  # A cached document's bytes: its text, and 128 bytes of tree for each token it
+  # may hold.
+  private def weight(source : String) : Int64
+    tokens = source.bytesize // 2
+    most = @limits.max_tokens
+    tokens = most if most > 0 && tokens > most
+    source.bytesize.to_i64 + tokens.to_i64 * 128_i64
+  end
+
+  # The request's variables coerced, or why the operation cannot run with them.
+  private def variables(p : Prepared, op : OperationDefinition, request : Request) : Hash(String, Any) | Array(GraphQLError)
+    vars = Coercion.variables(@schema, op, request.variables)
+    return vars if vars.is_a?(Array(GraphQLError))
+    bad = Coercion.directive_nulls(@schema, p.document, op, vars)
+    bad.empty? ? vars : bad
+  end
+
+  private def refuse(sink : Sink, errors : Array(GraphQLError)) : Nil
+    sink.push(Payload.new(errors: errors))
+    nil
+  end
+
+  # The operation a request runs with its variables coerced, or why it does not run.
+  private def ready(request : Request) : Tuple(Prepared, OperationDefinition, Hash(String, Any)) | Array(GraphQLError)
+    source = request.query
+    return [GraphQLError.new("Must provide query string.", "BAD_REQUEST")] if source.nil?
+    p = prepare(source)
+    return [p] if p.is_a?(GraphQLError)
+    ops = p.document.definitions.select { |d| d.is_a?(OperationDefinition) }
+    name = request.operation_name
+    op = ops.find { |d| d.is_a?(OperationDefinition) && (name.nil? || d.name == name) }
+    # The method is refused whatever else is wrong with the operation: a GET
+    # that would not be a query is a 405, not a validation answer.
+    if request.read_only && op.is_a?(OperationDefinition) && (name || ops.size == 1) && !op.kind.query?
+      return [GraphQLError.new("Only queries may run over GET.", "METHOD_NOT_ALLOWED")]
+    end
+    return p.errors unless p.errors.empty?
+    unless op.is_a?(OperationDefinition) && (name || ops.size == 1)
+      text = if name
+               "Unknown operation named \"#{name}\"."
+             elsif ops.empty?
+               "Must provide an operation."
+             else
+               "Must provide operation name if query contains multiple operations."
+             end
+      return [GraphQLError.new(text, "OPERATION_RESOLUTION_FAILURE")]
+    end
+    vars = variables(p, op, request)
+    return vars if vars.is_a?(Array(GraphQLError))
+    {p, op, vars}
+  end
+
+  private def unconfigured(sink : Sink, kind : String) : Nil
+    refuse(sink, [GraphQLError.new("Schema is not configured to execute #{kind} operation.", "OPERATION_RESOLUTION_FAILURE")])
+  end
+end
+
+impl Service for Engine(Q, M, S) forall Q, M, S
+  def shape(request : Request) : Shape
+    source = request.query
+    p = source ? prepare(source) : nil
+    return Shape::Single unless p.is_a?(Prepared) && p.errors.empty?
+    name = request.operation_name
+    op = p.document.definitions.find { |d| d.is_a?(OperationDefinition) && (name.nil? || d.name == name) }
+    return Shape::Single unless op.is_a?(OperationDefinition)
+    return Shape::Events if op.kind.subscription?
+    p.incremental ? Shape::Incremental : Shape::Single
+  end
+
+  def refusals(request : Request) : Array(GraphQLError)
+    got = ready(request)
+    return got if got.is_a?(Array(GraphQLError))
+    Validation::Limits.check(@schema, got[0].document, got[1], got[2], @limits)
+  end
+
+  def call(request : Request, sink : Sink) : Nil
+    hooks = request.context.hooks
+    hooks.each { |h| h.on_request(request) }
+    got = ready(request)
+    return refuse(sink, got) if got.is_a?(Array(GraphQLError))
+    p, op, vars = got
+    over = Validation::Limits.check(@schema, p.document, op, vars, @limits)
+    return refuse(sink, over) unless over.empty?
+    hooks.each do |h|
+      if no = h.on_validated(request)
+        return refuse(sink, [no])
+      end
+    end
+    e = Exec.new(@schema, p.document, request, vars, @added, Introspection.root(@schema), hooks)
+    case op.kind
+    when OperationKind::Query then e.run(@query, op, sink)
+    when OperationKind::Mutation
+      if r = @mutation
+        e.run(r, op, sink)
+      else
+        unconfigured(sink, "mutation")
+      end
+    when OperationKind::Subscription
+      if r = @subscription
+        e.subscribe(r, op, sink)
+      else
+        unconfigured(sink, "subscription")
+      end
+    end
+  end
+end
+
+# A default does not bind a `forall` variable, so each set of roots is an overload.
+pub def build(*, query : Q, limits : Limits = Limits.new) : Engine(Q, Nil, Nil) forall Q
+  assemble(query, nil, nil, limits)
+end
+
+pub def build(*, query : Q, mutation : M, limits : Limits = Limits.new) : Engine(Q, M, Nil) forall Q, M
+  assemble(query, mutation, nil, limits)
+end
+
+pub def build(*, query : Q, subscription : S, limits : Limits = Limits.new) : Engine(Q, Nil, S) forall Q, S
+  assemble(query, nil, subscription, limits)
+end
+
+pub def build(*, query : Q, mutation : M, subscription : S, limits : Limits = Limits.new) : Engine(Q, M, S) forall Q, M, S
+  assemble(query, mutation, subscription, limits)
+end
+
+def assemble(query : Q, mutation : M, subscription : S, limits : Limits) : Engine(Q, M, S) forall Q, M, S
+  s = Schema.new(query.gql_type)
+  s.add_builtins
+  reg = Registry.new(s)
+  reg.ref(Q)
+  {% if M != Nil %}
+    reg.ref(M)
+    s.mutation = mutation.gql_type
+  {% end %}
+  {% if S != Nil %}
+    reg.ref(S)
+    s.subscription = subscription.gql_type
+  {% end %}
+  Introspection.add_types(s)
+  bad = Validation::Types.check(s)
+  raise "invalid GraphQL schema: " + bad.map { |e| e.text }.join("; ") unless bad.empty?
+  Engine(Q, M, S).new(query, mutation, subscription, s, reg.added, limits)
+end

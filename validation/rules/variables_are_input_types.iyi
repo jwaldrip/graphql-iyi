@@ -1,0 +1,19 @@
+module validation/rules/variables_are_input_types
+
+import ast::*
+import validation/rules/walk::{Rule, type_from, input?}
+import validation/rules/context::{Checker}
+
+# A variable's type is a scalar, an enum or an input object.
+pub class VariablesAreInputTypesRule
+  def initialize(@ctx : Checker)
+  end
+end
+
+impl Rule for VariablesAreInputTypesRule
+  def enter_variable_definition(node : VariableDefinition) : Nil
+    t = type_from(@ctx.schema, node.type)
+    return nil unless t && !input?(@ctx.schema, t.name)
+    @ctx.report.error("Variable \"$#{node.name}\" cannot be non-input type \"#{t}\".", [node.type.loc])
+  end
+end

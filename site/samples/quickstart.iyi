@@ -1,0 +1,32 @@
+import std/http
+import std/http::{Server}
+import std/socket::{IyiSocket}
+import graphql/dsl::*
+import graphql/engine
+import graphql/http
+import graphql/wire::{NoContext}
+
+class Film
+  graphql_type
+  field title : String
+  field year : Int32?
+
+  def initialize(@title : String, @year : Int32? = nil)
+  end
+end
+
+class Query
+  graphql_type
+
+  @[Field(description: "Films, newest last")]
+  def films(first : Int32 = 10) : Array(Film)
+    [Film.new("Contact", 1997), Film.new("Arrival", 2016)][0, first]
+  end
+end
+
+engine = GraphqlIyi::Engine.build(query: Query.new)
+
+puts "http://localhost:4000/graphql"
+Server.serve(IyiSocket.listen("127.0.0.1", 4000), stream_bodies: true) do |request|
+  GraphqlIyi::Http.answer(engine, request) { |r| NoContext.new }
+end

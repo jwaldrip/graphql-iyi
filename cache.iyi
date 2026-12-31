@@ -1,0 +1,232 @@
+module cache
+
+import std/json::{Any}
+import std/text
+import ast::*
+import schema::{Schema}
+import wire::{Service, Shape, Sink, Request, Payload, GraphQLError}
+
+# Cache hints: `directives: "@cacheControl(maxAge: 60, scope: PRIVATE)"` on fields
+# and types, turned into one HTTP `Cache-Control` value per query.
+
+# What one query may be cached for, and by whom.
+pub struct Policy
+  getter max_age : Int32
+  # Only the viewer's own cache may hold it.
+  getter personal : Bool
+
+  def initialize(@max_age : Int32, @personal : Bool = false)
+  end
+
+  # The `Cache-Control` value. A personal answer is `no-store`: `private` alone
+  # lets one browser answer the next person signed in to it with the last one's
+  # data. With *private_max_age* it may be kept by the viewer's browser.
+  def header(private_max_age : Bool = false) : String
+    return "no-store" if @personal && !private_max_age
+    "max-age=#{@max_age}, #{@personal ? "private" : "public"}"
+  end
+end
+
+# The payload extension a policy travels under, from `CacheHints` to `take`.
+pub def extension_key : String
+  "graphql.cacheControl"
+end
+
+# Removes the policy from *payload* and answers its `Cache-Control` value.
+# An HTTP transport calls this before it writes the body.
+pub def take(payload : Payload) : String?
+  v = payload.extensions.delete(extension_key)
+  v ? v.as_s? : nil
+end
+
+# `maxAge` and whether the scope keeps it private, of one schema element.
+def hint(directives : Array(Directive)) : Tuple(Int32?, Bool)
+  age : Int32? = nil
+  personal = false
+  directives.each do |d|
+    if d.name == "cacheControl"
+      d.arguments.each do |a|
+        v = a.value
+        if a.name == "maxAge" && v.is_a?(IntValue)
+          n = v.raw.to_i64?
+          age = (n > 2147483647 ? 2147483647 : n.to_i32) if n && n >= 0
+        elsif a.name == "scope"
+          # Anything that is not plainly PUBLIC is private.
+          personal = true unless v.is_a?(EnumValue) && v.name == "PUBLIC"
+        end
+        nil
+      end
+    end
+    nil
+  end
+  {age, personal}
+end
+
+def type_hint(schema : Schema, name : String) : Tuple(Int32?, Bool)
+  t = schema.type?(name)
+  t ? hint(t.directives) : {nil, false}
+end
+
+# The running minimum over everything an operation selects.
+class Tally
+  getter age : Int32?
+  getter personal : Bool
+
+  def initialize
+    @age = nil
+    @personal = false
+  end
+
+  def add(h : Tuple(Int32?, Bool)) : Nil
+    n = h[0]
+    held = @age
+    @age = n if n && (held.nil? || n < held)
+    @personal = true if h[1]
+    nil
+  end
+end
+
+# The policy of a query, or nil when it must not be cached: it is not a query, or
+# a selected field has no `maxAge` on itself or on the type it returns. The
+# minimum `maxAge` wins and one private hint makes the whole answer private. A
+# field of an interface or union counts for every type it could be, and
+# `@skip` and `@include` are not read, so a selection that does not run can only
+# make the policy stricter.
+#
+# The policy knows nothing about who is asking: mark whatever `authorize` or the
+# context makes different for each viewer as `scope: PRIVATE`.
+pub def policy(schema : Schema, document : Document, operation : OperationDefinition) : Policy?
+  return nil unless operation.kind.query?
+  fragments = {} of String => FragmentDefinition
+  document.definitions.each do |d|
+    fragments[d.name] = d if d.is_a?(FragmentDefinition)
+    nil
+  end
+  tally = Tally.new
+  # A selection set, the type it is written on, and the object types it can run on.
+  work = [{operation.selections, schema.query, [schema.query]}]
+  spread = {} of String => Bool
+  while entry = work.pop?
+    selections, declared, types = entry
+    selections.each do |s|
+      case s
+      when Field
+        next if s.name == "__typename"
+        below = [] of String
+        named = ""
+        types.each do |type|
+          field = schema.field_on(type, s.name)
+          return nil if field.nil?
+          named = field.type.name
+          own = hint(field.directives)
+          result = type_hint(schema, named)
+          age = own[0] || result[0]
+          return nil if age.nil?
+          tally.add({age, own[1] || result[1]})
+          unless s.selections.empty?
+            schema.possible(named).each do |p|
+              unless below.includes?(p)
+                below << p
+                tally.add(type_hint(schema, p))
+              end
+              nil
+            end
+          end
+          nil
+        end
+        # An interface's own hint can only tighten what its objects say.
+        if field = schema.field_on(declared, s.name)
+          tally.add(hint(field.directives))
+          named = field.type.name
+        end
+        work << {s.selections, named, below} unless s.selections.empty?
+      when InlineFragment
+        condition = s.type_condition
+        if condition
+          work << {s.selections, condition, narrow(schema, types, condition)}
+        else
+          work << {s.selections, declared, types}
+        end
+      when FragmentSpread
+        fragment = fragments[s.name]?
+        return nil if fragment.nil?
+        condition = fragment.type_condition
+        narrowed = narrow(schema, types, condition)
+        # Fragments that spread each other twice would otherwise double each step.
+        key = s.name + " " + narrowed.join(",")
+        unless spread.has_key?(key)
+          spread[key] = true
+          work << {fragment.selections, condition, narrowed}
+        end
+      end
+      nil
+    end
+  end
+  age = tally.age
+  age ? Policy.new(age, tally.personal) : nil
+end
+
+def narrow(schema : Schema, types : Array(String), condition : String) : Array(String)
+  possible = schema.possible(condition)
+  types.select { |t| possible.includes?(t) }
+end
+
+# Puts a query's policy on its answer, for `take`. It reads the schema and the
+# parsed document, so it wraps the engine itself; other layers go outside it:
+# `PersistedQueries(...).new(CacheHints(typeof(engine)).new(engine))`.
+# Answers with errors, and answers in several parts, get no policy. A `PRIVATE`
+# answer is `no-store` unless *private_max_age*: set it only when the context is
+# made from `Authorization` or `Cookie` alone, which the response then varies on,
+# or from nothing that changes under one browser.
+pub class CacheHints(S)
+  getter inner : S
+  getter private_max_age : Bool
+
+  def initialize(@inner : S, @private_max_age : Bool = false)
+  end
+
+  # The policy of *request*'s operation, nil when there is none.
+  def policy_of(request : Request) : Policy?
+    source = request.query
+    return nil if source.nil?
+    prepared = @inner.prepare(source)
+    return nil if prepared.is_a?(Error)
+    return nil unless prepared.errors.empty?
+    document = prepared.document
+    name = request.operation_name
+    operation = document.definitions.find { |d| d.is_a?(OperationDefinition) && (name.nil? || d.name == name) }
+    operation.is_a?(OperationDefinition) ? policy(@inner.schema, document, operation) : nil
+  end
+end
+
+class HintSink(S)
+  def initialize(@layer : CacheHints(S), @request : Request, @sink : Sink)
+  end
+end
+
+impl Sink for HintSink(S) forall S
+  def push(payload : Payload) : Bool
+    # Only this layer writes the key, whatever a resolver or a hook put there.
+    payload.extensions.delete(extension_key)
+    if payload.has_next.nil? && payload.has_data && payload.errors.empty?
+      if p = @layer.policy_of(@request)
+        payload.extensions[extension_key] = Any.new(p.header(@layer.private_max_age))
+      end
+    end
+    @sink.push(payload)
+  end
+end
+
+impl Service for CacheHints(S) forall S
+  def shape(request : Request) : Shape
+    @inner.shape(request)
+  end
+
+  def refusals(request : Request) : Array(GraphQLError)
+    @inner.refusals(request)
+  end
+
+  def call(request : Request, sink : Sink) : Nil
+    @inner.call(request, HintSink(S).new(self, request, sink))
+  end
+end

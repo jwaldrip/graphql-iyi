@@ -1,0 +1,254 @@
+module audit_test
+
+# One case for each defect the conformance audit reproduced, outside the
+# transports (`audit_net_test.iyi`), and for the checklist items nothing else
+# tested.
+
+import dsl::*
+import engine
+import sdl
+import testing
+import language
+import schema
+import coercion
+import validation/types
+import validation/rules
+import relay::{GlobalID}
+import wire::{Payload, GraphQLError, Incremental}
+import encoding::{Encoder, Decoder}
+import client::{Assembler}
+import execution::{ID, Values, Later, Source, Call}
+import std/json::{JSON, Any}
+
+@[Values(open: true)]
+enum Color
+  Red
+  Unknown
+end
+
+class Point
+  graphql_scalar specified_by: "https://example.com/point"
+  getter x : Int32
+
+  def initialize(@x : Int32)
+  end
+
+  def self.parse(v : Any) : Point | GraphQLError
+    h = v.as_h?
+    x = h ? h["x"]? : nil
+    i = x ? x.as_i? : nil
+    i ? Point.new(i.to_i32) : GraphQLError.new("Point needs an Int x.", "BAD_USER_INPUT")
+  end
+
+  def serialize : Any | GraphQLError
+    @x < 0 ? Any.new(nil) : Any.new({"x" => Any.new(@x.to_i64)})
+  end
+end
+
+class Friend
+  graphql_type
+  field name : String
+
+  def initialize(@name : String)
+  end
+end
+
+class Hero
+  graphql_type
+
+  @[Field]
+  def friends : Array(Friend)
+    [Friend.new("B"), Friend.new("D")]
+  end
+end
+
+class Query
+  graphql_type
+
+  @[Field]
+  def color : Color?
+    Color::Unknown
+  end
+
+  @[Field]
+  def nan : Any?
+    Any.new([Any.new(0.0 / 0.0)])
+  end
+
+  @[Field]
+  def inf : Float64?
+    Float64::INFINITY
+  end
+
+  @[Field]
+  def echo(p : Point) : Point?
+    p
+  end
+
+  @[Field]
+  def lost : Point?
+    Point.new(-1)
+  end
+
+  @[Field]
+  def by_id(id : ID = ID.new("root")) : String
+    id.value
+  end
+
+  @[Field]
+  def hero : Hero
+    Hero.new
+  end
+
+  @[Field]
+  def a : String
+    "a"
+  end
+
+  @[Field]
+  def b : String?
+    nil
+  end
+
+  @[Field]
+  def c : String
+    "c"
+  end
+
+  @[Field]
+  def flag : Bool
+    true
+  end
+end
+
+class Mutation
+  graphql_type
+
+  @[Field]
+  def a : String
+    "a"
+  end
+end
+
+def server
+  GraphqlIyi::Engine.build(query: Query.new, mutation: Mutation.new)
+end
+
+def ask(query : String, variables : String = "{}") : Any
+  GraphqlIyi::Testing.run(server, query, JSON.parse(variables).as_h).payloads[0].to_any
+end
+
+def first_error(answer : Any) : String
+  answer["errors"].as_a[0]["message"].as_s
+end
+
+def sdl_errors(source : String) : String
+  got = GraphqlIyi::Sdl.parse(source)
+  return got.map { |e| e.text }.join("\n") if got.is_a?(Array(GraphQLError))
+  GraphqlIyi::Validation::Types.check(got).map { |e| e.text }.join("\n")
+end
+
+test "a custom scalar takes a literal and a variable, serializes, and says where it is specified" do
+  assert_eq %({"data":{"echo":{"x":1}}}), ask("{ echo(p: {x: 1}) }").to_json
+  assert_eq %({"data":{"echo":{"x":2}}}), ask("query($p: Point!) { echo(p: $p) }", %({"p": {"x": 2}})).to_json
+  assert_eq "https://example.com/point", ask(%({ __type(name: "Point") { specifiedByURL } }))["data"]["__type"]["specifiedByURL"].as_s
+  # A variable inside the literal is taken to be valid until it is known.
+  assert_eq %({"data":{"echo":{"x":3}}}), ask("query($x: Int!) { echo(p: {x: $x}) }", %({"x": 3})).to_json
+  assert_eq %({"data":{"lost":null}}), ask("{ lost }").to_json
+end
+
+test "a result that is not of its type is an execution error" do
+  assert_eq "Enum \"Color\" cannot represent value: UNKNOWN", first_error(ask("{ color }"))
+  assert_eq true, first_error(ask("{ nan }")).starts_with?("Float cannot represent non numeric value")
+  assert_eq true, first_error(ask("{ inf }")).starts_with?("Float cannot represent non numeric value")
+  assert_eq true, ask("{ inf }")["data"]["inf"].raw.nil?
+end
+
+test "an ID takes no float, and may default to an ID" do
+  # The message writes numbers as JavaScript does.
+  assert first_error(ask("query($i: ID!) { byId(id: $i) }", %({"i": 4.0}))).includes?("ID cannot represent value: 4")
+  assert_eq %({"data":{"byId":"root"}}), ask("{ byId }").to_json
+  assert GraphqlIyi::Sdl.print(server.schema).includes?(%(byId(id: ID! = "root"): String!))
+end
+
+test "a large literal is printed only as far as a message keeps it" do
+  deep = "[" * 190 + "1 " * 4000 + "]" * 190
+  message = first_error(ask("{ byId(id: " + deep + ") }"))
+  assert message.size < 1200
+  assert message.includes?("...")
+end
+
+test "@defer on a mutation's root is refused through any spread" do
+  got = first_error(ask("mutation { ...F ...F @defer } fragment F on Mutation { a }"))
+  assert_eq "Defer directive cannot be used on root mutation type \"Mutation\".", got
+end
+
+test "a directive argument given as null through a variable is refused" do
+  got = first_error(ask("query($s: Boolean = true) { flag @include(if: $s) }", %({"s": null})))
+  assert_eq "Argument \"@include(if:)\" of non-null type \"Boolean!\" must not be null.", got
+end
+
+test "keys follow first selection through fragments, skipped absent and null kept" do
+  got = ask("{ c ...F a @skip(if: true) z: a @include(if: false) ...G } fragment F on Query { b a2: a } fragment G on Query { a c }")
+  assert_eq %({"data":{"c":"c","b":null,"a2":"a","a":"a"}}), got.to_json
+end
+
+test "type rules: self-referencing directives, reserved names, built-in directive arguments" do
+  assert sdl_errors("directive @a(x: Int @a) on ARGUMENT_DEFINITION type Query { a: Int }").includes?("Directive @a cannot reference itself.")
+  assert sdl_errors("directive @a @b on DIRECTIVE_DEFINITION directive @b @a on DIRECTIVE_DEFINITION type Query { a: Int }").includes?("cannot reference itself")
+  assert sdl_errors("type Query { a: Int } type __Type { a: Int }").includes?("must not begin with \"__\"")
+  assert sdl_errors("type Query { a: Int } scalar String @specifiedBy(url: \"x\")").includes?("must not be given \"@specifiedBy\"")
+  assert sdl_errors("type Query { a: Int @deprecated(reason: 5) }").includes?("a String is required")
+end
+
+test "a built-in scalar nothing names is not part of the schema" do
+  types = ask("{ __schema { types { name } } f: __type(name: \"Float\") { name } }")["data"]
+  names = types["__schema"]["types"].as_a.map { |t| t["name"].as_s }
+  assert names.includes?("ID")
+  assert names.includes?("Float")
+  plain = GraphqlIyi::Testing.run(GraphqlIyi::Engine.build(query: Mutation.new), "{ __schema { types { name } } }").payloads[0].to_any
+  names = plain["data"]["__schema"]["types"].as_a.map { |t| t["name"].as_s }
+  assert !names.includes?("ID")
+  assert !names.includes?("Float")
+end
+
+test "a global ID keeps a key that is not ASCII whole" do
+  got = GlobalID.decode(GlobalID.new("Film", "é漢:🎬:x").to_id)
+  assert got.is_a?(GlobalID)
+  assert_eq "é漢:🎬:x", got.key if got.is_a?(GlobalID)
+end
+
+test "a Legacy stream sent twice is folded once, in process and off the wire" do
+  query = "{ hero { ...S ... @defer { ...S } } } fragment S on Hero { friends @stream(initialCount: 1) { name } }"
+  answer = GraphqlIyi::Testing.run(server, query, incremental: Incremental::Legacy)
+  wanted = %({"hero":{"friends":[{"name":"B"},{"name":"D"}]}})
+  assert_eq wanted, (d = answer.data) ? d.to_json : "nil"
+  encoder = Encoder.new(Incremental::Legacy)
+  decoder = Decoder.new(Incremental::Legacy)
+  all = Assembler.new
+  answer.payloads.each do |p|
+    encoder.encode(p).each do |v|
+      decoded = decoder.decode(v)
+      all.add(decoded) if decoded.is_a?(Payload)
+      nil
+    end
+    nil
+  end
+  assert_eq wanted, (d = all.data) ? d.to_json : "nil"
+end
+
+test "V2 keeps the extensions of incremental and completed entries" do
+  wire = %({"incremental":[{"id":"0","data":{},"extensions":{"a":1}}],"completed":[{"id":"0","extensions":{"b":2}}],"hasNext":false})
+  p = Payload.from_any(JSON.parse(wire))
+  assert_eq wire, p ? p.to_any.to_json : "nil"
+end
+
+test "a failed fragment leaves no mark in the data" do
+  all = Assembler.new
+  ["{\"data\":{\"hero\":{\"name\":\"Ada\"}},\"pending\":[{\"id\":\"0\",\"path\":[\"hero\"],\"label\":\"d\"}],\"hasNext\":true}", "{\"completed\":[{\"id\":\"0\",\"errors\":[{\"message\":\"no\"}]}],\"hasNext\":false}"].each do |text|
+    p = Payload.from_any(JSON.parse(text))
+    all.add(p) if p
+    nil
+  end
+  assert_eq %({"hero":{"name":"Ada"}}), (d = all.data) ? d.to_json : "nil"
+end

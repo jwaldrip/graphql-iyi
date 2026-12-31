@@ -1,0 +1,64 @@
+type Query {
+  """Fetches an object by its global ID."""
+  node(id: ID!): Node
+
+  """Fetches objects by their global IDs, null where there is none."""
+  nodes(ids: [ID!]!): [Node]!
+  user(id: ID!): User
+  me: User
+}
+
+"""An object with a globally unique ID."""
+interface Node {
+  id: ID!
+}
+
+"""A person"""
+type User implements Node {
+  """Shown on posts"""
+  nickName: String
+  role: Role!
+
+  """Newest first"""
+  posts(first: Int, after: String, last: Int, before: String, role: Role = null): PostConnection!
+  manager: User
+  score: Int!
+  id: ID!
+}
+
+enum Role {
+  ADMIN
+  PENDING_APPROVAL
+}
+
+type PostConnection {
+  edges: [PostEdge!]!
+  nodes: [Post!]!
+  pageInfo: PageInfo!
+  totalCount: Int
+}
+
+type PostEdge {
+  node: Post
+  cursor: String!
+}
+
+type Post implements Node {
+  title: String!
+  id: ID!
+}
+
+type PageInfo {
+  hasNextPage: Boolean!
+  hasPreviousPage: Boolean!
+  startCursor: String
+  endCursor: String
+}
+
+type Subscription {
+  postAdded(topic: String!): PostAdded!
+}
+
+type PostAdded {
+  title: String!
+}

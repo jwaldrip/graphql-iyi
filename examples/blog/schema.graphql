@@ -1,0 +1,74 @@
+type Mutation {
+  publish(input: NewPost!): Post!
+}
+
+input NewPost {
+  body: String!
+  title: String!
+}
+
+"""An object with a globally unique ID."""
+interface Node {
+  id: ID!
+}
+
+type PageInfo {
+  endCursor: String
+  hasNextPage: Boolean!
+  hasPreviousPage: Boolean!
+  startCursor: String
+}
+
+"""A blog post"""
+type Post implements Node {
+  author: User
+  body: String!
+
+  """Slower: ask with @defer"""
+  comments: [String!]!
+  id: ID!
+
+  """Slow to count: ask with @defer"""
+  readers: Int!
+  title: String!
+}
+
+type PostConnection {
+  edges: [PostEdge!]!
+  nodes: [Post!]!
+  pageInfo: PageInfo!
+  totalCount: Int
+}
+
+type PostEdge {
+  cursor: String!
+  node: Post
+}
+
+type Query {
+  me: User
+
+  """Fetches an object by its global ID."""
+  node(id: ID!): Node
+
+  """Fetches objects by their global IDs, null where there is none."""
+  nodes(ids: [ID!]!): [Node]!
+  post(id: ID!): Post
+  posts(after: String, before: String, first: Int, last: Int): PostConnection!
+  user(id: ID!): User
+}
+
+type Subscription {
+  """Every post as it is published"""
+  published: Post!
+}
+
+"""Someone who writes"""
+type User implements Node {
+  email: String
+  id: ID!
+  name: String!
+
+  """What this user wrote"""
+  posts(after: String, before: String, first: Int, last: Int): PostConnection!
+}

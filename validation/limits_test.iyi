@@ -1,0 +1,307 @@
+module validation/limits_test
+
+import std/http
+import std/http::{Server, HTTP, Response}
+import std/socket::{IyiSocket}
+import std/json::{Any}
+import dsl::*
+import engine
+import http
+import testing
+import ast
+import ast::{Document, Definition, Selection, Directive, VariableDefinition, OperationDefinition, OperationKind, FragmentDefinition, FragmentSpread, InlineFragment}
+import validation/limits
+import validation/limits::{Limits}
+import execution::{ObjectType}
+import wire::{Context, NoContext, GraphQLError}
+
+# Counts the resolvers that ran in one request.
+class Ran
+  property count : Int32
+
+  def initialize
+    @count = 0
+  end
+end
+
+impl Context for Ran
+end
+
+class Query
+  graphql_type
+  @[Field]
+  def node(ctx : Ran) : Node
+    ctx.count += 1
+    Node.new
+  end
+
+  @[Field]
+  def items(ctx : Ran, first : Int32? = nil, last : Int32? = nil) : Array(Node)
+    ctx.count += 1
+    [Node.new]
+  end
+
+  @[Field(complexity: 50)]
+  def heavy(ctx : Ran) : Int32
+    ctx.count += 1
+    1
+  end
+
+  @[Field]
+  def nodes : Array(Node)
+    [Node.new]
+  end
+
+  @[Field]
+  def page(ctx : Ran, first : Int32 = 20) : Array(Node)
+    ctx.count += 1
+    [Node.new]
+  end
+
+  @[Field]
+  def priced(ctx : Ran) : Priced
+    ctx.count += 1
+    Dear.new
+  end
+
+  @[Field]
+  def dear : Dear
+    Dear.new
+  end
+end
+
+trait Priced : ObjectType
+  graphql_interface
+  @[Field]
+  abstract def worth : Int32
+end
+
+class Dear
+  graphql_type implements: [Priced]
+end
+
+impl Priced for Dear
+  @[Field(complexity: 50)]
+  def worth : Int32
+    1
+  end
+end
+
+class Node
+  graphql_type "Node"
+  @[Field]
+  def child : Node
+    Node.new
+  end
+
+  @[Field]
+  def list : Array(Node)
+    [Node.new]
+  end
+
+  @[Field]
+  def id : Int32
+    1
+  end
+end
+
+# Runs *query* and answers its error texts, the resolvers that ran counted in *ran*.
+def refused(limits : Limits, query : String, ran : Ran, variables : Hash(String, Any) = {} of String => Any) : Array(String)
+  e = Engine.build(query: Query.new, limits: limits)
+  Testing.run(e, query, variables: variables, context: ran).errors.map { |x| x.text }
+end
+
+def passes(limits : Limits, query : String, variables : Hash(String, Any) = {} of String => Any) : Nil
+  ran = Ran.new
+  assert_eq "", refused(limits, query, ran, variables).join("; ")
+  assert ran.count > 0
+end
+
+def stops(limits : Limits, query : String, message : String, variables : Hash(String, Any) = {} of String => Any) : Nil
+  ran = Ran.new
+  assert_eq message, refused(limits, query, ran, variables).join("; ")
+  assert_eq 0, ran.count
+end
+
+def nested(root : String, step : String, depth : Int32) : String
+  "{ " + root + " " + "{ #{step} " * (depth - 2) + "{ id }" + " }" * (depth - 2) + " }"
+end
+
+test "the defaults bound depth, fragments, cost and tokens" do
+  d = Limits.new
+  assert_eq 15000, d.max_tokens
+  assert_eq 32, d.max_depth
+  assert_eq 64, d.max_fragment_depth
+  assert_eq 100000, d.max_complexity
+end
+
+test "an operation over max_depth is refused before a resolver runs" do
+  three = Limits.new(max_depth: 3)
+  passes(three, "{ node { child { id } } }")
+  stops(three, "{ node { child { child { id } } } }", "Operation is 4 fields deep, over the max_depth limit of 3.")
+  passes(Limits.new(max_depth: 0), "{ node { child { child { id } } } }")
+end
+
+test "the deepest operation the defaults admit is answered and a deeper one does not take the server down" do
+  e = Engine.build(query: Query.new)
+  socket = IyiSocket.listen("127.0.0.1", 0)
+  url = "http://127.0.0.1:#{socket.local_port}/graphql"
+  group do |g|
+    g.spawn do
+      Server.serve(socket) { |request| GraphqlIyi::Http.answer(e, request) { |r| Ran.new } }
+    end
+    post = ->(query : String) do
+      got = HTTP.request("POST", url, {"Content-Type" => "application/json"}, %({"query":"#{query}"}))
+      got.is_a?(Response) ? got.body : got.message
+    end
+    assert_eq %({"data":{"nodes"), post.call(nested("nodes", "list", 32))[0, 16]
+    assert post.call(nested("nodes", "list", 33)).includes?("over the max_depth limit of 32")
+    assert post.call(nested("node", "child", 199)).includes?("over the max_depth limit of 32")
+    assert_eq %({"data":{"node":{"id":1}}}), post.call("{ node { id } }")
+    g.cancel_children
+  end
+end
+
+test "cost multiplies what is under a field by first or last" do
+  ten = Limits.new(max_complexity: 10)
+  passes(ten, "{ items(first: 5) { id } }")
+  stops(ten, "{ items(first: 6) { id } }", "Operation costs 12, over the max_complexity limit of 10.")
+  stops(ten, "{ items(last: 6) { id } }", "Operation costs 12, over the max_complexity limit of 10.")
+  stops(ten, "{ items(first: 2, last: 7) { id } }", "Operation costs 14, over the max_complexity limit of 10.")
+  asked = "query($n: Int) { items(first: $n) { id } }"
+  passes(ten, asked, {"n" => Any.new(5_i64)})
+  stops(ten, asked, "Operation costs 12, over the max_complexity limit of 10.", {"n" => Any.new(6_i64)})
+  passes(ten, asked)
+  passes(ten, "{ items(first: 0) { id } }")
+  passes(ten, "{ items(first: -100) { id } }")
+  stops(ten, "{ heavy }", "Operation costs 50, over the max_complexity limit of 10.")
+end
+
+test "a cost past any number stops instead of overflowing" do
+  huge = "{ items(first: 2147483647) { list { child { id } } } }"
+  stops(Limits.new, huge, "Operation costs 8589934588, over the max_complexity limit of 100000.")
+  twice = "{ items(first: 2147483647) { " + "a: id " * 500 + "} }"
+  stops(Limits.new, twice, "Operation costs 1000000000000, over the max_complexity limit of 100000.")
+end
+
+test "a schema default for first is charged when the argument or its variable is absent" do
+  ten = Limits.new(max_complexity: 10)
+  stops(ten, "{ page { id } }", "Operation costs 40, over the max_complexity limit of 10.")
+  stops(ten, "query($n: Int) { page(first: $n) { id } }", "Operation costs 40, over the max_complexity limit of 10.")
+  passes(ten, "{ page(first: 2) { id } }")
+end
+
+test "a field on an interface costs what its dearest implementation charges" do
+  stops(Limits.new(max_complexity: 10), "{ priced { worth } }", "Operation costs 51, over the max_complexity limit of 10.")
+end
+
+test "aliased fields are counted" do
+  two = Limits.new(max_aliases: 2)
+  passes(two, "{ a: node { id } b: node { id } }")
+  stops(two, "{ a: node { id } b: node { c: id } }", "Operation has 3 aliases, over the max_aliases limit of 2.")
+end
+
+test "introspection switched off refuses __schema and __type but never __typename" do
+  off = Limits.new(introspection: false)
+  stops(off, "{ node { id } __schema { types { name } } }", "Introspection is disabled: \"__schema\" is not allowed.")
+  stops(off, "{ node { id } __type(name: \"Node\") { name } }", "Introspection is disabled: \"__type\" is not allowed.")
+  passes(off, "{ __typename node { __typename } }")
+end
+
+# The shape of the standard introspection query at its deepest: *depth* fields
+# from `__schema` down to a `name`.
+def introspect(depth : Int32) : String
+  "{ __schema { types { fields { type " + "{ ofType " * (depth - 5) + "{ name }" + " }" * (depth - 5) + " } } } }"
+end
+
+test "introspection may go 32 deep under a smaller max_depth, and no deeper" do
+  twelve = Limits.new(max_depth: 12)
+  e = Engine.build(query: Query.new, limits: twelve)
+  asked = ->(query : String) do
+    Testing.run(e, query, context: Ran.new).errors.map { |x| x.text }.join("; ")
+  end
+  assert_eq "", asked.call(introspect(15))
+  assert_eq "", asked.call(introspect(32))
+  assert_eq "Operation is 33 fields deep in introspection, over the limit of 32.", asked.call(introspect(33))
+  assert_eq "", asked.call("{ __type(name: \"Node\") { fields { type { ofType { ofType { ofType { ofType { ofType { ofType { ofType { ofType { ofType { ofType { ofType { name } } } } } } } } } } } } } } }")
+  # The data beside it is still held to max_depth.
+  deep = "{ __schema { queryType { name } } node " + "{ child " * 12 + "{ id }" + " }" * 12 + " }"
+  assert_eq "Operation is 14 fields deep, over the max_depth limit of 12.", asked.call(deep)
+  assert_eq "Operation is 34 fields deep in introspection, over the limit of 32.", asked.call("{ __typename ... on Query " + introspect(34) + " }")
+end
+
+# ---- fragments, built by hand so that only the limits are under test ---------
+
+def plain(name : String) : GraphqlIyi::Ast::Field
+  GraphqlIyi::Ast::Field.new(name)
+end
+
+def holding(name : String, inner : Array(Selection)) : GraphqlIyi::Ast::Field
+  GraphqlIyi::Ast::Field.new(name, selections: inner)
+end
+
+def fragment(name : String, inner : Array(Selection)) : Definition
+  FragmentDefinition.new(name, "Node", [] of Directive, inner)
+end
+
+# The error texts for `{ node { ...f0 } }` with *fragments* beside it.
+def over(limits : Limits, fragments : Array(Definition)) : Array(String)
+  e = Engine.build(query: Query.new)
+  top = [holding("node", [FragmentSpread.new("f0")] of Selection)] of Selection
+  op = OperationDefinition.new(OperationKind::Query, nil, [] of VariableDefinition, [] of Directive, top)
+  definitions = [op] of Definition
+  fragments.each do |f|
+    definitions << f
+    nil
+  end
+  GraphqlIyi::Validation::Limits.check(e.schema, Document.new(definitions), op, {} of String => Any, limits).map { |x| x.text }
+end
+
+# f0 spreads f1, which spreads f2, and so on: *count* fragments, the last selecting `id`.
+def chain(count : Int32) : Array(Definition)
+  fragments = [] of Definition
+  i = 0
+  while i < count
+    inner = [] of Selection
+    inner << (i + 1 < count ? FragmentSpread.new("f#{i + 1}") : plain("id"))
+    fragments << fragment("f#{i}", inner)
+    i += 1
+  end
+  fragments
+end
+
+test "fragments add no field depth" do
+  assert_eq "", over(Limits.new(max_depth: 2), chain(10)).join("; ")
+  inline = [InlineFragment.new("Node", [] of Directive, [holding("child", [plain("id")] of Selection)] of Selection)] of Selection
+  assert_eq "Operation is 3 fields deep, over the max_depth limit of 2.", over(Limits.new(max_depth: 2), [fragment("f0", inline)] of Definition).join("; ")
+end
+
+test "a chain of fragments has its own limit and the check does not recurse along it" do
+  assert_eq "", over(Limits.new, chain(64)).join("; ")
+  assert_eq "Operation nests 65 fragments, over the max_fragment_depth limit of 64.", over(Limits.new, chain(65)).join("; ")
+  assert_eq "Operation nests 20000 fragments, over the max_fragment_depth limit of 64.", over(Limits.new, chain(20000)).join("; ")
+end
+
+test "a fragment cycle ends and is refused" do
+  through_field = [fragment("f0", [holding("child", [FragmentSpread.new("f0")] of Selection)] of Selection)] of Definition
+  assert_eq "Fragment \"f0\" spreads itself.", over(Limits.new, through_field).join("; ")
+  pair = [fragment("f0", [FragmentSpread.new("f1")] of Selection), fragment("f1", [FragmentSpread.new("f0")] of Selection)] of Definition
+  assert_eq "Fragment \"f0\" spreads itself.", over(Limits.new, pair).join("; ")
+end
+
+test "a fragment spread many times is summed once and counted every time" do
+  fragments = [] of Definition
+  i = 0
+  while i < 60
+    inner = [] of Selection
+    if i < 59
+      inner << FragmentSpread.new("f#{i + 1}")
+      inner << FragmentSpread.new("f#{i + 1}")
+    else
+      inner << GraphqlIyi::Ast::Field.new("id", "a")
+    end
+    fragments << fragment("f#{i}", inner)
+    i += 1
+  end
+  assert_eq "Operation costs 1000000000000, over the max_complexity limit of 100000.; Operation has 1000000000000 aliases, over the max_aliases limit of 5.", over(Limits.new(max_aliases: 5), fragments).join("; ")
+end

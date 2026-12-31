@@ -1,0 +1,430 @@
+module cql/model
+
+pub import std/json
+import std/json::{JSON, Any}
+import std/time::{Time}
+import std/uuid::{UUID}
+import std/enum
+import std/tuple
+import wire::{GraphQLError}
+import execution::{ID, ScalarType, Names, Values}
+import dsl::{Coerce}
+import cql/tree::{Datum, Op, Where, op_named, op_name}
+
+# What `graphql_table` records of a type, and the conversions between GraphQL
+# input, stored values and `Datum`.
+
+# What a column holds, which decides its operators.
+pub enum Kind
+  Integer
+  Decimal
+  Long
+  Flag
+  Words
+  Identifier
+  Instant
+  Uuid
+  Choice
+  # A custom scalar named `Date`: ISO 8601 text, which orders as its days do.
+  Day
+  # Another custom scalar: compared for equality.
+  Opaque
+  # Read and written, never filtered or ordered by.
+  Json
+  # Not a column: an object, a list.
+  Other
+end
+
+# The operators a column of *kind* takes. Empty: not filterable.
+pub def ops(kind : Kind) : Array(Op)
+  case kind
+  when Kind::Integer, Kind::Decimal, Kind::Long, Kind::Instant, Kind::Day
+    [Op::Eq, Op::Neq, Op::Gt, Op::Gte, Op::Lt, Op::Lte, Op::In, Op::IsNil]
+  when Kind::Words
+    [Op::Eq, Op::Neq, Op::In, Op::IsNil, Op::Contains, Op::StartsWith, Op::EndsWith]
+  when Kind::Flag
+    [Op::Eq, Op::IsNil]
+  when Kind::Identifier, Kind::Uuid, Kind::Choice, Kind::Opaque
+    [Op::Eq, Op::Neq, Op::In, Op::IsNil]
+  else
+    [] of Op
+  end
+end
+
+# Whether a filter and an order may name a column of *kind*.
+pub def filterable?(kind : Kind) : Bool
+  !ops(kind).empty?
+end
+
+# ---- what a type is -----------------------------------------------------------
+
+pub def kind_of(t : Int32.class) : Kind
+  Kind::Integer
+end
+
+pub def kind_of(t : Float64.class) : Kind
+  Kind::Decimal
+end
+
+pub def kind_of(t : Int64.class) : Kind
+  Kind::Long
+end
+
+pub def kind_of(t : Bool.class) : Kind
+  Kind::Flag
+end
+
+pub def kind_of(t : String.class) : Kind
+  Kind::Words
+end
+
+pub def kind_of(t : ID.class) : Kind
+  Kind::Identifier
+end
+
+pub def kind_of(t : Time.class) : Kind
+  Kind::Instant
+end
+
+pub def kind_of(t : UUID.class) : Kind
+  Kind::Uuid
+end
+
+pub def kind_of(t : Any.class) : Kind
+  Kind::Json
+end
+
+# A nilable field holds what its member holds. Types arrive as type arguments, so
+# a consumer's private ones are reachable.
+pub def kind_of(t : T.class) : Kind forall T
+  {% if T.nilable? %}
+    kind_of(typeof(Coerce.non_nil(nil.as(T))))
+  {% elsif T < Enum %}
+    Kind::Choice
+  {% elsif T <= ::GraphqlIyi::Execution::ScalarType %}
+    T.gql_name == "Date" ? Kind::Day : Kind::Opaque
+  {% else %}
+    Kind::Other
+  {% end %}
+end
+
+# The GraphQL name of the type, as `Registry#ref` gives it.
+pub def type_name_of(t : Int32.class) : String
+  "Int"
+end
+
+pub def type_name_of(t : Float64.class) : String
+  "Float"
+end
+
+pub def type_name_of(t : Int64.class) : String
+  "Int64"
+end
+
+pub def type_name_of(t : Bool.class) : String
+  "Boolean"
+end
+
+pub def type_name_of(t : String.class) : String
+  "String"
+end
+
+pub def type_name_of(t : ID.class) : String
+  "ID"
+end
+
+pub def type_name_of(t : Time.class) : String
+  "DateTime"
+end
+
+pub def type_name_of(t : UUID.class) : String
+  "UUID"
+end
+
+pub def type_name_of(t : Any.class) : String
+  "JSON"
+end
+
+pub def type_name_of(t : T.class) : String forall T
+  {% if T.nilable? %}
+    type_name_of(typeof(Coerce.non_nil(nil.as(T))))
+  {% elsif T < Enum %}
+    {% a = T.annotation(Values) %}
+    {{ (a && a[:name]) || T.name.stringify.split("::").last }}
+  {% elsif T <= ::GraphqlIyi::Execution::ScalarType %}
+    T.gql_name
+  {% else %}
+    ""
+  {% end %}
+end
+
+# ---- the table ----------------------------------------------------------------
+
+# A stored field and where it is kept.
+pub class Column
+  getter name : String   # the GraphQL field
+  getter column : String # what SQL names
+  getter kind : Kind
+  getter nilable : Bool
+  getter type_name : String
+
+  def initialize(@name : String, @column : String, @kind : Kind, @nilable : Bool, @type_name : String)
+  end
+end
+
+# A filter of your own, which `custom_filter` declares: it rewrites one operator
+# into conditions on stored fields, or into `raw` SQL.
+pub class Custom
+  getter name : String
+  getter kind : Kind
+  getter ops : Array(Op)
+  getter build : Proc(Op, Array(Datum), Where)
+
+  def initialize(@name : String, @kind : Kind, operators : Array(String), @build : Proc(Op, Array(Datum), Where))
+    allowed = ::GraphqlIyi::Cql::Model.ops(@kind)
+    list = [] of Op
+    operators.each do |o|
+      op = op_named(o)
+      raise "custom_filter #{@name}: its type takes no operator `#{o}`" unless op && allowed.includes?(op)
+      list << op
+    end
+    @ops = list
+  end
+
+  # The type of its input fields.
+  def type_name : String
+    case @kind
+    when Kind::Integer    then "Int"
+    when Kind::Decimal    then "Float"
+    when Kind::Long       then "Int64"
+    when Kind::Flag       then "Boolean"
+    when Kind::Words      then "String"
+    when Kind::Identifier then "ID"
+    when Kind::Instant    then "DateTime"
+    when Kind::Uuid       then "UUID"
+    else                       raise "custom_filter #{@name}: take Int32, Float64, Int64, Bool, String, ID, Time or UUID"
+    end
+  end
+end
+
+# A type's table: what `graphql_table` answers as `gql_table`.
+pub class Table
+  getter name : String
+  # The GraphQL name of the field that tells rows apart.
+  getter key : String
+  # The stored fields with a column, in the order rows are read.
+  getter columns : Array(Column)
+  getter customs : Array(Custom)
+
+  def initialize(@name : String, @key : String, @columns : Array(Column), @customs : Array(Custom), renames : Hash(String, String))
+    renames.each do |field_name, _|
+      raise "graphql_table #{@name}: `columns:` names `#{field_name}`, which is no stored field" unless column?(field_name)
+      nil
+    end
+    raise "graphql_table #{@name}: `key:` names `#{@key}`, which is no stored field" unless column?(@key)
+    @customs.each do |c|
+      raise "graphql_table #{@name}: `#{c.name}` is both a stored field and a custom filter" if column?(c.name)
+      nil
+    end
+  end
+
+  def column?(name : String) : Column?
+    @columns.find { |c| c.name == name }
+  end
+
+  def custom?(name : String) : Custom?
+    @customs.find { |c| c.name == name }
+  end
+end
+
+# :nodoc: one stored field, unless it is no column.
+pub def add(columns : Array(Column), renames : Hash(String, String), name : String, column : String, kind : Kind, nilable : Bool, type_name : String) : Nil
+  columns << Column.new(name, renames[name]? || column, kind, nilable, type_name) unless kind.other?
+  nil
+end
+
+# One column of an ordering.
+pub class OrderKey
+  getter name : String
+  getter column : String
+  getter kind : Kind
+  getter nilable : Bool
+  getter descending : Bool
+  getter nulls_first : Bool
+
+  def initialize(@name : String, @column : String, @kind : Kind, @nilable : Bool, @descending : Bool, @nulls_first : Bool)
+  end
+
+  # The same order read from the other end.
+  def reversed : OrderKey
+    OrderKey.new(@name, @column, @kind, @nilable, !@descending, !@nulls_first)
+  end
+
+  def to_s : String
+    @name + (@descending ? " desc" : " asc") + (@nulls_first ? " nulls first" : " nulls last")
+  end
+end
+
+# ---- GraphQL input, stored values, rows ----------------------------------------
+
+# A filter value for a column of *kind*; *v* is not null.
+pub def input(kind : Kind, v : Any) : Datum | GraphQLError
+  case kind
+  when Kind::Integer
+    x = Coerce.to(Int32, v)
+    x.is_a?(GraphQLError) ? x : x.to_i64
+  when Kind::Decimal then Coerce.to(Float64, v)
+  when Kind::Long    then Coerce.to(Int64, v)
+  when Kind::Flag    then Coerce.to(Bool, v)
+  when Kind::Words, Kind::Choice
+    Coerce.to(String, v)
+  when Kind::Identifier
+    x = Coerce.to(ID, v)
+    x.is_a?(GraphQLError) ? x : x.value
+  when Kind::Instant then Coerce.to(Time, v)
+  when Kind::Uuid
+    x = Coerce.to(UUID, v)
+    x.is_a?(GraphQLError) ? x : x.to_s
+  else
+    primitive(v) || GraphQLError.new("Expected a value.", "BAD_USER_INPUT")
+  end
+end
+
+private def primitive(v : Any) : Datum
+  r = v.raw
+  case r
+  when Bool    then r
+  when Int64   then r
+  when Float64 then r
+  when String  then r
+  else              nil
+  end
+end
+
+# A `Datum` as JSON, for cursors and for reading a row through `Coerce`.
+pub def json(d : Datum) : Any
+  case d
+  when Nil     then Any.new(nil)
+  when Bool    then Any.new(d)
+  when Int64   then Any.new(d)
+  when Float64 then Any.new(d)
+  when String  then Any.new(d)
+  else              Any.new(Time::Format::RFC_3339.format(d, 9))
+  end
+end
+
+# A stored field's value, which is not nil.
+pub def datum_of(v : Int32) : Datum
+  v.to_i64
+end
+
+pub def datum_of(v : Int64) : Datum
+  v
+end
+
+pub def datum_of(v : Float64) : Datum
+  v
+end
+
+pub def datum_of(v : Bool) : Datum
+  v
+end
+
+pub def datum_of(v : String) : Datum
+  v
+end
+
+pub def datum_of(v : ID) : Datum
+  v.value
+end
+
+pub def datum_of(v : Time) : Datum
+  v
+end
+
+pub def datum_of(v : UUID) : Datum
+  v.to_s
+end
+
+pub def datum_of(v : T) : Datum forall T
+  {% if T < Enum %}
+    Names.enum_output(v)
+  {% elsif T <= ::GraphqlIyi::Execution::ScalarType %}
+    o = v.gql_output
+    o.is_a?(Any) ? primitive(o) : nil
+  {% else %}
+    nil
+  {% end %}
+end
+
+# A column's value as the field's type, for the constructor `graphql_row` writes.
+# Booleans may arrive as 0 and 1, times and UUIDs as text.
+pub def read(t : Int32.class, d : Datum) : Int32 | GraphQLError
+  d.is_a?(Int64) && d >= -2147483648_i64 && d <= 2147483647_i64 ? d.to_i32 : unreadable("Int")
+end
+
+pub def read(t : Int64.class, d : Datum) : Int64 | GraphQLError
+  return d if d.is_a?(Int64)
+  n = d.is_a?(String) ? d.to_i64? : nil
+  n ? n : unreadable("Int64")
+end
+
+pub def read(t : Float64.class, d : Datum) : Float64 | GraphQLError
+  case d
+  when Float64 then d
+  when Int64   then d.to_f64
+  else              unreadable("Float")
+  end
+end
+
+pub def read(t : Bool.class, d : Datum) : Bool | GraphQLError
+  case d
+  when Bool  then d
+  when Int64 then d == 0 || d == 1 ? d == 1 : unreadable("Boolean")
+  else            unreadable("Boolean")
+  end
+end
+
+pub def read(t : String.class, d : Datum) : String | GraphQLError
+  d.is_a?(String) ? d : unreadable("String")
+end
+
+pub def read(t : ID.class, d : Datum) : ID | GraphQLError
+  case d
+  when String then ID.new(d)
+  when Int64  then ID.new(d.to_s)
+  else             unreadable("ID")
+  end
+end
+
+pub def read(t : Time.class, d : Datum) : Time | GraphQLError
+  return d if d.is_a?(Time)
+  if d.is_a?(String)
+    at = Coerce.to(Time, Any.new(d))
+    return at if at.is_a?(Time)
+  end
+  unreadable("DateTime")
+end
+
+pub def read(t : Any.class, d : Datum) : Any | GraphQLError
+  return Any.new(nil) if d.nil?
+  return json(d) unless d.is_a?(String)
+  parsed = JSON.parse?(d)
+  parsed.is_a?(Any) ? parsed : unreadable("JSON")
+end
+
+# Enums by their GraphQL name, custom scalars through `parse`, `UUID`, and every
+# nilable field.
+pub def read(t : T.class, d : Datum) : T | GraphQLError forall T
+  {% if T.nilable? %}
+    return nil if d.nil?
+    read(typeof(Coerce.non_nil(nil.as(T))), d)
+  {% else %}
+    v = Coerce.to(T, json(d))
+    v.is_a?(GraphQLError) ? unreadable({{ T.name.stringify }}) : v
+  {% end %}
+end
+
+private def unreadable(type_name : String) : GraphQLError
+  GraphQLError.new("A stored value could not be read as " + type_name + ".", "INTERNAL_SERVER_ERROR")
+end

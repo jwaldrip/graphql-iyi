@@ -1,0 +1,4 @@
+film(id: ID!): Film
+node(id: ID!): Node
+nodes(ids: [ID!]!): [Node]!
+a

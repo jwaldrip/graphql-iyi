@@ -1,0 +1,12 @@
+Single
+{"errors":[{"message":"PersistedQueryNotFound","extensions":{"code":"PERSISTED_QUERY_NOT_FOUND"}}]}
+Single
+{"errors":[{"message":"provided sha does not match query","extensions":{"code":"BAD_REQUEST"}}]}
+Single
+{"data":{"hi":"x"}}
+Single
+{"data":{"hi":"x"}}
+Single
+{"errors":[{"message":"This document is not in the trusted set.","extensions":{"code":"PERSISTED_QUERY_NOT_FOUND"}}]}
+Single
+{"data":{"hi":"x"}}

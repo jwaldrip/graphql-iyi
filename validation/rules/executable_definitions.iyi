@@ -1,0 +1,32 @@
+module validation/rules/executable_definitions
+
+import ast::*
+import validation/rules/walk::{Rule}
+import validation/rules/context::{Checker}
+
+# Only operations and fragments may be executed.
+pub class ExecutableDefinitionsRule
+  def initialize(@ctx : Checker)
+  end
+end
+
+impl Rule for ExecutableDefinitionsRule
+  def enter_document(document : Document) : Nil
+    document.definitions.each do |d|
+      case d
+      when SchemaDefinition
+        refuse("schema", d.loc)
+      when TypeDefinition
+        refuse("\"#{d.name}\"", d.loc)
+      when DirectiveDefinition
+        refuse("\"#{d.name}\"", d.loc)
+      end
+      nil
+    end
+    nil
+  end
+
+  private def refuse(name : String, loc : Loc) : Nil
+    @ctx.report.error("The #{name} definition is not executable.", [loc])
+  end
+end

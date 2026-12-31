@@ -1,0 +1,125 @@
+module validation/rules/no_fragment_cycles
+
+import std/set
+import ast::*
+import validation/rules/walk::{Rule}
+import validation/rules/context::{Checker, shorten}
+
+# No fragment spreads itself, directly or through others.
+
+# Spreads of a cycle shown in its message and locations.
+MAX_CYCLE_NODES = 10
+
+class Cycle
+  getter spread : FragmentSpread
+  getter via : Array(FragmentSpread)
+  getter truncated : Bool
+
+  def initialize(@spread : FragmentSpread, @via : Array(FragmentSpread), @truncated : Bool)
+  end
+end
+
+class Visit
+  getter fragment : FragmentDefinition
+  getter spreads : Array(FragmentSpread)
+  property index : Int32
+
+  def initialize(@fragment : FragmentDefinition, @spreads : Array(FragmentSpread))
+    @index = 0
+  end
+end
+
+pub class NoFragmentCyclesRule
+  def initialize(@ctx : Checker)
+    @cycles = {} of UInt64 => Array(Cycle)
+    @built = false
+  end
+
+  # Depth first from each fragment in document order, the path kept on a list.
+  private def build : Nil
+    @built = true
+    finished = Set(UInt64).new
+    active = {} of UInt64 => Int32
+    path = [] of FragmentSpread
+    visits = [] of Visit
+    @ctx.document.definitions.each do |root|
+      if root.is_a?(FragmentDefinition) && !finished.includes?(root.object_id)
+        enter(visits, active, path, root)
+        while !visits.empty?
+          visit = visits[visits.size - 1]
+          if visit.index >= visit.spreads.size
+            active.delete(visit.fragment.object_id)
+            finished << visit.fragment.object_id
+            visits.pop
+            path.pop unless visits.empty?
+          else
+            spread = visit.spreads[visit.index]
+            visit.index += 1
+            target = @ctx.fragment(spread.name)
+            if target && !finished.includes?(target.object_id)
+              if start = active[target.object_id]?
+                add(root, spread, path, start)
+              else
+                path << spread
+                enter(visits, active, path, target)
+              end
+            end
+          end
+        end
+      end
+      nil
+    end
+    nil
+  end
+
+  private def enter(visits : Array(Visit), active : Hash(UInt64, Int32), path : Array(FragmentSpread), fragment : FragmentDefinition) : Nil
+    active[fragment.object_id] = path.size
+    visits << Visit.new(fragment, @ctx.spreads(fragment.selections))
+    nil
+  end
+
+  private def add(root : FragmentDefinition, spread : FragmentSpread, path : Array(FragmentSpread), start : Int32) : Nil
+    # The last location is kept for the spread that closes the cycle.
+    stop = start + MAX_CYCLE_NODES - 1
+    via = [] of FragmentSpread
+    i = start
+    while i < path.size && i < stop
+      via << path[i]
+      i += 1
+    end
+    unless found = @cycles[root.object_id]?
+      found = [] of Cycle
+      @cycles[root.object_id] = found
+    end
+    found << Cycle.new(spread, via, path.size > stop)
+    nil
+  end
+
+  def report_cycles(node : FragmentDefinition) : Nil
+    build unless @built
+    found = @cycles[node.object_id]?
+    return nil unless found
+    found.each do |cycle|
+      names = [] of String
+      locs = [] of Loc
+      cycle.via.each do |s|
+        names << "\"" + shorten(s.name) + "\""
+        locs << s.loc
+        nil
+      end
+      locs << cycle.spread.loc
+      text = "Cannot spread fragment \"#{shorten(cycle.spread.name)}\" within itself"
+      text += " via " + names.join(", ") unless names.empty?
+      text += cycle.truncated ? ", ..." : "."
+      @ctx.report.error(text, locs)
+      nil
+    end
+    nil
+  end
+end
+
+impl Rule for NoFragmentCyclesRule
+  def enter_fragment(node : FragmentDefinition) : Nil
+    report_cycles(node)
+  end
+end

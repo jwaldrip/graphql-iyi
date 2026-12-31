@@ -1,0 +1,42 @@
+module validation/rules/no_unused_fragments
+
+import std/set
+import ast::*
+import validation/rules/walk::{Rule}
+import validation/rules/context::{Checker}
+
+# Every fragment is spread by some operation, itself or through another.
+pub class NoUnusedFragmentsRule
+  def initialize(@ctx : Checker)
+  end
+end
+
+impl Rule for NoUnusedFragmentsRule
+  def leave_document(document : Document) : Nil
+    fragments = [] of FragmentDefinition
+    roots = [] of String
+    document.definitions.each do |d|
+      case d
+      when FragmentDefinition
+        fragments << d
+      when OperationDefinition
+        @ctx.spreads(d.selections).each do |s|
+          roots << s.name
+          nil
+        end
+      end
+      nil
+    end
+    return nil if fragments.empty?
+    used = Set(String).new
+    @ctx.reachable(roots, false).each do |d|
+      used << d.name
+      nil
+    end
+    fragments.each do |d|
+      @ctx.report.error("Fragment \"#{d.name}\" is never used.", [d.loc]) unless used.includes?(d.name)
+      nil
+    end
+    nil
+  end
+end

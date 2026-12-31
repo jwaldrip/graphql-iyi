@@ -1,0 +1,444 @@
+module client
+
+import std/json::{Any}
+import wire::{Service, Request, Payload, GraphQLError, IncrementalEntry, BlockSink, UploadFile}
+import dsl::{Coerce, Field, Maybe}
+
+# One state of a response, decoded.
+pub class Result(D)
+  getter data : D?
+  getter errors : Array(GraphQLError)
+  # Whether more of this response is still to come.
+  getter has_next : Bool
+
+  def initialize(@data : D?, @errors : Array(GraphQLError), @has_next : Bool)
+  end
+end
+
+# Folds a response's payloads into one growing document.
+#
+# An object that waits for a labelled fragment holds `__pending:<label>`. The marks are read by
+# `Client.deferred`; make one assembler per response.
+pub class Assembler
+  getter errors : Array(GraphQLError)
+
+  def initialize
+    @data = nil.as(Any?)
+    @errors = [] of GraphQLError
+    @places = {} of String => Tuple(Array(Any), String?)
+    # Whether the document holds any mark.
+    @marks = false
+  end
+
+  # The document so far.
+  def data : Any?
+    d = @data
+    d && @marks ? without_marks(d) : d
+  end
+
+  # :nodoc: the document with the marks `deferred` reads. It is this assembler's own, not a copy.
+  def marked : Any?
+    @data
+  end
+
+  def add(p : Payload) : Nil
+    # Copied: the document grows in place, and a payload is someone else's, in process the
+    # server's own.
+    if p.has_data
+      d = p.data
+      @data = d ? copy(d) : nil
+    end
+    @errors.concat(p.errors)
+    # Places first: an entry may name an id this same payload announces.
+    p.pending.each do |e|
+      @places[e.id] = {e.path, e.label}
+      nil
+    end
+    p.incremental.each do |e|
+      apply(e)
+      nil
+    end
+    # Marks after the entries: the object a mark goes on may have just arrived.
+    p.pending.each do |e|
+      mark(e.path, e.label, true)
+      nil
+    end
+    p.completed.each do |e|
+      @errors.concat(e.errors)
+      # A failed fragment stays marked, so it never reads.
+      if (place = @places[e.id]?) && e.errors.empty?
+        mark(place[0], place[1], false)
+      end
+      nil
+    end
+  end
+
+  private def apply(e : IncrementalEntry) : Nil
+    @errors.concat(e.errors)
+    path = e.sub_path
+    if place = @places[e.id]?
+      path = place[0] + e.sub_path
+      v = at(path)
+      if items = e.items
+        if v && (a = v.as_a?)
+          # Where Legacy sends an item twice, its index says which it is.
+          at = e.start || a.size
+          items.each do |x|
+            at < a.size ? (a[at] = merged(a[at], x)) : (a << copy(x))
+            at += 1
+          end
+          return
+        end
+      elsif (d = e.data) && (from = d.as_h?)
+        if v && (h = v.as_h?)
+          merge(h, from)
+          return
+        end
+      else
+        return
+      end
+    end
+    # A result that fits nowhere is a broken response, not one to drop without a word.
+    @errors << GraphQLError.new("An incremental result has no place in the response.", "BAD_RESPONSE", path: path)
+  end
+
+  private def at(path : Array(Any)) : Any?
+    v = @data
+    path.each do |k|
+      break if v.nil?
+      if (h = v.as_h?) && (s = k.as_s?)
+        v = h[s]?
+      elsif (a = v.as_a?) && (i = k.as_i?)
+        v = a[i.to_i32]?
+      else
+        v = nil
+      end
+    end
+    v
+  end
+
+  private def mark(path : Array(Any), label : String?, waiting : Bool) : Nil
+    return if label.nil?
+    v = at(path)
+    h = v ? v.as_h? : nil
+    return if h.nil?
+    h["__pending:" + label] = Any.new(waiting)
+    @marks = true
+  end
+
+  # A field may come again, in Legacy whole, so objects and lists merge member by member.
+  private def merge(to : Hash(String, Any), from : Hash(String, Any)) : Nil
+    from.each do |k, v|
+      old = to[k]?
+      to[k] = old ? merged(old, v) : copy(v)
+      nil
+    end
+  end
+
+  private def merged(old : Any, v : Any) : Any
+    if (a = old.as_h?) && (b = v.as_h?)
+      merge(a, b)
+      old
+    elsif (x = old.as_a?) && (y = v.as_a?)
+      i = 0
+      y.each do |e|
+        i < x.size ? (x[i] = merged(x[i], e)) : (x << copy(e))
+        i += 1
+      end
+      old
+    else
+      copy(v)
+    end
+  end
+
+  private def copy(v : Any) : Any
+    if h = v.as_h?
+      made = {} of String => Any
+      h.each { |k, x| made[k] = copy(x); nil }
+      Any.new(made)
+    elsif a = v.as_a?
+      Any.new(a.map { |x| copy(x) })
+    else
+      v
+    end
+  end
+
+  private def without_marks(v : Any) : Any
+    if h = v.as_h?
+      made = {} of String => Any
+      h.each do |k, x|
+        made[k] = without_marks(x) unless k.starts_with?("__pending:")
+        nil
+      end
+      Any.new(made)
+    elsif a = v.as_a?
+      Any.new(a.map { |x| without_marks(x) })
+    else
+      v
+    end
+  end
+end
+
+pub class Client
+  def initialize(@service : Service)
+  end
+
+  # Every state of one response, as it grows; false from the block stops it. A response that ends
+  # while more was promised ends with a `BAD_RESPONSE` error.
+  def each(request : Request, d : D.class, &block : Result(D) -> Bool) : Nil forall D
+    lift_uploads(request)
+    all = Assembler.new
+    open = false
+    reading = true
+    @service.call(request, BlockSink.new(->(p : Payload) {
+      # An open response takes the rest of itself, a lost connection's error included.
+      all = Assembler.new unless open
+      all.add(p)
+      open = p.has_next == true
+      reading = block.call(decode(D, all, open))
+      reading
+    }))
+    if open && reading && !request.cancel.cancelled
+      all.errors << GraphQLError.new("The response ended before it was complete.", "BAD_RESPONSE")
+      block.call(decode(D, all, false))
+    end
+    nil
+  end
+
+  # The last state of the response, the whole of it for a query or a mutation.
+  def call(request : Request, d : D.class) : Result(D) forall D
+    last = Result(D).new(nil, [GraphQLError.new("The service gave no response.", "BAD_RESPONSE")], false)
+    each(request, D) { |r| last = r; true }
+    last
+  end
+
+  # A subscription: the block sees each event by itself, until the source ends, the block answers
+  # false or `request.cancel` is cancelled.
+  def subscribe(request : Request, d : D.class, &block : Result(D) -> Bool) : Nil forall D
+    lift_uploads(request)
+    @service.call(request, BlockSink.new(->(p : Payload) {
+      event = Assembler.new
+      event.add(p)
+      block.call(decode(D, event, p.has_next == true))
+    }))
+  end
+
+  # The files in the variables go to `uploads`, where a transport and the engine look for them.
+  private def lift_uploads(request : Request) : Nil
+    lifted = {} of String => Any
+    request.variables.each do |name, v|
+      if made = lifted_upload(v, request.uploads)
+        lifted[name] = made
+      end
+      nil
+    end
+    lifted.each do |name, v|
+      request.variables[name] = v
+      nil
+    end
+  end
+
+  # *v* with each file replaced by its token; nil when it holds none.
+  private def lifted_upload(v : Any, uploads : Hash(String, UploadFile)) : Any?
+    if h = v.as_h?
+      if h.size == 1 && (mark = h["__upload"]?) && (file = mark.as_h?)
+        token = "gql-upload-#{uploads.size}"
+        uploads[token] = UploadFile.new(upload_text(file, "filename"), upload_text(file, "contentType"), upload_text(file, "content"))
+        return Any.new(token)
+      end
+      changed = {} of String => Any
+      h.each do |k, x|
+        if made = lifted_upload(x, uploads)
+          changed[k] = made
+        end
+        nil
+      end
+      return nil if changed.empty?
+      copy = {} of String => Any
+      h.each { |k, x| copy[k] = changed[k]? || x; nil }
+      Any.new(copy)
+    elsif a = v.as_a?
+      made = a.map { |x| lifted_upload(x, uploads) }
+      return nil if made.all? { |x| x.nil? }
+      items = [] of Any
+      made.each_with_index { |x, i| items << (x || a[i]); nil }
+      Any.new(items)
+    else
+      nil
+    end
+  end
+
+  private def upload_text(file : Hash(String, Any), key : String) : String
+    v = file[key]?
+    (v ? v.as_s? : nil) || ""
+  end
+
+  private def decode(d : D.class, all : Assembler, more : Bool) : Result(D) forall D
+    v = all.marked
+    return Result(D).new(nil, all.errors.dup, more) if v.nil? || v.raw.nil?
+    x = Coerce.to(D, v)
+    failed = [] of GraphQLError
+    take_failures(v, [] of Any, failed)
+    if x.is_a?(GraphQLError)
+      at = locate(D, v, [] of Any)
+      failed << unreadable(at.text, at.path || [] of Any)
+      return Result(D).new(nil, all.errors + failed, more)
+    end
+    Result(D).new(x, all.errors + failed, more)
+  end
+end
+
+# A deferred fragment's fields: nil until they have arrived.
+#
+# It has arrived when the server said so, or when every response key `T` declares with `field` is
+# there (`arrived?`). The second is the only sign Legacy gives, and the only one for a fragment the
+# server ran inline. A `T` that declares no `field` and no `gql_arrived?` has arrived only when the
+# server said so.
+#
+# Data that arrived and does not decode as `T` answers nil, and the result's errors name the path.
+pub def deferred(t : T.class, v : Any, label : String) : T? forall T
+  h = v.as_h?
+  return nil if h.nil?
+  if waiting = h["__pending:" + label]?
+    return nil if waiting.as_bool? == true
+  elsif !(declares?(T) && arrived?(T, v))
+    return nil
+  end
+  x = Coerce.to(T, v)
+  return x unless x.is_a?(GraphQLError)
+  # Left on the object: only the client knows the path to it.
+  at = locate(T, v, [] of Any)
+  h["__failed:" + label] = Any.new({"why" => Any.new(at.text), "path" => Any.new(at.path || [] of Any)})
+  nil
+end
+
+# Whether *v* already holds every response key a `T` reads, all the way down. A field that `@skip`
+# or `@include` may leave out is a `Maybe(U)` and is not waited for, unless every field is one.
+#
+# A type whose keys are not its `field`s, such as a union read by `__typename`, answers for itself
+# with `def self.gql_arrived?(v : Any) : Bool`, usually by asking this of the member it names.
+pub def arrived?(t : Array(U).class, v : Any) : Bool forall U
+  a = v.as_a?
+  a ? a.all? { |x| arrived?(U, x) } : arrived?(U, v)
+end
+
+pub def arrived?(t : Maybe(U).class, v : Any) : Bool forall U
+  arrived?(U, v)
+end
+
+pub def arrived?(t : T.class, v : Any) : Bool forall T
+  {% if T.nilable? %}
+    v.raw.nil? || arrived?(typeof(Coerce.non_nil(nil.as(T))), v)
+  {% elsif T.class.has_method?("gql_arrived?") %}
+    T.gql_arrived?(v)
+  {% elsif T.methods.any? { |m| m.annotation(::GraphqlIyi::Dsl::Field) } %}
+    h = v.as_h?
+    h ? complete?(T, h) : false
+  {% else %}
+    true
+  {% end %}
+end
+
+# Whether `T` says which keys it reads.
+def declares?(t : T.class) : Bool forall T
+  {{ T.class.has_method?("gql_arrived?") || T.methods.any? { |m| m.annotation(::GraphqlIyi::Dsl::Field) } }}
+end
+
+def complete?(t : T.class, h : Hash(String, Any)) : Bool forall T
+  needed = 0
+  {% for m in T.methods %}{% if ann = m.annotation(::GraphqlIyi::Dsl::Field) %}
+    unless optional?(typeof(Coerce.non_nil(nil.as(T?)).{{ m.name }}))
+      needed += 1
+      x = h[{{ ann[:name] || m.name.stringify.camelcase(lower: true) }}]?
+      return false unless x && arrived?(typeof(Coerce.non_nil(nil.as(T?)).{{ m.name }}), x)
+    end
+  {% end %}{% end %}
+  # All optional: nothing tells an early read from a late one, so wait for every one.
+  if needed == 0
+    {% for m in T.methods %}{% if ann = m.annotation(::GraphqlIyi::Dsl::Field) %}
+      return false unless h.has_key?({{ ann[:name] || m.name.stringify.camelcase(lower: true) }})
+    {% end %}{% end %}
+  end
+  true
+end
+
+def optional?(t : Maybe(U).class) : Bool forall U
+  true
+end
+
+def optional?(t : T.class) : Bool forall T
+  false
+end
+
+# Where `Coerce.to(T, v)` fails and why: the deepest field or item that `field`s let us follow.
+def locate(t : Array(U).class, v : Any?, path : Array(Any)) : GraphQLError forall U
+  if v && (a = v.as_a?)
+    i = 0
+    while i < a.size
+      return locate(U, a[i], path + [Any.new(i.to_i64)]) if Coerce.to(U, a[i]).is_a?(GraphQLError)
+      i += 1
+    end
+  end
+  refused(Coerce.to(Array(U), v), path)
+end
+
+def locate(t : T.class, v : Any?, path : Array(Any)) : GraphQLError forall T
+  {% if T.nilable? %}
+    locate(typeof(Coerce.non_nil(nil.as(T))), v, path)
+  {% else %}
+    {% if T.methods.any? { |m| m.annotation(::GraphqlIyi::Dsl::Field) } %}
+      if v && (h = v.as_h?)
+        {% for m in T.methods %}{% if ann = m.annotation(::GraphqlIyi::Dsl::Field) %}
+          key = {{ ann[:name] || m.name.stringify.camelcase(lower: true) }}
+          if h.has_key?(key) || {{ !ann.named_args.keys.any? { |k| k.stringify == "default" } }}
+            if Coerce.to(typeof(Coerce.non_nil(nil.as(T?)).{{ m.name }}), h[key]?).is_a?(GraphQLError)
+              return locate(typeof(Coerce.non_nil(nil.as(T?)).{{ m.name }}), h[key]?, path + [Any.new(key)])
+            end
+          end
+        {% end %}{% end %}
+      end
+    {% end %}
+    refused(Coerce.to(T, v), path)
+  {% end %}
+end
+
+def refused(result : T, path : Array(Any)) : GraphQLError forall T
+  GraphQLError.new(result.is_a?(GraphQLError) ? result.text : "Unreadable.", path: path)
+end
+
+# A decode failure as the result reports it: where, by path, and why.
+def unreadable(why : String, path : Array(Any), fragment : String? = nil) : GraphQLError
+  where = "data"
+  path.each do |k|
+    s = k.as_s?
+    where += s ? "." + s : "[#{k.to_json}]"
+    nil
+  end
+  inside = fragment ? "In fragment \"#{fragment}\": " : ""
+  GraphQLError.new("#{inside}Cannot read #{where}: #{why}", "BAD_RESPONSE", path: path)
+end
+
+# Moves what `deferred` could not decode out of the document and into *into*.
+def take_failures(v : Any, path : Array(Any), into : Array(GraphQLError)) : Nil
+  if h = v.as_h?
+    failed = [] of String
+    h.each do |k, x|
+      k.starts_with?("__failed:") ? (failed << k) : take_failures(x, path + [Any.new(k)], into)
+      nil
+    end
+    failed.each do |k|
+      if (note = h.delete(k)) && (n = note.as_h?)
+        below = (p = n["path"]?) ? p.as_a? : nil
+        why = (w = n["why"]?) ? w.as_s? : nil
+        into << unreadable(why || "Unreadable.", path + (below || [] of Any), k[9, k.bytesize - 9])
+      end
+      nil
+    end
+  elsif a = v.as_a?
+    i = 0
+    a.each do |x|
+      take_failures(x, path + [Any.new(i.to_i64)], into)
+      i += 1
+    end
+  end
+end

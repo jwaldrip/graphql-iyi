@@ -1,0 +1,41 @@
+Scalar Int [] [] []
+Scalar Float [] [] []
+Scalar String [] [] []
+Scalar Boolean [] [] []
+Scalar ID [] [] []
+Object Query [] [] []
+  me(): User!
+  named(): [Named!]!
+Object User ["Named"] [] []
+  id(): ID!
+  nickName(): String
+  role(): Role!
+  posts(first: Int! default=true, role: Role default=true): [Post!]!
+  boss(): User!
+  search(): [Hit!]!
+  slow(): String!
+  fullName(): String
+Interface Named [] [] []
+  fullName(): String
+Enum Role [] [] ["SUPERUSER", "PENDING_APPROVAL"]
+Object Post [] [] []
+  title(): String!
+  at(): Date!
+Scalar Date [] [] []
+Union Hit [] ["User", "Post"] []
+Object Mutation [] [] []
+  addPost(input: NewPost! default=false): Post!
+InputObject NewPost [] [] []
+  title: String! default=false
+  role: Role! default=true
+  nick: String default=false
+Object Subscription [] [] []
+  ticks(to: Int! default=false): Post!
+{"data":{"me":{"id":"1","nickName":"al","role":"SUPERUSER","fullName":"name of 1","slow":"done","posts":[{"title":"ada2","at":"2026-01-01"}],"search":[{"__typename":"User"},{"__typename":"Post"}],"boss":{"id":"1"}},"named":[{"fullName":"name of 1"}]}}
+{"data":{"addPost":{"title":"hi Admin given=false"}}}
+{"data":{"ticks":{"title":"t0"}}}
+{"data":{"ticks":{"title":"t1"}}}
+{"data":{"ticks":{"title":"t2"}}}
+closed
+{"errors":[{"message":"Not allowed to read nickName.","locations":[{"line":0,"column":0}],"path":["me","nickName"],"extensions":{"code":"FORBIDDEN"}},{"message":"Not allowed to read role.","locations":[{"line":0,"column":0}],"path":["me","role"],"extensions":{"code":"FORBIDDEN"}}],"data":null}
+Events

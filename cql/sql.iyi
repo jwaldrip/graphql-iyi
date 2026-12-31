@@ -1,0 +1,280 @@
+module cql/sql
+
+import std/text
+import wire::{GraphQLError}
+import cql/tree::{Datum, Op, op_name, Where, Compare, All, AnyOf, Not, Raw, SqlWriter}
+import cql/model::{OrderKey}
+
+# A condition written as SQL with its bound arguments. No database is imported:
+# whoever runs the text hands `args` to their driver.
+
+# SQL text and the values of its placeholders, in order.
+pub struct Statement
+  getter text : String
+  getter args : Array(Datum)
+
+  def initialize(@text : String, @args : Array(Datum))
+  end
+end
+
+# What differs between databases. Implement it for one that is not here.
+pub trait Dialect
+  # The placeholder of the *n*th argument, from 1.
+  abstract def param(n : Int32) : String
+  abstract def quote(name : String) : String
+
+  # Operators this database answers; the others are refused.
+  def operators : Array(Op)
+    [Op::Eq, Op::Neq, Op::Gt, Op::Gte, Op::Lt, Op::Lte, Op::In, Op::IsNil, Op::Contains, Op::StartsWith, Op::EndsWith]
+  end
+
+  # The most values one `in` may hold.
+  def max_in : Int32
+    10_000
+  end
+
+  # The most arguments one statement may bind.
+  def max_params : Int32
+    65_535
+  end
+
+  # *column* matches *pattern*, in which `!` escapes `%`, `_` and itself.
+  # Whether case counts is the database's: Postgres counts it, as the in-memory
+  # adapter does; MySQL follows the column's collation; SQLite's `like` ignores
+  # ASCII case unless `case_sensitive_like` is on.
+  def like(sql : Sql, column : String, pattern : String) : Nil
+    sql.name(column)
+    sql.text(" like ")
+    sql.bind(pattern)
+    sql.text(" escape '!'")
+  end
+
+  # One `order by` term. nil and not nil sort where *nulls_first* says.
+  def order(sql : Sql, column : String, descending : Bool, nulls_first : Bool, nilable : Bool) : Nil
+    sql.name(column)
+    sql.text(descending ? " desc" : " asc")
+    sql.text(nulls_first ? " nulls first" : " nulls last") if nilable
+  end
+end
+
+pub struct Postgres
+end
+
+impl Dialect for Postgres
+  def param(n : Int32) : String
+    "$" + n.to_s
+  end
+
+  def quote(name : String) : String
+    ::GraphqlIyi::Cql::Sql.wrapped(name, '"')
+  end
+end
+
+# MySQL and MariaDB. It has no `nulls first`, so nulls are placed by `is null`.
+pub struct MySQL
+end
+
+impl Dialect for MySQL
+  def param(n : Int32) : String
+    "?"
+  end
+
+  def quote(name : String) : String
+    ::GraphqlIyi::Cql::Sql.wrapped(name, '`')
+  end
+
+  # MySQL already puts nulls first ascending and last descending.
+  def order(sql : Sql, column : String, descending : Bool, nulls_first : Bool, nilable : Bool) : Nil
+    if nilable && nulls_first == descending
+      sql.name(column)
+      sql.text(nulls_first ? " is null desc, " : " is null asc, ")
+    end
+    sql.name(column)
+    sql.text(descending ? " desc" : " asc")
+  end
+end
+
+# SQLite 3.32 or later.
+pub struct SQLite
+end
+
+impl Dialect for SQLite
+  def param(n : Int32) : String
+    "?"
+  end
+
+  def quote(name : String) : String
+    ::GraphqlIyi::Cql::Sql.wrapped(name, '"')
+  end
+
+  def max_params : Int32
+    32_766
+  end
+end
+
+# *name* between two of *mark*, each *mark* inside it doubled.
+pub def wrapped(name : String, mark : Char) : String
+  parts = [mark.to_s]
+  name.each_char do |c|
+    parts << mark.to_s if c == mark
+    parts << c.to_s
+  end
+  parts << mark.to_s
+  parts.join("")
+end
+
+# *text* as the literal part of a `like` pattern.
+pub def escape_like(text : String) : String
+  parts = [] of String
+  text.each_char do |c|
+    parts << "!" if c == '!' || c == '%' || c == '_'
+    parts << c.to_s
+  end
+  parts.join("")
+end
+
+# Writes one statement. The first refusal is kept in `problem`.
+pub class Sql
+  getter dialect : Dialect
+  getter args : Array(Datum)
+  getter problem : GraphQLError?
+
+  def initialize(@dialect : Dialect)
+    @parts = [] of String
+    @args = [] of Datum
+  end
+
+  # The statement written, or why it cannot be.
+  def statement : Statement | GraphQLError
+    if p = @problem
+      return p
+    end
+    if @args.size > @dialect.max_params
+      return GraphQLError.new("The filter binds more values than the database takes.", "BAD_USER_INPUT")
+    end
+    Statement.new(@parts.join(""), @args)
+  end
+
+  def refuse(text : String) : Nil
+    @problem = @problem || GraphQLError.new(text, "BAD_USER_INPUT")
+    nil
+  end
+
+  # `"schema"."table"` for `schema.table`.
+  def table(name : String) : Nil
+    name.split(".").each_with_index do |part, i|
+      text(".") if i > 0
+      name(part)
+      nil
+    end
+    nil
+  end
+
+  def names(columns : Array(String)) : Nil
+    columns.each_with_index do |c, i|
+      text(", ") if i > 0
+      name(c)
+      nil
+    end
+    nil
+  end
+
+  def order_by(keys : Array(OrderKey)) : Nil
+    return if keys.empty?
+    text(" order by ")
+    keys.each_with_index do |k, i|
+      text(", ") if i > 0
+      @dialect.order(self, k.column, k.descending, k.nulls_first, k.nilable)
+      nil
+    end
+    nil
+  end
+
+  def condition(w : Where) : Nil
+    case w
+    when All   then join(w.parts, " and ", "true")
+    when AnyOf then join(w.parts, " or ", "false")
+    when Not
+      text("not (")
+      condition(w.part)
+      text(")")
+    when Raw
+      text("(")
+      w.sql.call(self)
+      text(")")
+    when Compare then compared(w)
+    end
+  end
+
+  private def compared(c : Compare) : Nil
+    return refuse("`" + op_name(c.op) + "` is not available on this database.") unless @dialect.operators.includes?(c.op)
+    # A condition built without its column would compare the wrong thing.
+    raise "cql: a condition on `#{c.name}` has no column" if c.column.empty?
+    case c.op
+    when Op::IsNil
+      name(c.column)
+      text(c.value == false ? " is not null" : " is null")
+    when Op::In
+      return text("false") if c.values.empty?
+      return refuse("`in` takes at most " + @dialect.max_in.to_s + " values.") if c.values.size > @dialect.max_in
+      name(c.column)
+      text(" in (")
+      c.values.each_with_index do |v, i|
+        text(", ") if i > 0
+        bind(v)
+        nil
+      end
+      text(")")
+    when Op::Contains, Op::StartsWith, Op::EndsWith
+      v = c.value
+      return refuse("`" + op_name(c.op) + "` takes text.") unless v.is_a?(String)
+      pattern = escape_like(v)
+      pattern = "%" + pattern unless c.op == Op::StartsWith
+      pattern = pattern + "%" unless c.op == Op::EndsWith
+      @dialect.like(self, c.column, pattern)
+    else
+      name(c.column)
+      text(symbol(c.op))
+      bind(c.value)
+    end
+  end
+
+  private def symbol(op : Op) : String
+    case op
+    when Op::Eq  then " = "
+    when Op::Neq then " <> "
+    when Op::Gt  then " > "
+    when Op::Gte then " >= "
+    when Op::Lt  then " < "
+    else              " <= "
+    end
+  end
+
+  private def join(parts : Array(Where), word : String, none : String) : Nil
+    return text(none) if parts.empty?
+    return condition(parts[0]) if parts.size == 1
+    text("(")
+    parts.each_with_index do |p, i|
+      text(word) if i > 0
+      condition(p)
+      nil
+    end
+    text(")")
+  end
+end
+
+impl SqlWriter for Sql
+  def text(code : String) : Nil
+    @parts << code
+    nil
+  end
+
+  def name(column : String) : Nil
+    text(@dialect.quote(column))
+  end
+
+  def bind(value : Datum) : Nil
+    @args << value
+    text(@dialect.param(@args.size))
+  end
+end

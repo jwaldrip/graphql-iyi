@@ -1,0 +1,72 @@
+module validation/rules/defer_stream_directive_on_root_field
+
+import std/set
+import ast::*
+import validation/rules/walk::{Rule, Open, operation_location}
+import validation/rules/context::{Checker}
+
+# `@defer` and `@stream` are not used on a mutation's or subscription's root.
+pub class DeferStreamDirectiveOnRootFieldRule
+  def initialize(@ctx : Checker)
+    # Fragments already found clean, for the operations after.
+    @checked = Set(String).new
+  end
+
+  def check(node : OperationDefinition, root : String) : Nil
+    kind = operation_location(node.kind).downcase
+    visited = Set(String).new
+    names = [] of String
+    open = [Open.new(node.selections, nil)]
+    clean = true
+    while !open.empty? && !@ctx.report.aborted
+      top = open[open.size - 1]
+      if top.index >= top.selections.size
+        open.pop
+        next
+      end
+      s = top.selections[top.index]
+      top.index += 1
+      case s
+      when Field
+        if stream = s.directives.find { |d| d.name == "stream" }
+          clean = false
+          @ctx.report.error("Stream directive cannot be used on root #{kind} type \"#{root}\".", [stream.loc])
+        end
+      when FragmentSpread
+        # Each spread's own `@defer`, before asking whether the fragment has been walked.
+        clean = false if refuse_defer(s.directives, kind, root)
+        next if visited.includes?(s.name)
+        visited << s.name
+        names << s.name
+        d = @ctx.fragment(s.name)
+        next unless d
+        open << Open.new(d.selections, nil) unless @checked.includes?(s.name)
+      when InlineFragment
+        clean = false if refuse_defer(s.directives, kind, root)
+        open << Open.new(s.selections, nil)
+      end
+    end
+    return nil unless clean
+    names.each do |n|
+      @checked << n
+      nil
+    end
+    nil
+  end
+
+  private def refuse_defer(directives : Array(Directive), kind : String, root : String) : Bool
+    found = directives.find { |d| d.name == "defer" }
+    return false unless found
+    @ctx.report.error("Defer directive cannot be used on root #{kind} type \"#{root}\".", [found.loc])
+    true
+  end
+end
+
+impl Rule for DeferStreamDirectiveOnRootFieldRule
+  def enter_operation(node : OperationDefinition) : Nil
+    return nil if node.kind.query?
+    root = @ctx.types.root_name(node.kind)
+    check(node, root) if root && @ctx.schema.type?(root)
+    nil
+  end
+end

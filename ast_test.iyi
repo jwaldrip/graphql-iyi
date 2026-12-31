@@ -1,0 +1,5 @@
+module ast_test
+import ast::{Field, Loc}
+test "response key prefers the alias" do
+  assert_eq Field.new("name", "n").response_key, "n"
+end

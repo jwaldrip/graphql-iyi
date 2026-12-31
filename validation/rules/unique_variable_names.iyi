@@ -1,0 +1,33 @@
+module validation/rules/unique_variable_names
+
+import ast::*
+import validation/rules/walk::{Rule}
+import validation/rules/context::{Checker}
+
+# No operation declares a variable twice.
+pub class UniqueVariableNamesRule
+  def initialize(@ctx : Checker)
+  end
+end
+
+impl Rule for UniqueVariableNamesRule
+  def enter_operation(node : OperationDefinition) : Nil
+    names = [] of String
+    places = {} of String => Array(Loc)
+    node.variables.each do |v|
+      unless found = places[v.name]?
+        found = [] of Loc
+        places[v.name] = found
+        names << v.name
+      end
+      found << v.name_loc
+      nil
+    end
+    names.each do |name|
+      locs = places[name]
+      @ctx.report.error("There can be only one variable named \"$#{name}\".", locs) if locs.size > 1
+      nil
+    end
+    nil
+  end
+end

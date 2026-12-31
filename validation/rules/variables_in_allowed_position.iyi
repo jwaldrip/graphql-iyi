@@ -1,0 +1,59 @@
+module validation/rules/variables_in_allowed_position
+
+import ast::*
+import validation/rules/walk::{Rule, type_from}
+import validation/rules/context::{Checker, Usage, shorten}
+import schema::{TypeRef}
+
+# A variable's type fits every place it is used.
+pub class VariablesInAllowedPositionRule
+  def initialize(@ctx : Checker)
+  end
+
+  def check(u : Usage, declared : VariableDefinition) : Nil
+    place = u.type
+    return nil unless place
+    given = type_from(@ctx.schema, declared.type)
+    return nil unless given
+    name = shorten(u.node.name)
+    locs = [declared.loc, u.node.loc]
+    unless allowed?(given, declared.default, place, u.has_default)
+      @ctx.report.error("Variable \"$#{name}\" of type \"#{given}\" used in position expecting type \"#{place}\".", locs)
+    end
+    return nil unless u.object_field && !given.non_null?
+    parent = u.parent_type
+    return nil unless parent
+    object = @ctx.schema.type?(parent.name)
+    return nil unless object && object.one_of
+    @ctx.report.error("Variable \"$#{name}\" is of type \"#{given}\" but must be non-nullable to be used for OneOf Input Object \"#{parent.name}\".", locs)
+  end
+
+  # A nullable variable may fill a non-null place that has a default, or has one
+  # itself that is not null.
+  private def allowed?(given : TypeRef, default : Value?, place : TypeRef, place_default : Bool) : Bool
+    return @ctx.fits?(given, place) unless place.non_null? && !given.non_null?
+    return false unless (default && !default.is_a?(NullValue)) || place_default
+    @ctx.fits?(given, place.nullable)
+  end
+end
+
+impl Rule for VariablesInAllowedPositionRule
+  def leave_operation(node : OperationDefinition) : Nil
+    return nil if node.variables.empty?
+    declared = {} of String => VariableDefinition
+    node.variables.each do |v|
+      declared[v.name] = v
+      nil
+    end
+    usages = @ctx.all_usages(node)
+    i = 0
+    while i < usages.size && !@ctx.report.aborted
+      u = usages[i]
+      i += 1
+      if d = declared[u.node.name]?
+        check(u, d)
+      end
+    end
+    nil
+  end
+end

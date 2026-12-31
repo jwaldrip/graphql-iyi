@@ -1,0 +1,67 @@
+[
+ {
+  "name": "shorthand for an anonymous query",
+  "source": "query { id, name }",
+  "printed": "{\n  id\n  name\n}"
+ },
+ {
+  "name": "mutation",
+  "source": "mutation { id, name }",
+  "printed": "mutation {\n  id\n  name\n}"
+ },
+ {
+  "name": "query with variables and a directive",
+  "source": "query ($foo: TestType) @testDirective { id, name }",
+  "printed": "query ($foo: TestType) @testDirective {\n  id\n  name\n}"
+ },
+ {
+  "name": "mutation with variables and a directive",
+  "source": "mutation ($foo: TestType) @testDirective { id, name }",
+  "printed": "mutation ($foo: TestType) @testDirective {\n  id\n  name\n}"
+ },
+ {
+  "name": "variable directives",
+  "source": "query ($foo: TestType = { a: 123 } @testDirective(if: true) @test) { id }",
+  "printed": "query ($foo: TestType = { a: 123 } @testDirective(if: true) @test) {\n  id\n}"
+ },
+ {
+  "name": "short arguments stay on one line",
+  "source": "{trip(wheelchair:false arriveBy:false){dateTime}}",
+  "printed": "{\n  trip(wheelchair: false, arriveBy: false) {\n    dateTime\n  }\n}"
+ },
+ {
+  "name": "long arguments take a line each",
+  "source": "{trip(wheelchair:false arriveBy:false includePlannedCancellations:true transitDistanceReluctance:2000){dateTime}}",
+  "printed": "{\n  trip(\n    wheelchair: false\n    arriveBy: false\n    includePlannedCancellations: true\n    transitDistanceReluctance: 2000\n  ) {\n    dateTime\n  }\n}"
+ },
+ {
+  "name": "large objects break",
+  "source": "{trip(obj:{wheelchair:false,smallObj:{a: 1},largeObj:{wheelchair:false,smallObj:{a: 1},arriveBy:false,includePlannedCancellations:true,transitDistanceReluctance:2000,anotherLongFieldName:\"Lots and lots and lots and lots of text\"},arriveBy:false,includePlannedCancellations:true,transitDistanceReluctance:2000,anotherLongFieldName:\"Lots and lots and lots and lots of text\"}){dateTime}}",
+  "printed": "{\n  trip(\n    obj: {\n      wheelchair: false\n      smallObj: { a: 1 }\n      largeObj: {\n        wheelchair: false\n        smallObj: { a: 1 }\n        arriveBy: false\n        includePlannedCancellations: true\n        transitDistanceReluctance: 2000\n        anotherLongFieldName: \"Lots and lots and lots and lots of text\"\n      }\n      arriveBy: false\n      includePlannedCancellations: true\n      transitDistanceReluctance: 2000\n      anotherLongFieldName: \"Lots and lots and lots and lots of text\"\n    }\n  ) {\n    dateTime\n  }\n}"
+ },
+ {
+  "name": "large lists break",
+  "source": "{trip(list:[[\"small array\", \"small\", \"small\"], [\"Lots and lots and lots and lots of text\", \"Lots and lots and lots and lots of text\", \"Lots and lots and lots and lots of text\"]]){dateTime}}",
+  "printed": "{\n  trip(\n    list: [\n      [\"small array\", \"small\", \"small\"]\n      [\n        \"Lots and lots and lots and lots of text\"\n        \"Lots and lots and lots and lots of text\"\n        \"Lots and lots and lots and lots of text\"\n      ]\n    ]\n  ) {\n    dateTime\n  }\n}"
+ },
+ {
+  "name": "fragment description",
+  "source": "\"Fragment description\" fragment Foo on Bar { baz }",
+  "printed": "\"Fragment description\"\nfragment Foo on Bar {\n  baz\n}"
+ },
+ {
+  "name": "empty selection sets",
+  "source": "{ foo { } bar { ... on Baz { } } }",
+  "printed": "{\n  foo {}\n  bar {\n    ... on Baz {}\n  }\n}"
+ },
+ {
+  "name": "empty operation",
+  "source": "{ }",
+  "printed": "{}"
+ },
+ {
+  "name": "empty fragment",
+  "source": "fragment a on t { }",
+  "printed": "fragment a on t {}"
+ }
+]

@@ -1,0 +1,145 @@
+module documents
+
+import std/mutex::{Mutex}
+import std/json::{Any}
+import std/file
+import std/digest::{SHA256}
+import std/json::{JSON}
+import wire::{Service, Shape, Sink, Request, Payload, GraphQLError}
+import shelf::{Shelf}
+
+# A layer is a Service that holds a Service. Generic in what it holds, so it is Share when that is.
+
+# The `sha256Hash` of Apollo's `extensions.persistedQuery`, when the request has one.
+def persisted_hash(request : Request) : String?
+  p = request.extensions["persistedQuery"]?
+  h = p ? p.as_h? : nil
+  h && (x = h["sha256Hash"]?) ? x.as_s? : nil
+end
+
+# A manifest of trusted documents from a file: one JSON object of id to text,
+# as `gqlgen manifest` writes it.
+pub def manifest(path : String) : Hash(String, String) | GraphQLError
+  text = File.read?(path)
+  return GraphQLError.new("Cannot read the manifest #{path}.") unless text.is_a?(String)
+  parsed = JSON.parse?(text)
+  entries = parsed ? parsed.as_h? : nil
+  return GraphQLError.new("The manifest #{path} is not a JSON object.") if entries.nil?
+  documents = {} of String => String
+  entries.each do |id, value|
+    document = value.as_s?
+    return GraphQLError.new("The manifest #{path} has no document text for \"#{id}\".") if document.nil?
+    documents[id] = document
+    nil
+  end
+  documents
+end
+
+# Automatic persisted queries, Apollo's `extensions.persistedQuery`. At most
+# *capacity* texts and *max_bytes* bytes of text are held; the one used longest
+# ago goes first. A text over *max_entry* bytes runs but is not held, so its
+# client sends it again each time.
+pub class PersistedQueries(S)
+  def initialize(@inner : S, capacity : Int32 = 1000, max_bytes : Int32 = 16_777_216, max_entry : Int32 = 65_536)
+    @held = Mutex(Shelf(String)).new { Shelf(String).new(capacity, max_bytes.to_i64, max_entry.to_i64) }
+  end
+
+  # The text held for *hash*, which counts as a use of it.
+  def held(hash : String) : String?
+    r = @held.get { |h| h.take(hash) }
+    r.is_a?(String) ? r : nil
+  end
+
+  # Holds *query* under *hash*. The caller has checked that one is the other's hash.
+  def hold(hash : String, query : String) : Nil
+    @held.lock do |h|
+      h.put(hash, query, query.bytesize.to_i64)
+      nil
+    end
+    nil
+  end
+end
+
+impl Service for PersistedQueries(S) forall S
+  # Puts the held text on the request; what is wrong with it otherwise. Safe to call twice.
+  def resolve(request : Request) : GraphQLError?
+    hash = persisted_hash(request)
+    return nil if hash.nil?
+    query = request.query
+    if query.nil?
+      known = held(hash)
+      return GraphQLError.new("PersistedQueryNotFound", "PERSISTED_QUERY_NOT_FOUND") if known.nil?
+      request.query = known
+    elsif SHA256.hexdigest(query) != hash
+      return GraphQLError.new("provided sha does not match query", "BAD_REQUEST")
+    else
+      hold(hash, query)
+    end
+    nil
+  end
+
+  def shape(request : Request) : Shape
+    resolve(request) ? Shape::Single : @inner.shape(request)
+  end
+
+  def refusals(request : Request) : Array(GraphQLError)
+    no = resolve(request)
+    no ? [no] : @inner.refusals(request)
+  end
+
+  def call(request : Request, sink : Sink) : Nil
+    if no = resolve(request)
+      sink.push(Payload.new(errors: [no]))
+      return
+    end
+    @inner.call(request, sink)
+  end
+end
+
+# Only documents from a manifest run. The id is the request's `document_id`
+# (`documentId`, `doc_id` or `id` on the wire), or else its APQ hash. With *only*
+# false, a request that names no document of the manifest by hash goes on as it is.
+pub class TrustedDocuments(S)
+  def initialize(@inner : S, manifest : Hash(String, String), @only : Bool = true)
+    @manifest = Mutex(Hash(String, String)).new { {} of String => String }
+    # Entry by entry: a lock's block may not capture the hash itself.
+    held = @manifest
+    manifest.each do |id, text|
+      held.lock { |h| h[id] = text; nil }
+      nil
+    end
+  end
+end
+
+impl Service for TrustedDocuments(S) forall S
+  # Puts the manifest's text on the request, over any text it came with.
+  def resolve(request : Request) : GraphQLError?
+    named = request.document_id
+    if id = named || persisted_hash(request)
+      r = @manifest.get { |h| h[id]? }
+      if r.is_a?(String)
+        request.query = r
+        return nil
+      end
+    end
+    return nil if named.nil? && !@only
+    GraphQLError.new("This document is not in the trusted set.", "PERSISTED_QUERY_NOT_FOUND")
+  end
+
+  def shape(request : Request) : Shape
+    resolve(request) ? Shape::Single : @inner.shape(request)
+  end
+
+  def refusals(request : Request) : Array(GraphQLError)
+    no = resolve(request)
+    no ? [no] : @inner.refusals(request)
+  end
+
+  def call(request : Request, sink : Sink) : Nil
+    if no = resolve(request)
+      sink.push(Payload.new(errors: [no]))
+      return
+    end
+    @inner.call(request, sink)
+  end
+end

@@ -1,0 +1,73 @@
+module blog/schema
+
+# The roots, and the engine they make.
+
+import graphql/dsl::*
+import graphql/execution::{ObjectType, ID, Source}
+import graphql/relay::{Node, Connection, node_field, expose}
+import graphql/pubsub::{PubSub}
+import graphql/wire::{GraphQLError}
+import graphql/engine
+import graphql/engine::{Engine}
+import graphql/validation/limits::{Limits}
+import blog/app_ctx::{AppCtx}
+import blog/users::{User}
+import blog/posts::{Post, UserPosts}
+
+pub class NewPost
+  graphql_input
+  field title : String
+  field body : String
+end
+
+pub class Query
+  # `UserPosts` is reached by no field, so it is listed.
+  graphql_type adds: [UserPosts]
+  node_field AppCtx, User, Post
+  expose User, AppCtx, user, id : ID
+  expose Post, AppCtx, post, id : ID
+
+  @[Field]
+  def me(ctx : AppCtx) : User?
+    viewer = ctx.viewer
+    viewer ? User.find(viewer, ctx) : nil
+  end
+
+  @[Field]
+  def posts(ctx : AppCtx, page : Page) : Connection(Post)
+    all = ctx.store.posts.map { |row| Post.new(row) }
+    Connection(Post).of(all, page)
+  end
+end
+
+pub class Mutation
+  graphql_type
+
+  def initialize(@bus : PubSub(Post))
+  end
+
+  @[Field]
+  def publish(ctx : AppCtx, input : NewPost) : Post | GraphQLError
+    viewer = ctx.viewer
+    return GraphQLError.new("Sign in to publish.", "UNAUTHENTICATED") if viewer.nil?
+    post = Post.new(ctx.store.add(viewer, input.title, input.body))
+    @bus.publish("posts", post)
+    post
+  end
+end
+
+pub class Subscription
+  graphql_type
+
+  def initialize(@bus : PubSub(Post))
+  end
+
+  @[Field(description: "Every post as it is published")]
+  def published : Source(Post)
+    @bus.subscribe("posts")
+  end
+end
+
+pub def build_engine(bus : PubSub(Post)) : Engine(Query, Mutation, Subscription)
+  GraphqlIyi::Engine.build(query: Query.new, mutation: Mutation.new(bus), subscription: Subscription.new(bus), limits: Limits.new(max_depth: 12, max_complexity: 500))
+end

@@ -1,0 +1,18 @@
+module validation/rules/known_fragment_names
+
+import ast::*
+import validation/rules/walk::{Rule}
+import validation/rules/context::{Checker}
+
+# Every spread names a fragment of the document.
+pub class KnownFragmentNamesRule
+  def initialize(@ctx : Checker)
+  end
+end
+
+impl Rule for KnownFragmentNamesRule
+  def enter_fragment_spread(node : FragmentSpread) : Nil
+    return nil if @ctx.fragment(node.name)
+    @ctx.report.error("Unknown fragment \"#{node.name}\".", [node.name_loc])
+  end
+end

@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 330" role="img" aria-label="One response in three states">
+<style>
+.k{font:15px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;fill:#150a04}
+.v{font:700 24px ui-sans-serif,-apple-system,"Segoe UI",Helvetica,Arial,sans-serif;fill:#150a04}
+</style>
+<defs>
+<linearGradient id="n" x1="0" y1="0" x2=".5" y2="1"><stop stop-color="#f68445"/><stop offset=".6" stop-color="#e75f27"/><stop offset="1" stop-color="#cf4310"/></linearGradient>
+<pattern id="w" width="9" height="18" patternUnits="userSpaceOnUse"><path fill="#150a04" fill-opacity=".38" d="M0 0h2v18H0z"/></pattern>
+</defs>
+<path fill="#12150f" d="M0 0h1200v330H0z"/><path fill="#cadfae" d="M10 12h20v14h-20zM10 304h20v14h-20zM50 12h20v14h-20zM50 304h20v14h-20zM90 12h20v14h-20zM90 304h20v14h-20zM130 12h20v14h-20zM130 304h20v14h-20zM170 12h20v14h-20zM170 304h20v14h-20zM210 12h20v14h-20zM210 304h20v14h-20zM250 12h20v14h-20zM250 304h20v14h-20zM290 12h20v14h-20zM290 304h20v14h-20zM330 12h20v14h-20zM330 304h20v14h-20zM370 12h20v14h-20zM370 304h20v14h-20zM410 12h20v14h-20zM410 304h20v14h-20zM450 12h20v14h-20zM450 304h20v14h-20zM490 12h20v14h-20zM490 304h20v14h-20zM530 12h20v14h-20zM530 304h20v14h-20zM570 12h20v14h-20zM570 304h20v14h-20zM610 12h20v14h-20zM610 304h20v14h-20zM650 12h20v14h-20zM650 304h20v14h-20zM690 12h20v14h-20zM690 304h20v14h-20zM730 12h20v14h-20zM730 304h20v14h-20zM770 12h20v14h-20zM770 304h20v14h-20zM810 12h20v14h-20zM810 304h20v14h-20zM850 12h20v14h-20zM850 304h20v14h-20zM890 12h20v14h-20zM890 304h20v14h-20zM930 12h20v14h-20zM930 304h20v14h-20zM970 12h20v14h-20zM970 304h20v14h-20zM1010 12h20v14h-20zM1010 304h20v14h-20zM1050 12h20v14h-20zM1050 304h20v14h-20zM1090 12h20v14h-20zM1090 304h20v14h-20zM1130 12h20v14h-20zM1130 304h20v14h-20zM1170 12h20v14h-20zM1170 304h20v14h-20z"/>
+<g class="one" transform="translate(12 44)"><path fill="url(#n)" d="M0 0h382v242H0z"/><text x="26" y="44" class="k">title</text><text x="26" y="70" class="v">Notes on the engine</text><text x="26" y="112" class="k">readers</text><path d="M26 122h300v18H26z" fill="url(#w)"/><text x="26" y="180" class="k">comments</text><path d="M26 190h300v18H26z" fill="url(#w)"/></g>
+<g class="two" transform="translate(409 44)"><path fill="url(#n)" d="M0 0h382v242H0z"/><text x="26" y="44" class="k">title</text><text x="26" y="70" class="v">Notes on the engine</text><text x="26" y="112" class="k">readers</text><text x="26" y="138" class="v">42</text><text x="26" y="180" class="k">comments</text><path d="M26 190h300v18H26z" fill="url(#w)"/></g>
+<g class="three" transform="translate(806 44)"><path fill="url(#n)" d="M0 0h382v242H0z"/><text x="26" y="44" class="k">title</text><text x="26" y="70" class="v">Notes on the engine</text><text x="26" y="112" class="k">readers</text><text x="26" y="138" class="v">42</text><text x="26" y="180" class="k">comments</text><text x="26" y="206" class="v">First. Read it twice.</text></g>
+</svg>

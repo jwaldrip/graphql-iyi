@@ -1,0 +1,7 @@
+# gqlgen for this module: `iyi run tools/gqlgen.iyi -- client ...`
+# The module line is what lets a file in a directory import the module's requirements.
+module tools/gqlgen
+
+import graphql/codegen
+
+exit(GraphqlIyi::Codegen.run_cli(Program.args))

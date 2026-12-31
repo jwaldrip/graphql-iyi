@@ -1,0 +1,6 @@
+[
+{"name":"one known operation","query":"\n      { field }\n    ","errors":[]},
+{"name":"unknown mutation operation","query":"\n      mutation { field }\n    ","errors":[{"message":"The mutation operation is not supported by the schema.","locations":[{"line":2,"column":7}]}]},
+{"name":"unknown subscription operation","query":"\n      subscription { field }\n    ","errors":[{"message":"The subscription operation is not supported by the schema.","locations":[{"line":2,"column":7}]}]},
+{"name":"mixture of known and unknown operations","query":"\n      query { field }\n      mutation { field }\n      subscription { field }\n  ","errors":[{"message":"The mutation operation is not supported by the schema.","locations":[{"line":3,"column":7}]},{"message":"The subscription operation is not supported by the schema.","locations":[{"line":4,"column":7}]}]}
+]

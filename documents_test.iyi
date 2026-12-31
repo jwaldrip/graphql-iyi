@@ -1,0 +1,157 @@
+module documents_test
+
+import std/file
+import std/digest::{SHA256}
+import std/json::{JSON, Any}
+import dsl::*
+import engine
+import documents
+import documents::{PersistedQueries, TrustedDocuments}
+import wire::{Request, Payload, Service, stream}
+
+class Query
+  graphql_type
+  @[Field]
+  def hi : String
+    "x"
+  end
+end
+
+def say(s : Service, r : Request) : String
+  out = [] of String
+  stream(s, r) do |p|
+    out << p.to_any.to_json
+    true
+  end
+  out.join("\n")
+end
+
+def apq(hash : String) : Hash(String, Any)
+  {"persistedQuery" => JSON.parse(%({"version":1,"sha256Hash":"#{hash}"}))}
+end
+
+def data : String
+  %({"data":{"hi":"x"}})
+end
+
+test "a query is held under its own hash and then runs without its text" do
+  e = GraphqlIyi::Engine.build(query: Query.new)
+  layer = PersistedQueries(typeof(e)).new(e)
+  hash = SHA256.hexdigest("{ hi }")
+  assert_eq say(layer, Request.new(nil, extensions: apq(hash))), %({"errors":[{"message":"PersistedQueryNotFound","extensions":{"code":"PERSISTED_QUERY_NOT_FOUND"}}]})
+  assert_eq say(layer, Request.new("{ hi }", extensions: apq(hash))), data
+  assert_eq say(layer, Request.new(nil, extensions: apq(hash))), data
+end
+
+test "a wrong hash is refused and nothing is held" do
+  e = GraphqlIyi::Engine.build(query: Query.new)
+  layer = PersistedQueries(typeof(e)).new(e)
+  hash = SHA256.hexdigest("{ hi }")
+  assert_eq say(layer, Request.new("{ __typename }", extensions: apq(hash))), %({"errors":[{"message":"provided sha does not match query","extensions":{"code":"BAD_REQUEST"}}]})
+  assert_eq layer.held(hash), nil
+end
+
+test "the text used longest ago is evicted first" do
+  e = GraphqlIyi::Engine.build(query: Query.new)
+  layer = PersistedQueries(typeof(e)).new(e, 2)
+  layer.hold("a", "1")
+  layer.hold("b", "2")
+  assert_eq layer.held("a"), "1"
+  layer.hold("c", "3")
+  assert_eq layer.held("b"), nil
+  assert_eq layer.held("a"), "1"
+  assert_eq layer.held("c"), "3"
+end
+
+test "holding a held hash again evicts nothing" do
+  e = GraphqlIyi::Engine.build(query: Query.new)
+  layer = PersistedQueries(typeof(e)).new(e, 2)
+  layer.hold("a", "1")
+  layer.hold("b", "2")
+  layer.hold("b", "2")
+  assert_eq layer.held("a"), "1"
+  assert_eq layer.held("b"), "2"
+end
+
+test "the store is bounded in bytes, by entry and in all" do
+  e = GraphqlIyi::Engine.build(query: Query.new)
+  layer = PersistedQueries(typeof(e)).new(e, 100, 30, 10)
+  layer.hold("over", "x" * 11)
+  assert_eq layer.held("over"), nil
+  ["a", "b", "c", "d"].each do |k|
+    layer.hold(k, "x" * 10)
+    nil
+  end
+  assert_eq layer.held("a"), nil
+  assert_eq layer.held("b"), "x" * 10
+  assert_eq layer.held("d"), "x" * 10
+end
+
+test "a query over the default entry limit runs but is not held" do
+  e = GraphqlIyi::Engine.build(query: Query.new)
+  layer = PersistedQueries(typeof(e)).new(e)
+  query = "{ hi }" + " " * 70000
+  hash = SHA256.hexdigest(query)
+  assert_eq say(layer, Request.new(query, extensions: apq(hash))), data
+  assert_eq layer.held(hash), nil
+end
+
+test "prepared documents are bounded in bytes and an oversized one is not cached" do
+  e = GraphqlIyi::Engine.build(query: Query.new)
+  huge = "#" + "x" * 1_048_576 + "\n{ hi }"
+  assert_eq say(e, Request.new(huge)), data
+  assert !e.cached?(huge)
+  padding = "x" * 16000
+  i = 0
+  while i < 100
+    e.prepare("# #{i} #{padding}\n{ hi }")
+    i += 1
+  end
+  assert e.cached_bytes <= 67_108_864_i64
+  assert e.cached?("# 99 #{padding}\n{ hi }")
+  assert !e.cached?("# 0 #{padding}\n{ hi }")
+end
+
+test "no capacity holds nothing" do
+  e = GraphqlIyi::Engine.build(query: Query.new)
+  layer = PersistedQueries(typeof(e)).new(e, 0)
+  layer.hold("a", "1")
+  assert_eq layer.held("a"), nil
+end
+
+test "only the manifest's documents run, by id or by APQ hash, and its text wins" do
+  e = GraphqlIyi::Engine.build(query: Query.new)
+  hash = SHA256.hexdigest("{ hi }")
+  layer = TrustedDocuments(typeof(e)).new(e, {"q1" => "{ hi }", hash => "{ hi }"})
+  refused = %({"errors":[{"message":"This document is not in the trusted set.","extensions":{"code":"PERSISTED_QUERY_NOT_FOUND"}}]})
+  assert_eq say(layer, Request.new(document_id: "q1")), data
+  assert_eq say(layer, Request.new(nil, extensions: apq(hash))), data
+  assert_eq say(layer, Request.new("{ __typename }", extensions: apq(hash))), data
+  assert_eq say(layer, Request.new("{ hi }")), refused
+  assert_eq say(layer, Request.new("{ hi }", document_id: "q2")), refused
+  assert_eq say(layer, Request.new(nil, extensions: apq(SHA256.hexdigest("{ __typename }")))), refused
+end
+
+test "a layer that is not only trusted lets other requests through to APQ" do
+  e = GraphqlIyi::Engine.build(query: Query.new)
+  inner = PersistedQueries(typeof(e)).new(e)
+  layer = TrustedDocuments(typeof(inner)).new(inner, {"q1" => "{ hi }"}, false)
+  hash = SHA256.hexdigest("{ hi }")
+  assert_eq say(layer, Request.new("{ hi }")), data
+  assert_eq say(layer, Request.new("{ hi }", extensions: apq(hash))), data
+  assert_eq say(layer, Request.new(nil, extensions: apq(hash))), data
+  assert say(layer, Request.new(document_id: "q2")).includes?("not in the trusted set")
+end
+
+test "a manifest is read from a file" do
+  path = "documents_test_manifest.tmp.json"
+  File.write(path, %({"q1":"{ hi }"}))
+  got = Documents.manifest(path)
+  assert got.is_a?(Hash(String, String)) && got["q1"]? == "{ hi }"
+  File.write(path, %({"q1":1}))
+  assert Documents.manifest(path).is_a?(GraphqlIyi::Wire::GraphQLError)
+  File.write(path, %([]))
+  assert Documents.manifest(path).is_a?(GraphqlIyi::Wire::GraphQLError)
+  File.delete(path)
+  assert Documents.manifest(path).is_a?(GraphqlIyi::Wire::GraphQLError)
+end

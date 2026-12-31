@@ -1,0 +1,330 @@
+module dsl_test
+
+import dsl::*
+import engine
+import testing
+import std/json::{JSON, Any}
+import std/time::{Time}
+import std/uuid::{UUID}
+import std/list::{List}
+import execution::{ID, Values}
+import wire::{GraphQLError, UploadFile, Request, Payload, stream}
+
+@[Values(name: "Colour", description: "Paint", names: {"Red" => "CRIMSON"}, descriptions: {"Green" => "Leaves"}, deprecated: {"Blue" => "Gone"})]
+enum Color
+  Red
+  Green
+  Blue
+end
+
+@[Values(open: true)]
+enum Status
+  Live
+  Unknown
+end
+
+class Attach
+  graphql_input
+  field file : UploadFile
+  field note : String = "none", directives: "@note"
+end
+
+class Stamp
+  graphql_input
+  field at : Time?
+  field id : UUID?
+  field big : Int64 = 7
+  field ratio : Float64 = 2
+  field tags : Array(String) = ["a"]
+end
+
+class Query
+  graphql_type directives: "@key(fields: \"hi\")", description: "The root", sdl: "directive @key(fields: String!) on OBJECT  directive @spy on ARGUMENT_DEFINITION  directive @note on INPUT_FIELD_DEFINITION"
+
+  field stamps : Int64 = 9223372036854775807_i64
+
+  def initialize
+  end
+
+  @[Field]
+  def hi : String
+    "x"
+  end
+
+  @[Field]
+  def color(@[Arg(description: "which", deprecated: "no", directives: "@spy")] c : Color = Color::Red) : Color
+    c
+  end
+
+  @[Field]
+  def big(n : Int64 = 5) : Int64
+    n + 1
+  end
+
+  @[Field]
+  def later(at : Time) : Time
+    Time.unix(at.to_unix + 3600, at.nanosecond)
+  end
+
+  @[Field]
+  def same(id : UUID?) : UUID?
+    id
+  end
+
+  @[Field]
+  def echo(value : Any?) : Any?
+    value
+  end
+
+  @[Field]
+  def numbers(n : List(Int32)) : List(Int32)
+    n
+  end
+
+  @[Field]
+  def stamp(s : Stamp) : String
+    [s.big.to_s, s.ratio.to_s, s.tags.size.to_s, s.at.to_s, s.id.to_s].join(" ")
+  end
+
+  @[Field]
+  def size(file : UploadFile) : String
+    file.filename + " " + file.content_type + " " + file.content.bytesize.to_s
+  end
+
+  @[Field]
+  def sizes(files : Array(UploadFile), maybe : UploadFile? = nil) : String
+    r = files.map { |f| f.filename }.join(",")
+    m = maybe
+    m ? r + "+" + m.filename : r
+  end
+
+  @[Field]
+  def attach(input : Attach) : String
+    input.file.filename + " " + input.note
+  end
+
+  @[Field(directives: "@semanticNonNull")]
+  def maybe : String?
+    nil
+  end
+end
+
+def ask(query : String, variables : Hash(String, Any) = {} of String => Any) : String
+  Testing.run(Engine.build(query: Query.new), query, variables: variables).json
+end
+
+def upload(query : String, variables : String, files : Array(String)) : String
+  r = Request.new(query, variables: JSON.parse(variables).as_h)
+  files.each { |t| r.uploads[t] = UploadFile.new(t + ".txt", "text/plain", "hello"); nil }
+  got = ""
+  stream(Engine.build(query: Query.new), r) do |p|
+    got = p.to_any.to_json
+    true
+  end
+  got
+end
+
+test "a type described in the pack's own tests" do
+  assert_eq %({"data":{"hi":"x"}}), ask("{ hi }")
+end
+
+test "Values names, describes, deprecates and renames an enum" do
+  e = Engine.build(query: Query.new)
+  t = e.schema.types["Colour"]
+  assert_eq "Paint", t.description
+  assert_eq ["CRIMSON", "GREEN", "BLUE"], t.values.map { |v| v.name }
+  assert_eq "Leaves", t.values[1].description
+  assert_eq "Gone", t.values[2].deprecated
+  assert_eq nil, t.values[0].deprecated
+  assert_eq %({"data":{"color":"CRIMSON","b":"BLUE"}}), ask("query($c: Colour) { color b: color(c: $c) }", JSON.parse(%({"c": "BLUE"})).as_h)
+  bad = Coerce.to(Color, Any.new("RED"))
+  assert_eq true, bad.is_a?(GraphQLError)
+  assert_eq "Value does not exist in enum Colour.", bad.as(GraphQLError).message
+end
+
+test "an open enum takes any unlisted value as Unknown and does not export it" do
+  assert_eq Status::Unknown, Coerce.to(Status, Any.new("PAUSED"))
+  assert_eq Status::Live, Coerce.to(Status, Any.new("LIVE"))
+  assert_eq true, Coerce.to(Status, Any.new(1_i64)).is_a?(GraphQLError)
+  s = GraphqlIyi::Schema::Schema.new("Query")
+  Registry.new(s).ref(Status)
+  assert_eq ["LIVE"], s.types["Status"].values.map { |v| v.name }
+end
+
+test "Int64 is a decimal string" do
+  assert_eq %({"data":{"big":"6","b":"9223372036854775807","stamps":"9223372036854775807"}}), ask(%({ big b: big(n: "9223372036854775806") stamps }))
+  assert_eq %({"data":{"big":"-2"}}), ask("{ big(n: -3) }")
+  assert_eq true, Coerce.to(Int64, Any.new("9223372036854775808")).is_a?(GraphQLError)
+  assert_eq true, Coerce.to(Int64, Any.new("1_000")).is_a?(GraphQLError)
+  assert_eq true, Coerce.to(Int64, Any.new("-")).is_a?(GraphQLError)
+  assert_eq true, Coerce.to(Int64, Any.new(1.5)).is_a?(GraphQLError)
+  assert_eq "9007199254740993", Encode.from(9007199254740993_i64).as_s
+end
+
+test "Time is DateTime in RFC 3339 and keeps its fraction" do
+  assert_eq %({"data":{"later":"2024-03-01T00:30:00Z"}}), ask(%({ later(at: "2024-03-01T00:30:00+01:00") }))
+  assert_eq %({"data":{"later":"2024-01-01T01:00:00.250Z"}}), ask(%({ later(at: "2024-01-01T00:00:00.25Z") }))
+  assert_eq %({"data":{"later":"2024-01-01T01:00:00.000000001Z"}}), ask(%({ later(at: "2024-01-01T00:00:00.000000001Z") }))
+  assert_eq true, Coerce.to(Time, Any.new("2024-01-01")).is_a?(GraphQLError)
+  assert_eq true, Coerce.to(Time, Any.new("2024-01-01T00:00:00")).is_a?(GraphQLError)
+end
+
+test "UUID and Any" do
+  u = "0f8fad5b-d9cb-469f-a165-70867728950e"
+  assert_eq %({"data":{"same":"#{u}"}}), ask(%({ same(id: "#{u}") }))
+  assert_eq %({"data":{"same":null}}), ask("{ same }")
+  assert_eq true, Coerce.to(UUID, Any.new("0f8fad5bd9cb469fa16570867728950")).is_a?(GraphQLError)
+  assert_eq true, Coerce.to(UUID, Any.new("zz8fad5b-d9cb-469f-a165-70867728950e")).is_a?(GraphQLError)
+  assert_eq false, Coerce.to(UUID, Any.new("0F8FAD5BD9CB469FA16570867728950E")).is_a?(GraphQLError)
+  assert_eq %({"data":{"echo":{"a":[1,null,"b"]}}}), ask(%({ echo(value: {a: [1, null, "b"]}) }))
+  assert_eq %({"data":{"echo":null}}), ask("{ echo }")
+  assert_eq true, Coerce.to(Any, Any.new(nil)).is_a?(GraphQLError)
+end
+
+test "a List is a list, and defaults keep their iyi type" do
+  assert_eq %({"data":{"numbers":[1,2]}}), ask("{ numbers(n: [1, 2]) }")
+  assert_eq %({"data":{"stamp":"7 2.0 1  "}}), ask("{ stamp(s: {}) }")
+end
+
+test "the built-in scalars are in the schema with their checks" do
+  s = Engine.build(query: Query.new).schema
+  ["Int64", "DateTime", "UUID", "JSON", "Upload"].each do |n|
+    assert_eq true, s.types[n].check.nil? == false
+    nil
+  end
+  assert_eq "https://www.rfc-editor.org/rfc/rfc3339", s.types["DateTime"].specified_by
+  check = s.types["Upload"].check
+  assert_eq true, check.nil? == false
+  if check
+    assert_eq true, check.call(Any.new({} of String => Any)).is_a?(GraphQLError)
+    assert_eq false, check.call(Any.new("token")).is_a?(GraphQLError)
+  end
+  int64 = s.types["Int64"].check
+  if int64
+    assert_eq true, int64.call(Any.new("12.5")).is_a?(GraphQLError)
+  end
+end
+
+test "an upload token becomes its file, in lists and input objects too" do
+  assert_eq %({"data":{"size":"a.txt text/plain 5"}}), upload("query($f: Upload!) { size(file: $f) }", %({"f": "a"}), ["a"])
+  assert_eq %({"data":{"sizes":"a.txt,b.txt+c.txt"}}), upload("query($f: [Upload!]!, $m: Upload) { sizes(files: $f, maybe: $m) }", %({"f": ["a", "b"], "m": "c"}), ["a", "b", "c"])
+  assert_eq %({"data":{"attach":"a.txt none"}}), upload("query($i: Attach!) { attach(input: $i) }", %({"i": {"file": "a"}}), ["a"])
+end
+
+test "an Upload position takes nothing but a token of this request" do
+  forged = %({"f": {"filename": "x", "contentType": "y", "content": "z"}})
+  assert_eq true, upload("query($f: Upload!) { size(file: $f) }", forged, [] of String).includes?("Expected Upload")
+  assert_eq true, upload("query($f: Upload!) { size(file: $f) }", forged, ["a"]).includes?("Expected Upload")
+  assert_eq true, upload("query($f: Upload!) { size(file: $f) }", %({"f": "other"}), ["a"]).includes?("Expected Upload")
+  assert_eq true, upload("query($m: Upload) { sizes(files: [], maybe: $m) }", %({"m": "other"}), [] of String).includes?("Expected Upload")
+  assert_eq %({"data":{"sizes":""}}), upload("query($m: Upload) { sizes(files: [], maybe: $m) }", %({"m": null}), [] of String)
+end
+
+test "directives on types, arguments and input fields reach the schema" do
+  s = Engine.build(query: Query.new).schema
+  q = s.types["Query"]
+  assert_eq ["key"], q.directives.map { |d| d.name }
+  color = q.field?("color")
+  assert_eq true, color.nil? == false
+  if color
+    a = color.args[0]
+    assert_eq "which", a.description
+    assert_eq "no", a.deprecated
+    assert_eq ["spy"], a.directives.map { |d| d.name }
+  end
+  note = s.types["Attach"].input_fields[1]
+  assert_eq ["note"], note.directives.map { |d| d.name }
+  assert_eq true, s.directives.has_key?("semanticNonNull")
+end
+
+class Twin
+  graphql_type "Same"
+  field a : Int32 = 1
+
+  def initialize
+  end
+end
+
+class Other
+  graphql_type "Same"
+  field b : Int32 = 1
+
+  def initialize
+  end
+end
+
+class Clash
+  graphql_type
+  field one : Twin
+  field two : Other
+
+  def initialize(@one : Twin = Twin.new, @two : Other = Other.new)
+  end
+end
+
+class Builtin
+  graphql_type "String"
+  field a : Int32 = 1
+
+  def initialize
+  end
+end
+
+class UsesBuiltin
+  graphql_type
+  field a : Builtin
+
+  def initialize(@a : Builtin = Builtin.new)
+  end
+end
+
+class Row
+  graphql_data
+  field big : Int64
+  field at : Time
+  field id : UUID
+  field tags : List(String)
+  field status : Status
+end
+
+test "a client's data reads the new scalars and writes them back" do
+  text = %({"big":"9007199254740993","at":"2024-01-01T00:00:00.500Z","id":"0f8fad5b-d9cb-469f-a165-70867728950e","tags":["a"],"status":"LIVE"})
+  row = Row.gql_input(JSON.parse(text))
+  assert_eq false, row.is_a?(GraphQLError)
+  if row.is_a?(Row)
+    assert_eq 9007199254740993_i64, row.big
+    assert_eq text, Encode.from(row).to_json
+  end
+end
+
+test "two types with one name stop the build" do
+  assert_panics("two types are named Same: GraphqlIyi::DslTest::Twin and GraphqlIyi::DslTest::Other") do
+    Engine.build(query: Clash.new)
+  end
+  assert_panics("GraphqlIyi::DslTest::Builtin is named String") do
+    Engine.build(query: UsesBuiltin.new)
+  end
+end
+
+# Every field's branch is in one resolver method.
+class Paged
+  graphql_type
+
+  def initialize
+  end
+
+  @[Field]
+  def one(limit : Int32 = 1) : Int32
+    limit
+  end
+
+  @[Field]
+  def two(limit : String = "two") : String
+    limit
+  end
+end
+
+test "two fields may take a defaulted argument of one name" do
+  e = Engine.build(query: Paged.new)
+  assert_eq %({"data":{"one":1,"two":"two","given":"9"}}), Testing.run(e, %({ one two given: two(limit: "9") })).json
+end

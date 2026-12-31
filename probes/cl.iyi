@@ -1,0 +1,116 @@
+module cl
+import graphql/dsl::{graphql_type, graphql_data, field, Field, Page, Maybe, Encode}
+import graphql/execution::{Later, Call, ID}
+import graphql/relay::{Node, Connection, GlobalID}
+import graphql/client::{Client, Result}
+import graphql/client
+import graphql/wire::{Request, Incremental, GraphQLError}
+import graphql/ast::{Document, Definition, OperationDefinition, OperationKind, VariableDefinition, Directive, Selection, Argument, IntValue, StringValue, InlineFragment, Value}
+import graphql/ast
+import graphql/engine
+import std/json::{JSON, Any}
+
+class Film
+  graphql_type implements: [Node]
+  field title : String
+
+  def initialize(@n : Int32, @title : String)
+  end
+
+  @[Field]
+  def slow(info : Call) : Later(String)
+    t = @title
+    info.async { sleep(20); t + "!" }
+  end
+end
+
+impl Node for Film
+  @[Field]
+  def id : ID
+    GlobalID.new("Film", @n.to_s).to_id
+  end
+end
+
+class Query
+  graphql_type
+  @[Field]
+  def films(page : Page) : Connection(Film)
+    Connection(Film).of([Film.new(1, "a"), Film.new(2, "b"), Film.new(3, "c")], page)
+  end
+end
+
+# --- what gqlgen would write -------------------------------------------------
+pub struct FilmsQuery
+  DOCUMENT = "films"
+  getter first : Maybe(Int32?)
+
+  def initialize(@first : Maybe(Int32?) = Maybe(Int32?).new(false, nil))
+  end
+
+  def request : Request
+    v = {} of String => Any
+    v["first"] = Encode.from(@first) if @first.given
+    Request.new(DOCUMENT, variables: v, operation_name: "Films", incremental: Incremental::V2)
+  end
+
+  def run(client : Client) : Result(FilmsData)
+    client.call(request, FilmsData)
+  end
+
+  def each(client : Client, &block : Result(FilmsData) -> Bool) : Nil
+    client.each(request, FilmsData, &block)
+  end
+end
+
+pub struct FilmsData
+  graphql_data
+  field films : FilmsDataFilms
+end
+
+pub struct FilmsDataFilms
+  graphql_data
+  field nodes : Array(FilmsDataFilmsNodes)
+end
+
+pub struct FilmsDataFilmsNodes
+  getter title : String
+  getter slow_part : SlowPart?
+
+  def initialize(@title : String, @slow_part : SlowPart?)
+  end
+
+  def self.gql_input(v : Any?) : FilmsDataFilmsNodes | GraphQLError
+    return GraphQLError.new("no node") if v.nil?
+    h = v.as_h?
+    return GraphQLError.new("no node") if h.nil?
+    title = GraphqlIyi::Dsl::Coerce.to(String, h["title"]?)
+    return title if title.is_a?(GraphQLError)
+    FilmsDataFilmsNodes.new(title, GraphqlIyi::Client.deferred(SlowPart, v, "slowPart"))
+  end
+end
+
+pub struct SlowPart
+  graphql_data
+  field slow : String
+end
+
+def fd(name : String, sels : Array(Selection) = [] of Selection, args : Array(Argument) = [] of Argument) : Selection
+  x = [GraphqlIyi::Ast::Field.new(name, nil, args, [] of Directive, sels)] of Selection
+  x[0]
+end
+
+frag = [InlineFragment.new(nil, [Directive.new("defer", [Argument.new("label", StringValue.new("slowPart"))])], [fd("slow")])] of Selection
+op = OperationDefinition.new(OperationKind::Query, "Films", [] of VariableDefinition, [] of Directive, [fd("films", [fd("nodes", [fd("title"), fd("id"), frag[0]]), fd("pageInfo", [fd("hasNextPage"), fd("endCursor")])], [Argument.new("first", IntValue.new("2"))])])
+e = GraphqlIyi::Engine.build(query: Query.new)
+({"films" => Document.new([op] of Definition)}).each { |k, v| e.remember(k, v); nil }
+e.schema.types.each { |k, t| puts "#{k} #{t.interfaces} #{t.fields.map { |f| "#{f.name}(#{f.args.map { |a| a.name }.join(",")}): #{f.type}" }}" unless k.starts_with?("__") }
+puts e.shape(FilmsQuery.new.request)
+c = Client.new(e)
+FilmsQuery.new.each(c) do |r|
+  if d = r.data
+    puts "#{r.has_next} #{d.films.nodes.map { |n| "#{n.title}/#{(s = n.slow_part) ? s.slow : "..."}" }}"
+  end
+  true
+end
+puts FilmsQuery.new.run(c).errors.size
+puts SlowPart.new(gql_values: {"x"}).gql_encode.to_json

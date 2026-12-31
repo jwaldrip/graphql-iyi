@@ -1,0 +1,429 @@
+module codegen
+
+# `gqlgen`: typed client operations and server stubs from a schema.
+#
+# `client`, `server` and `manifest` are pure: the same input is the same text.
+# `run_cli` is the only part that reads, writes or connects.
+
+import std/indexable
+import std/text
+import std/enumerable
+import std/dir::{Dir}
+import std/file
+import std/kernel
+import std/http::{HTTP, Response}
+import std/json::{JSON, Any}
+import wire::{GraphQLError}
+import schema::{Schema}
+import ast::{Document}
+import language
+import sdl
+import validation/rules
+import validation/types
+import codegen/operations::{Generator, Options, manifest_id}
+import codegen/stubs::{Scaffold}
+
+pub class Config
+  # What each custom scalar is in iyi: `"Date" => "Day"`, and the module that has it: `"Day" => "app/day"`.
+  getter scalars : Hash(String, String)
+  getter imports : Hash(String, String)
+  # What generated modules are named under: `gen` makes `gen/films`. For `server`, the module's whole name.
+  getter module_path : String
+  # The name `iyi.mod` requires this library by.
+  getter alias_path : String
+  getter strict_scalars : Bool
+  # When the document is several files joined: each file and the line its text
+  # starts on. `client` writes one module per file, and one in all when empty.
+  getter files : Array(Tuple(String, Int32))
+
+  def initialize(@module_path : String, @alias_path : String = "graphql", @scalars : Hash(String, String) = {} of String => String, @imports : Hash(String, String) = {} of String => String, @strict_scalars : Bool = false, @files : Array(Tuple(String, Int32)) = [] of Tuple(String, Int32))
+  end
+end
+
+# One generated file: its path under `--out`, and its text.
+pub struct SourceFile
+  getter path : String
+  getter text : String
+
+  def initialize(@path : String, @text : String)
+  end
+end
+
+# The generator for *documents* once they have validated, or what is wrong with them.
+def generate(schema : Schema, documents : Document, config : Config) : Tuple(Generator, Array(Tuple(String, String))) | Array(GraphQLError)
+  errors = Validation::Rules.check(schema, documents)
+  return errors unless errors.empty?
+  made = Generator.new(schema, documents, Options.new(config.module_path, config.alias_path, config.scalars, config.imports, config.strict_scalars, config.files))
+  files = made.files
+  made.errors.empty? ? {made, files} : made.errors
+end
+
+# Typed operations. Pure: same input, same text.
+pub def client(schema : Schema, documents : Document, config : Config) : Array(SourceFile) | Array(GraphQLError)
+  made = generate(schema, documents, config)
+  return made if made.is_a?(Array(GraphQLError))
+  made[1].map { |f| SourceFile.new(f[0], f[1]) }
+end
+
+# The trusted documents of *documents*: a JSON object of each operation's
+# `DOCUMENT` under its SHA-256, which `Documents.manifest` reads.
+pub def manifest(schema : Schema, documents : Document, config : Config) : String | Array(GraphQLError)
+  made = generate(schema, documents, config)
+  return made if made.is_a?(Array(GraphQLError))
+  by_id = {} of String => String
+  made[0].documents.each { |d| by_id[manifest_id(d)] = d; nil }
+  entries = {} of String => Any
+  by_id.keys.sorted.each { |id| entries[id] = Any.new(by_id[id]); nil }
+  Any.new(entries).to_json + "\n"
+end
+
+# Resolver stubs for a schema: one module, since types may name each other.
+pub def server(schema : Schema, config : Config) : Array(SourceFile) | Array(GraphQLError)
+  made = Scaffold.new(schema, config.module_path, config.alias_path, config.scalars, config.imports, config.strict_scalars)
+  text = made.text
+  return made.errors unless made.errors.empty?
+  path = config.module_path.empty? ? "schema" : config.module_path
+  at = path.rindex('/')
+  name = at ? path[at + 1, path.size - at - 1] : path
+  [SourceFile.new(name + ".iyi", text)]
+end
+
+USAGE = "usage: gqlgen client   --schema FILE|URL --documents GLOB --out DIR [--module PATH] [--alias graphql]
+                       [--scalar NAME=TYPE[:module]]... [--strict-scalars] [--header 'Name: value']... [--check]
+       gqlgen server   --schema FILE|URL --out FILE [--module PATH] [--alias graphql]
+                       [--scalar NAME=TYPE[:module]]... [--strict-scalars] [--check]
+       gqlgen manifest --schema FILE|URL --documents GLOB --out FILE [--check]
+       gqlgen sdl      --schema FILE|URL [--out FILE] [--incremental] [--check]"
+
+# The command line, parsed.
+class Command
+  getter name : String
+  getter schema : String
+  getter documents : Array(String)
+  getter out_path : String
+  getter module_path : String
+  getter alias_path : String
+  getter scalars : Hash(String, String)
+  getter imports : Hash(String, String)
+  getter headers : Hash(String, String)
+  getter strict : Bool
+  getter check : Bool
+  getter incremental : Bool
+
+  def initialize(@name : String)
+    @schema = ""
+    @documents = [] of String
+    @out_path = ""
+    @module_path = ""
+    @alias_path = "graphql"
+    @scalars = {} of String => String
+    @imports = {} of String => String
+    @headers = {} of String => String
+    @strict = false
+    @check = false
+    @incremental = false
+  end
+
+  # What is wrong with the arguments, or nil.
+  def read(args : Array(String)) : String?
+    i = 1
+    while i < args.size
+      flag = args[i]
+      i += 1
+      if flag == "--check"
+        @check = true
+        next
+      end
+      if flag == "--strict-scalars"
+        @strict = true
+        next
+      end
+      if flag == "--incremental" && @name == "sdl"
+        @incremental = true
+        next
+      end
+      return "#{flag} needs a value, or is no option." unless i < args.size && flag.starts_with?("--")
+      value = args[i]
+      i += 1
+      case flag
+      when "--schema" then @schema = value
+      when "--out"    then @out_path = value
+      when "--module" then @module_path = value
+      when "--alias"  then @alias_path = value
+      when "--documents"
+        @documents << value
+        # A shell expands an unquoted glob into several.
+        while i < args.size && !args[i].starts_with?("--")
+          @documents << args[i]
+          i += 1
+        end
+      when "--scalar"
+        at = value.index("=")
+        return "--scalar takes NAME=TYPE or NAME=TYPE:module, not #{value}." unless at && at > 0 && at < value.size - 1
+        name = value[0, at]
+        type = value[at + 1, value.size - at - 1]
+        if colon = type.index(":")
+          path = type[colon + 1, type.size - colon - 1]
+          type = type[0, colon]
+          @imports[type] = path
+        end
+        @scalars[name] = type
+      when "--header"
+        at = value.index(":")
+        return "--header takes 'Name: value', not #{value}." unless at && at > 0
+        @headers[value[0, at].strip] = value[at + 1, value.size - at - 1].strip
+      else
+        return "Unknown option #{flag}."
+      end
+    end
+    nil
+  end
+end
+
+# `client|server|sdl|manifest --schema FILE|URL --documents GLOB --out PATH [--scalar A=B:module] [--check]`
+#
+# 0 when done; 1 for errors, printed as `file:line:column: message`, or with
+# `--check` when a file would change; 2 for arguments it does not know.
+pub def run_cli(args : Array(String)) : Int32
+  name = args.empty? ? "" : args[0]
+  unless name == "client" || name == "server" || name == "sdl" || name == "manifest"
+    puts USAGE
+    return 2
+  end
+  command = Command.new(name)
+  wrong = command.read(args)
+  wrong = "--schema is needed." if wrong.nil? && command.schema.empty?
+  wrong = "--documents is needed." if wrong.nil? && command.documents.empty? && (name == "client" || name == "manifest")
+  wrong = "--out is needed." if wrong.nil? && command.out_path.empty? && (name == "client" || name == "server")
+  if wrong
+    puts wrong
+    puts USAGE
+    return 2
+  end
+  schema = load(command)
+  return 1 if schema.is_a?(Int32)
+  case name
+  # `--incremental` declares `@defer` and `@stream`, which relay-compiler needs to see.
+  when "sdl"    then write_one(command, Sdl.print(schema, sorted: true, incremental: command.incremental) + "\n")
+  when "server" then run_server(command, schema)
+  else               run_documents(command, schema)
+  end
+end
+
+def report(errors : Array(GraphQLError), files : Array(Tuple(String, Int32))) : Int32
+  errors.each do |e|
+    if e.locations.empty?
+      puts e.text
+    else
+      at = e.locations[0]
+      file = ""
+      line = at.line
+      files.each do |f|
+        if f[1] <= at.line
+          file = f[0]
+          line = at.line - f[1] + 1
+        end
+        nil
+      end
+      puts "#{file}:#{line}:#{at.column}: #{e.text}"
+    end
+    nil
+  end
+  1
+end
+
+def refused(message : String) : Int32
+  puts message
+  1
+end
+
+# The schema, or the exit code after saying why there is none.
+def load(command : Command) : Schema | Int32
+  source = command.schema
+  if source.starts_with?("http://") || source.starts_with?("https://")
+    headers = {"Content-Type" => "application/json", "Accept" => "application/json"}
+    command.headers.each { |k, v| headers[k] = v; nil }
+    body = Any.new({"query" => Any.new(Sdl::INTROSPECTION_QUERY)}).to_json
+    got = HTTP.request("POST", source, headers, body)
+    return refused("#{source}: #{got.message}") unless got.is_a?(Response)
+    # 2xx: a result with errors beside its data is 294.
+    return refused("#{source}: HTTP #{got.status}") unless got.status >= 200 && got.status < 300
+    return introspected(source, got.body)
+  end
+  text = File.read?(source)
+  return refused("Cannot read the schema #{source}.") unless text.is_a?(String)
+  return introspected(source, text) if source.ends_with?(".json")
+  files = [{source, 1}]
+  made = Sdl.parse(text)
+  return report(made, files) unless made.is_a?(Schema)
+  errors = Validation::Types.check(made)
+  tolerated = overdeprecated(made)
+  errors = errors.reject { |e| tolerated.has_key?(e.text) }
+  errors.empty? ? made : report(errors, files)
+end
+
+# What the type rules say of a field deprecated where its interface's is not.
+# GitHub's published schema has such fields; a client does not care, and `server`
+# leaves the mark off the stub.
+def overdeprecated(schema : Schema) : Hash(String, Bool)
+  found = {} of String => Bool
+  schema.types.values.each do |t|
+    t.interfaces.each do |name|
+      i = schema.type?(name)
+      next nil if i.nil?
+      i.fields.each do |f|
+        own = t.field?(f.name)
+        if own && own.deprecated && f.deprecated.nil?
+          found["Interface field #{name}.#{f.name} is not deprecated, so implementation field #{t.name}.#{f.name} must not be deprecated."] = true
+        end
+        nil
+      end
+      nil
+    end
+    nil
+  end
+  found
+end
+
+# An introspection answer, with or without the `data` it came in.
+def introspected(source : String, text : String) : Schema | Int32
+  parsed = JSON.parse?(text)
+  h = parsed ? parsed.as_h? : nil
+  return refused("#{source}: not an introspection result.") if h.nil?
+  if failed = h["errors"]?
+    return refused("#{source}: #{failed.to_json}")
+  end
+  made = Sdl.from_introspection(h["data"]? || Any.new(h))
+  made.is_a?(Schema) ? made : report(made, [{source, 1}])
+end
+
+def config(command : Command, module_path : String, files : Array(Tuple(String, Int32))) : Config
+  Config.new(module_path, command.alias_path, command.scalars, command.imports, command.strict, files)
+end
+
+# The module path an output path names: `./gen/` is `gen`. Nil when it names none.
+def module_of(path : String) : String?
+  return nil if path.starts_with?("/")
+  parts = path.split('/').reject { |p| p.empty? || p == "." }
+  return nil if parts.includes?("..")
+  parts.join("/")
+end
+
+def run_server(command : Command, schema : Schema) : Int32
+  path = command.module_path
+  if path.empty?
+    out_path = command.out_path
+    out_path = out_path[0, out_path.size - 4] if out_path.ends_with?(".iyi")
+    found = module_of(out_path)
+    return refused("--module is needed: #{command.out_path} names no module.") if found.nil?
+    path = found
+  end
+  made = server(schema, config(command, path, [] of Tuple(String, Int32)))
+  return report(made, [{command.schema, 1}]) if made.is_a?(Array(GraphQLError))
+  text = made[0].text
+  text.split('\n').each do |line|
+    STDERR.puts line.strip if line.strip.starts_with?("# gqlgen: ")
+    nil
+  end
+  return refused("gqlgen never overwrites a file: #{command.out_path} exists.") if !command.check && File.exists?(command.out_path)
+  write_one(command, text)
+end
+
+# The files a `--documents` glob names, in order. The schema's file is no
+# document, so it may sit beside them.
+def documents_of(patterns : Array(String), schema : String) : Array(String)
+  found = {} of String => Bool
+  skip = plain(schema)
+  patterns.each do |pattern|
+    Dir.glob(pattern).each { |p| found[p] = true unless plain(p) == skip; nil }
+    nil
+  end
+  found.keys.sorted
+end
+
+def plain(path : String) : String
+  path.starts_with?("./") ? path[2, path.size - 2] : path
+end
+
+def run_documents(command : Command, schema : Schema) : Int32
+  paths = documents_of(command.documents, command.schema)
+  return refused("No documents match #{command.documents.join(" ")}.") if paths.empty?
+  joined = [] of String
+  files = [] of Tuple(String, Int32)
+  line = 1
+  wrong = 0
+  paths.each do |path|
+    text = File.read?(path)
+    if text.is_a?(String)
+      parsed = Language.parse(text)
+      if parsed.is_a?(Language::SyntaxError)
+        wrong = report([parsed.to_error], [{path, 1}])
+      else
+        text += "\n" unless text.ends_with?("\n")
+        files << {path, line}
+        joined << text
+        line += lines_of(text)
+      end
+    else
+      wrong = refused("Cannot read #{path}.")
+    end
+    nil
+  end
+  return wrong unless wrong == 0
+  document = Language.parse(joined.join)
+  return report([document.to_error], files) if document.is_a?(Language::SyntaxError)
+  if command.name == "manifest"
+    text = manifest(schema, document, config(command, "", files))
+    return report(text, files) if text.is_a?(Array(GraphQLError))
+    return write_one(command, text)
+  end
+  path = command.module_path
+  if path.empty?
+    found = module_of(command.out_path)
+    return refused("--module is needed: #{command.out_path} names no module.") if found.nil?
+    path = found
+  end
+  made = client(schema, document, config(command, path, files))
+  return report(made, files) if made.is_a?(Array(GraphQLError))
+  directory = command.out_path.ends_with?("/") ? command.out_path : command.out_path + "/"
+  Dir.mkdir_p(command.out_path) unless command.check
+  code = 0
+  made.each do |f|
+    one = write(directory + f.path, f.text, command.check)
+    code = one unless one == 0
+    nil
+  end
+  code
+end
+
+# Line endings as the lexer counts them: `\n`, `\r\n`, or a `\r` alone.
+def lines_of(text : String) : Int32
+  n = 0
+  after_return = false
+  text.each_char do |c|
+    n += 1 if c == '\r' || (c == '\n' && !after_return)
+    after_return = c == '\r'
+  end
+  n
+end
+
+def write_one(command : Command, text : String) : Int32
+  if command.out_path.empty?
+    print text
+    return 0
+  end
+  at = command.out_path.rindex('/')
+  Dir.mkdir_p(command.out_path[0, at]) if at && at > 0 && !command.check
+  write(command.out_path, text, command.check)
+end
+
+# Writes *text* to *path* when it differs, or with *check* only says that it does.
+def write(path : String, text : String, check : Bool) : Int32
+  old = File.read?(path)
+  return 0 if old.is_a?(String) && old == text
+  return refused("would change: #{path}") if check
+  failed = File.write?(path, text)
+  return refused("Cannot write #{path}.") unless failed.nil?
+  puts "wrote #{path}"
+  0
+end

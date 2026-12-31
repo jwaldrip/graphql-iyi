@@ -1,0 +1,38 @@
+module shelf
+
+# A cache by text that is bounded in entries and in bytes; the one used longest
+# ago goes first. It does not lock: hold it in a `Mutex`.
+pub class Shelf(V)
+  # What the entries weigh, as their `put` said.
+  getter bytes : Int64
+
+  def initialize(@capacity : Int32, @max_bytes : Int64, @max_entry : Int64)
+    @held = {} of String => Tuple(V, Int64)
+    @bytes = 0_i64
+  end
+
+  # The value held for *key*, which counts as a use of it.
+  def take(key : String) : V?
+    found = @held.delete(key)
+    return nil if found.nil?
+    @held[key] = found
+    found[0]
+  end
+
+  # Holds *value*, which weighs *cost* bytes. An entry over the per-entry limit
+  # or over the whole budget is not held.
+  def put(key : String, value : V, cost : Int64) : Nil
+    if old = @held.delete(key)
+      @bytes -= old[1]
+    end
+    return nil if @capacity < 1 || cost > @max_entry || cost > @max_bytes
+    while @held.size >= @capacity || @bytes + cost > @max_bytes
+      first = @held.shift?
+      break if first.nil?
+      @bytes -= first[1][1]
+    end
+    @held[key] = {value, cost}
+    @bytes += cost
+    nil
+  end
+end

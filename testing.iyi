@@ -1,0 +1,74 @@
+module testing
+
+import std/json::{Any}
+import wire::{Service, Sink, Shape, Request, Payload, Context, NoContext, GraphQLError, Incremental, stream}
+import client::{Client, Assembler}
+
+# Every payload of one request, as `run` got them.
+pub class Answer
+  getter payloads : Array(Payload)
+
+  def initialize(@payloads : Array(Payload))
+  end
+
+  # The first payload as JSON text, the whole answer for a plain operation.
+  def json : String
+    @payloads.empty? ? "" : @payloads[0].to_any.to_json
+  end
+
+  # Every error of every payload: the deferred and streamed parts' too.
+  def errors : Array(GraphQLError)
+    fold.errors
+  end
+
+  # The document the payloads add up to; of a subscription, the last event's.
+  def data : Any?
+    fold.data
+  end
+
+  private def fold : Assembler
+    all = Assembler.new
+    @payloads.each do |p|
+      all.add(p)
+      nil
+    end
+    all
+  end
+end
+
+# Runs a document against a service with no transport. *take* stops a subscription after that many events.
+pub def run(service : Service, query : String, variables : Hash(String, Any) = {} of String => Any, context : Context = NoContext.new, incremental : Incremental = Incremental::Off, take : Int32 = 0) : Answer
+  got = [] of Payload
+  r = Request.new(query, variables: variables, context: context, incremental: incremental)
+  stream(service, r) do |p|
+    got << p
+    take == 0 || got.size < take
+  end
+  Answer.new(got)
+end
+
+# A client for typed operations against a service in this process. The block makes each
+# request's context, so every request has its own loaders.
+pub def client(service : Service, &context : -> Context) : Client
+  Client.new(WithContext.new(service, context))
+end
+
+class WithContext
+  def initialize(@service : Service, @context : Proc(Context))
+  end
+end
+
+impl Service for WithContext
+  def call(request : Request, sink : Sink) : Nil
+    request.context = @context.call
+    @service.call(request, sink)
+  end
+
+  def shape(request : Request) : Shape
+    @service.shape(request)
+  end
+
+  def refusals(request : Request) : Array(GraphQLError)
+    @service.refusals(request)
+  end
+end

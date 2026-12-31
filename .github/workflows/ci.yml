@@ -1,0 +1,226 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  # A file trace cannot see the clock or the toolchain's own files, so every
+  # command runs again each night.
+  schedule:
+    - cron: "17 9 * * *"
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+  # The stoop action attests the proof store it saves. No cloud trusts this
+  # repository's tokens.
+  id-token: write
+
+env:
+  # Also named in each stoop step's identity-env: iyi is installed outside the
+  # checkout, where stoop does not look, so a new version must change the key.
+  IYI_VERSION: 0.22.0
+  NODE_VERSION: 24.24.0
+  STOOP_FULL: ${{ github.event_name == 'schedule' && '1' || '0' }}
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: jwaldrip/stoop@v0
+        with:
+          scope: test
+          identity-env: IYI_VERSION
+      # Not wrapped: it installs the toolchain, which a skip would skip.
+      - name: Install iyi
+        shell: bash
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/iyilang/iyi/master/install.sh | IYI_PREFIX="$HOME/.iyi" sh
+          echo "$HOME/.iyi/bin" >> "$GITHUB_PATH"
+      # The tests start their own loopback servers and talk to them.
+      - shell: stoop sh --allow-network {0}
+        run: iyi test
+
+  tidy:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: jwaldrip/stoop@v0
+        with:
+          scope: tidy
+          identity-env: IYI_VERSION
+      # Not wrapped: it installs the toolchain, which a skip would skip.
+      - name: Install iyi
+        shell: bash
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/iyilang/iyi/master/install.sh | IYI_PREFIX="$HOME/.iyi" sh
+          echo "$HOME/.iyi/bin" >> "$GITHUB_PATH"
+      - shell: stoop sh {0}
+        run: iyi mod tidy --check
+
+  format:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: jwaldrip/stoop@v0
+        with:
+          scope: format
+          identity-env: IYI_VERSION
+      # Not wrapped: it installs the toolchain, which a skip would skip.
+      - name: Install iyi
+        shell: bash
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/iyilang/iyi/master/install.sh | IYI_PREFIX="$HOME/.iyi" sh
+          echo "$HOME/.iyi/bin" >> "$GITHUB_PATH"
+      - shell: stoop sh {0}
+        run: iyi fmt --check .
+
+  # The three runs PATH.md names.
+  examples:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: jwaldrip/stoop@v0
+        with:
+          scope: examples
+          identity-env: IYI_VERSION
+      # Not wrapped: it installs the toolchain, which a skip would skip.
+      - name: Install iyi
+        shell: bash
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/iyilang/iyi/master/install.sh | IYI_PREFIX="$HOME/.iyi" sh
+          echo "$HOME/.iyi/bin" >> "$GITHUB_PATH"
+      # --allow-network: the program is both ends of every connection it opens.
+      - name: Run
+        working-directory: examples
+        shell: stoop sh --allow-network {0}
+        run: iyi run path.iyi | diff path.out -
+      - name: Miss
+        working-directory: examples
+        shell: stoop sh --allow-network {0}
+        run: |
+          code=0
+          got=$(iyi run path.iyi -- miss) || code=$?
+          echo "$got" | diff path.miss.out -
+          test "$code" = 1
+      # The committed generated client is what gqlgen writes today, and it runs.
+      - name: Generated client is current
+        working-directory: examples
+        shell: stoop sh {0}
+        run: iyi run tools/gqlgen.iyi -- client --schema typed/schema.graphql --documents 'typed/*.graphql' --out typed/gen --check
+      - name: Typed client
+        working-directory: examples
+        shell: stoop sh --allow-network {0}
+        run: iyi run typed.iyi | diff typed.out -
+      - name: Blog client is current
+        working-directory: examples
+        shell: stoop sh {0}
+        run: iyi run tools/gqlgen.iyi -- client --schema blog/schema.graphql --documents 'blog/*.graphql' --out blog/gen --check
+      # HTTP, WebSocket and a transport of its own (custom_transport.iyi), end to end.
+      - name: Blog
+        working-directory: examples
+        shell: stoop sh --allow-network {0}
+        run: iyi run blog/main.iyi -- check | diff blog.out -
+      - name: By hand
+        working-directory: examples
+        shell: stoop sh --allow-network {0}
+        run: |
+          setsid iyi run path.iyi -- serve &
+          server=$!
+          trap 'kill -- -$server' EXIT
+          got=$(curl -s --retry 60 --retry-delay 1 --retry-connrefused localhost:4000/graphql -H 'content-type: application/json' -d '{"query":"{ hello(name: \"ada\") }"}')
+          echo "$got"
+          test "$got" = '{"data":{"hello":"hello, ada"}}'
+
+  # Real GraphQL clients, and graphql-http's server audit, against a server built
+  # from this library. npm stays inside interop/.
+  interop:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: jwaldrip/stoop@v0
+        with:
+          scope: interop
+          identity-env: |
+            IYI_VERSION
+            NODE_VERSION
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: interop/package-lock.json
+      # Not wrapped: they install what a skip would skip.
+      - name: Install iyi
+        shell: bash
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/iyilang/iyi/master/install.sh | IYI_PREFIX="$HOME/.iyi" sh
+          echo "$HOME/.iyi/bin" >> "$GITHUB_PATH"
+      - name: Install the clients
+        working-directory: interop
+        run: npm ci --no-audit --no-fund
+      # --allow-network: the server and the clients talk over loopback.
+      - name: Clients and audit
+        working-directory: interop
+        shell: stoop sh --allow-network {0}
+        run: |
+          iyi build server.iyi -o "$RUNNER_TEMP/server"
+          "$RUNNER_TEMP/server" sdl > schema.graphql
+          npx --no-install relay-compiler
+          node run.mjs "$RUNNER_TEMP/server"
+
+  # Each probes/bad program must fail to build with the message in its .err.
+  compile-errors:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: jwaldrip/stoop@v0
+        with:
+          scope: compile-errors
+          identity-env: IYI_VERSION
+      # Not wrapped: it installs the toolchain, which a skip would skip.
+      - name: Install iyi
+        shell: bash
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/iyilang/iyi/master/install.sh | IYI_PREFIX="$HOME/.iyi" sh
+          echo "$HOME/.iyi/bin" >> "$GITHUB_PATH"
+      - working-directory: probes
+        shell: stoop sh {0}
+        run: |
+          for program in bad/*.iyi; do
+            echo "== $program"
+            if out=$(iyi build "$program" -o "$RUNNER_TEMP/bad" 2>&1); then
+              echo "it built, and it must not"
+              exit 1
+            fi
+            case "$out" in
+              *"$(cat "${program%.iyi}.err")"*) ;;
+              *) echo "$out"; exit 1 ;;
+            esac
+          done
+
+  probes:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: jwaldrip/stoop@v0
+        with:
+          scope: probes
+          identity-env: IYI_VERSION
+      # Not wrapped: it installs the toolchain, which a skip would skip.
+      - name: Install iyi
+        shell: bash
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/iyilang/iyi/master/install.sh | IYI_PREFIX="$HOME/.iyi" sh
+          echo "$HOME/.iyi/bin" >> "$GITHUB_PATH"
+      - working-directory: probes
+        shell: stoop sh {0}
+        run: |
+          for program in *.iyi; do
+            echo "== $program"
+            iyi run "$program" | diff "${program%.iyi}.out" -
+          done

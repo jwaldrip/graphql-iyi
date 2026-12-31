@@ -1,0 +1,922 @@
+module coercion
+
+import std/json::{Any}
+import std/float
+import std/text
+import ast::*
+import language
+import wire::{GraphQLError, Location}
+import schema::{Schema, TypeRef, TypeDef, InputValueDef}
+
+# Input coercion (spec 3.5, 3.10, 6.1.2, 6.4.1). Messages are graphql-js
+# v17.2.0's, so a client sees the same text from either server.
+
+# How many lists and input objects one value may nest. A recursive input type
+# would otherwise let a request run its fiber off the stack.
+MAX_DEPTH = 64
+
+# Variable errors reported before coercion gives up, as graphql-js.
+MAX_ERRORS = 50
+
+# CoerceVariableValues. A variable that was not given and has no default is an
+# absent key. Every bad variable is reported, up to 50 errors.
+pub def variables(schema : Schema, operation : OperationDefinition, raw : Hash(String, Any)) : Hash(String, Any) | Array(GraphQLError)
+  made = {} of String => Any
+  errors = [] of GraphQLError
+  defs = operation.variables
+  i = 0
+  while i < defs.size && errors.size <= MAX_ERRORS
+    variable(schema, defs[i], raw, made, errors)
+    i += 1
+  end
+  return made if errors.empty?
+  return errors if errors.size <= MAX_ERRORS
+  kept = [] of GraphQLError
+  j = 0
+  while j < MAX_ERRORS
+    kept << errors[j]
+    j += 1
+  end
+  kept << GraphQLError.new("Too many errors processing variables, error limit reached. Execution aborted.", "BAD_USER_INPUT")
+  kept
+end
+
+def variable(schema : Schema, d : VariableDefinition, raw : Hash(String, Any), made : Hash(String, Any), errors : Array(GraphQLError)) : Nil
+  type = type_ref(d.type)
+  named = schema.type?(type.name)
+  unless named && (named.kind.scalar? || named.kind.enum? || named.kind.input_object?)
+    text = "Variable \"$#{truncate(d.name)}\" expected value of type \"#{type}\" which cannot be used as an input type."
+    errors << GraphQLError.new(text, "BAD_USER_INPUT", locations(d.type.loc))
+    return nil
+  end
+  walk = Walk.new(schema, {} of String => Any, MAX_ERRORS + 1 - errors.size)
+  what = "invalid value"
+  value : Any? = nil
+  if given = raw[d.name]?
+    value = walk.from_json(type, given)
+  elsif fallback = d.default
+    what = "invalid default value"
+    value = walk.from_literal(type, fallback)
+  elsif type.non_null?
+    walk.report("Expected a value of non-null type \"#{type}\" to be provided.")
+  else
+    return nil
+  end
+  if walk.problems.empty?
+    made[d.name] = value if value
+  else
+    walk.problems.each do |p|
+      errors << p.error("Variable \"$#{truncate(d.name)}\" has #{what}", d.loc)
+      nil
+    end
+  end
+  nil
+end
+
+# A variable given as null where a directive's argument is non-null, which `$s: Boolean = true`
+# lets `@include(if: $s)` be: the executor would read it as not written at all.
+pub def directive_nulls(schema : Schema, document : Document, operation : OperationDefinition, variables : Hash(String, Any)) : Array(GraphQLError)
+  errors = [] of GraphQLError
+  return errors unless variables.any? { |_, v| v.raw.nil? }
+  null_arguments(schema, operation.directives, variables, errors)
+  seen = {} of String => Bool
+  todo = [operation.selections]
+  while selections = todo.pop?
+    selections.each do |s|
+      null_arguments(schema, s.directives, variables, errors)
+      if s.is_a?(FragmentSpread)
+        unless seen[s.name]?
+          seen[s.name] = true
+          f = document.definitions.find { |d| d.is_a?(FragmentDefinition) && d.name == s.name }
+          if f.is_a?(FragmentDefinition)
+            null_arguments(schema, f.directives, variables, errors)
+            todo << f.selections
+          end
+        end
+      else
+        todo << s.selections
+      end
+      nil
+    end
+  end
+  errors
+end
+
+def null_arguments(schema : Schema, used : Array(Directive), variables : Hash(String, Any), errors : Array(GraphQLError)) : Nil
+  used.each do |d|
+    d.arguments.each do |a|
+      v = a.value
+      if v.is_a?(Variable) && (given = variables[v.name]?) && given.raw.nil?
+        takes = (dd = schema.directives[d.name]?) ? dd.args.find { |x| x.name == a.name } : nil
+        if takes && takes.type.non_null?
+          errors << GraphQLError.new("Argument \"@#{d.name}(#{a.name}:)\" of non-null type \"#{takes.type}\" must not be null.", "BAD_USER_INPUT", locations(a.loc))
+        end
+      end
+      nil
+    end
+    nil
+  end
+end
+
+# CoerceArgumentValues. An argument that was not given and has no default is an
+# absent key. *coordinate* names the field (`Query.user`) or directive (`@tag`)
+# in messages. *variables* are already coerced.
+pub def arguments(schema : Schema, defs : Array(InputValueDef), nodes : Array(Argument), variables : Hash(String, Any), coordinate : String = "") : Hash(String, Any) | GraphQLError
+  args = {} of String => Any
+  i = 0
+  while i < defs.size
+    if wrong = argument(schema, defs[i], nodes, variables, coordinate, args)
+      return wrong
+    end
+    i += 1
+  end
+  args
+end
+
+def argument(schema : Schema, d : InputValueDef, nodes : Array(Argument), variables : Hash(String, Any), coordinate : String, args : Hash(String, Any)) : GraphQLError?
+  node = last_named(nodes, d.name)
+  required = d.type.non_null? && d.default.nil?
+  label = coordinate.empty? ? "Argument \"#{d.name}\"" : "Argument \"#{coordinate}(#{d.name}:)\""
+  given : Value? = nil
+  if node
+    v = node.value
+    given = v unless v.is_a?(Variable) && !required && !variables.has_key?(v.name)
+  elsif required
+    return GraphQLError.new("#{label} of required type \"#{d.type}\" was not provided.", "BAD_USER_INPUT")
+  end
+  what = "invalid value"
+  walk = Walk.new(schema, variables, 1)
+  value : Any? = nil
+  if v = given
+    value = walk.from_literal(d.type, v)
+  elsif fallback = d.default
+    what = "invalid default value"
+    walk = Walk.new(schema, {} of String => Any, 1)
+    value = walk.from_literal(d.type, fallback)
+  end
+  unless walk.problems.empty?
+    return walk.problems[0].error("#{label} has #{what}", node ? node.value.loc : Loc.new)
+  end
+  args[d.name] = value if value
+  nil
+end
+
+# A JSON value for an input position. The first thing wrong is the answer; its
+# `path` is the place inside *value*.
+pub def input(schema : Schema, type : TypeRef, value : Any) : Any | GraphQLError
+  walk = Walk.new(schema, {} of String => Any, 1)
+  made = walk.from_json(type, value)
+  return walk.problems[0].inside unless walk.problems.empty?
+  made || Any.new(nil)
+end
+
+# A literal for an input position: nil when it is a variable that was not given.
+# *variables* are already coerced.
+pub def literal(schema : Schema, type : TypeRef, v : Value, variables : Hash(String, Any)) : Any | GraphQLError | Nil
+  walk = Walk.new(schema, variables, 1)
+  made = walk.from_literal(type, v)
+  return walk.problems[0].inside unless walk.problems.empty?
+  made
+end
+
+# Every way a literal does not fit a type when no variable values are known, with
+# the place of each in the document: what the `ValuesOfCorrectType` rule reports.
+pub def check_literal(schema : Schema, type : TypeRef, v : Value) : Array(GraphQLError)
+  walk = Walk.new(schema, nil, MAX_ERRORS)
+  walk.from_literal(type, v)
+  walk.problems.map { |p| GraphQLError.new(p.text, "GRAPHQL_VALIDATION_FAILED", locations(p.loc), nil, p.extensions) }
+end
+
+# A schema's default value against its type, every problem prefixed:
+# `<prefix> at .a[0]: <text>` (graphql-js validateSchema).
+pub def check_default(schema : Schema, type : TypeRef, v : Value, prefix : String) : Array(GraphQLError)
+  walk = Walk.new(schema, nil, MAX_ERRORS)
+  walk.from_literal(type, v)
+  walk.problems.map { |p| p.error(prefix, Loc.new) }
+end
+
+# A literal as JSON, without its type: nil when it is a variable that was not
+# given. A number too large for JSON's Int64 or Float64 stays as its text.
+pub def literal(v : Value, variables : Hash(String, Any)) : Any?
+  case v
+  when Variable     then variables[v.name]?
+  when IntValue     then (i = v.raw.to_i64?) ? Any.new(i) : Any.new(v.raw)
+  when FloatValue   then (f = v.raw.to_f?) ? Any.new(f) : Any.new(v.raw)
+  when StringValue  then Any.new(v.value)
+  when BooleanValue then Any.new(v.value)
+  when NullValue    then Any.new(nil)
+  when EnumValue    then Any.new(v.name)
+  when ListValue    then Any.new(v.items.map { |x| literal(x, variables) || Any.new(nil) })
+  when ObjectValue
+    h = {} of String => Any
+    v.fields.each do |f|
+      x = literal(f.value, variables)
+      h[f.name] = x unless x.nil?
+      nil
+    end
+    Any.new(h)
+  end
+end
+
+# One thing wrong with a value: what, where inside it, and at which literal.
+struct Problem
+  getter text : String
+  getter path : Array(Any)
+  getter loc : Loc
+  getter code : String?
+  getter extensions : Hash(String, Any)?
+
+  def initialize(@text : String, @path : Array(Any), @loc : Loc, @code : String?, @extensions : Hash(String, Any)?)
+  end
+
+  # `<prefix> at .a[0]: <text>`, located at *fallback* when the problem has no
+  # literal of its own (variables are reported where they are declared).
+  def error(prefix : String, fallback : Loc) : GraphQLError
+    where = ""
+    @path.each do |key|
+      name = key.as_s?
+      where += name ? "." + name : "[#{key.as_i64?}]"
+      nil
+    end
+    where = " at " + where unless where.empty?
+    at = @loc.line > 0 && !prefix.starts_with?("Variable ") ? @loc : fallback
+    GraphQLError.new(prefix + where + ": " + @text, @code || "BAD_USER_INPUT", locations(at), nil, @extensions)
+  end
+
+  def inside : GraphQLError
+    GraphQLError.new(@text, @code || "BAD_USER_INPUT", locations(@loc), @path.empty? ? nil : @path, @extensions)
+  end
+end
+
+def locations(loc : Loc) : Array(Location)
+  loc.line > 0 ? [Location.new(loc.line, loc.column)] : [] of Location
+end
+
+def type_ref(node : TypeNode) : TypeRef
+  case node
+  when NamedType then TypeRef.named(node.name)
+  when ListType  then type_ref(node.of).list
+  else                type_ref(node.of).non_null
+  end
+end
+
+# The last argument of a name, as a map built from the list would hold.
+def last_named(nodes : Array(Argument), name : String) : Argument?
+  i = nodes.size - 1
+  while i >= 0
+    return nodes[i] if nodes[i].name == name
+    i -= 1
+  end
+  nil
+end
+
+# Walks one input value against its type, collecting what is wrong with it. A nil
+# answer is "no value": something was reported, or a variable was not given.
+class Walk
+  getter problems : Array(Problem)
+
+  # *variables* is nil when a literal is checked without values.
+  def initialize(@schema : Schema, @variables : Hash(String, Any)?, @limit : Int32)
+    @problems = [] of Problem
+    @path = [] of Any
+    @depth = 0
+  end
+
+  def full? : Bool
+    @problems.size >= @limit
+  end
+
+  def report(text : String, loc : Loc = Loc.new, code : String? = nil, extensions : Hash(String, Any)? = nil) : Nil
+    @problems << Problem.new(text, @path.dup, loc, code, extensions) unless full?
+    nil
+  end
+
+  # --- JSON values ---
+
+  def from_json(type : TypeRef, value : Any) : Any?
+    return nil if full?
+    if type.non_null?
+      return report("Expected value of non-null type \"#{type}\" not to be null.") if value.raw.nil?
+      return from_json(type.nullable, value)
+    end
+    return Any.new(nil) if value.raw.nil?
+    if type.list?
+      items = value.as_a?
+      unless items
+        one = from_json(type.item, value)
+        return one ? Any.new([one]) : nil
+      end
+      return nil unless enter?
+      made = [] of Any
+      i = 0
+      while i < items.size
+        @path << Any.new(i)
+        x = from_json(type.item, items[i])
+        @path.pop
+        made << x if x
+        i += 1
+      end
+      @depth -= 1
+      return Any.new(made)
+    end
+    t = @schema.type?(type.name)
+    return report("Type \"#{type.name}\" is not an input type.") unless t
+    t.kind.input_object? ? object_from_json(t, value) : leaf_from_json(t, value)
+  end
+
+  private def object_from_json(t : TypeDef, value : Any) : Any?
+    given = value.as_h?
+    return report("Expected value of type \"#{t.name}\" to be an object, found: #{inspect_value(value, 0)}.") unless given
+    return nil unless enter?
+    made = {} of String => Any
+    matched = 0
+    null_field : String? = nil
+    fields = t.input_fields
+    i = 0
+    while i < fields.size && !full?
+      f = fields[i]
+      if x = given[f.name]?
+        matched += 1
+        @path << Any.new(f.name)
+        r = from_json(f.type, x)
+        @path.pop
+        if r
+          made[f.name] = r
+          null_field = f.name if r.raw.nil?
+        end
+      elsif f.type.non_null? && f.default.nil?
+        report("Expected value of type \"#{t.name}\" to include required field \"#{f.name}\", found: #{inspect_value(value, 0)}.")
+      elsif d = default_of(f)
+        made[f.name] = d
+      end
+      i += 1
+    end
+    keys = given.keys
+    i = 0
+    while i < keys.size && !full?
+      key = keys[i]
+      unless fields.any? { |f| f.name == key }
+        hint = did_you_mean(key, fields.map { |f| f.name }, "")
+        tail = hint.empty? ? ", found" : "." + hint + " Found"
+        report("Expected value of type \"#{t.name}\" not to include unknown field \"#{truncate(key)}\"#{tail}: #{inspect_value(value, 0)}.")
+      end
+      i += 1
+    end
+    if t.one_of
+      if matched != 1
+        report(one_of_message(t))
+      elsif name = null_field
+        @path << Any.new(name)
+        report(one_of_message(t))
+        @path.pop
+      end
+    end
+    @depth -= 1
+    Any.new(made)
+  end
+
+  private def leaf_from_json(t : TypeDef, value : Any) : Any?
+    if check = t.check
+      return checked(check.call(value), Loc.new)
+    end
+    return enum_from_json(t, value) if t.kind.enum?
+    case t.name
+    when "Int"
+      if i = value.as_i64?
+        return value if i >= -2147483648_i64 && i <= 2147483647_i64
+        report("Int cannot represent non 32-bit signed integer value: #{i}")
+      elsif (f = value.as_f?) && whole?(f)
+        return Any.new(f.to_i64) if f >= -2147483648.0 && f <= 2147483647.0
+        report("Int cannot represent non 32-bit signed integer value: #{number_text(f)}")
+      else
+        report("Int cannot represent non-integer value: #{inspect_value(value, 0)}")
+      end
+    when "Float"
+      f = value.as_f?
+      return Any.new(f) if f && f.finite?
+      report("Float cannot represent non numeric value: #{inspect_value(value, 0)}")
+    when "String"
+      return value if value.as_s?
+      report("String cannot represent a non string value: #{inspect_value(value, 0)}")
+    when "Boolean"
+      b = value.as_bool?
+      return value unless b.nil?
+      report("Boolean cannot represent a non boolean value: #{inspect_value(value, 0)}")
+    when "ID"
+      return value if value.as_s?
+      # A float is refused, `4.0` included (spec 3.5.5); std/json tells them apart.
+      if i = value.as_i64?
+        return Any.new(i.to_s)
+      end
+      report("ID cannot represent value: #{inspect_value(value, 0)}")
+    else
+      value
+    end
+  end
+
+  private def enum_from_json(t : TypeDef, value : Any) : Any?
+    s = value.as_s?
+    unless s
+      found = inspect_value(value, 0)
+      return report("Enum \"#{t.name}\" cannot represent non-string value: #{found}.#{enum_hint(t, found)}")
+    end
+    return value if t.values.any? { |e| e.name == s }
+    report("Value \"#{truncate(s)}\" does not exist in \"#{t.name}\" enum.#{enum_hint(t, s)}")
+  end
+
+  # --- literals ---
+
+  def from_literal(type : TypeRef, v : Value) : Any?
+    return nil if full?
+    return from_variable(type, v) if v.is_a?(Variable)
+    if type.non_null?
+      return report("Expected value of non-null type \"#{type}\" not to be null.", v.loc) if v.is_a?(NullValue)
+      return from_literal(type.nullable, v)
+    end
+    return Any.new(nil) if v.is_a?(NullValue)
+    if type.list?
+      unless v.is_a?(ListValue)
+        one = from_literal(type.item, v)
+        return one ? Any.new([one]) : nil
+      end
+      return nil unless enter?
+      items = v.items
+      made = [] of Any
+      i = 0
+      while i < items.size
+        @path << Any.new(i)
+        x = from_literal(type.item, items[i])
+        @path.pop
+        # A variable that was not given is null inside a list.
+        made << (x || Any.new(nil))
+        i += 1
+      end
+      @depth -= 1
+      return Any.new(made)
+    end
+    t = @schema.type?(type.name)
+    return report("Type \"#{type.name}\" is not an input type.", v.loc) unless t
+    t.kind.input_object? ? object_from_literal(t, v) : leaf_from_literal(t, v)
+  end
+
+  # The value was coerced when the variable was; only its absence or null matters.
+  private def from_variable(type : TypeRef, v : Variable) : Any?
+    held = @variables
+    return nil unless held
+    x = held[v.name]?
+    if type.non_null?
+      return report("Expected variable \"$#{truncate(v.name)}\" provided to type \"#{type}\" to provide a runtime value.", v.loc) if x.nil?
+      return report("Expected variable \"$#{truncate(v.name)}\" provided to non-null type \"#{type}\" not to be null.", v.loc) if x.raw.nil?
+    end
+    x
+  end
+
+  private def object_from_literal(t : TypeDef, v : Value) : Any?
+    return report("Expected value of type \"#{t.name}\" to be an object, found: #{printed(v)}.", v.loc) unless v.is_a?(ObjectValue)
+    return nil unless enter?
+    made = {} of String => Any
+    null_field : Argument? = nil
+    fields = t.input_fields
+    i = 0
+    while i < fields.size && !full?
+      f = fields[i]
+      node = last_named(v.fields, f.name)
+      required = f.type.non_null? && f.default.nil?
+      if node && !omitted?(t, f, node.value, required, v.loc)
+        @path << Any.new(f.name)
+        r = from_literal(f.type, node.value)
+        @path.pop
+        if r
+          made[f.name] = r
+          null_field = node if r.raw.nil?
+        end
+      elsif node.nil? && required
+        report("Expected value of type \"#{t.name}\" to include required field \"#{f.name}\", found: #{printed(v)}.", v.loc)
+      elsif d = default_of(f)
+        made[f.name] = d
+      end
+      i += 1
+    end
+    provided = 0
+    i = 0
+    while i < v.fields.size && !full?
+      node = v.fields[i]
+      if fields.any? { |f| f.name == node.name }
+        provided += 1
+      else
+        hint = did_you_mean(node.name, fields.map { |f| f.name }, "")
+        tail = hint.empty? ? ", found" : "." + hint + " Found"
+        report("Expected value of type \"#{t.name}\" not to include unknown field \"#{truncate(node.name)}\"#{tail}: #{printed(v)}.", node.loc)
+      end
+      i += 1
+    end
+    if t.one_of
+      if provided != 1
+        report(one_of_message(t), v.loc)
+      elsif node = null_field
+        value = node.value
+        @path << Any.new(node.name)
+        report(one_of_message(t), value.is_a?(NullValue) ? v.loc : value.loc)
+        @path.pop
+      end
+    end
+    @depth -= 1
+    Any.new(made)
+  end
+
+  # Whether a field written as a variable that was not given counts as left made.
+  # A OneOf says so itself, since its one field cannot fall back to anything.
+  private def omitted?(t : TypeDef, f : InputValueDef, value : Value, required : Bool, at : Loc) : Bool
+    held = @variables
+    return false unless value.is_a?(Variable) && held
+    x = held[value.name]?
+    if t.one_of
+      if x.nil?
+        report("Expected variable \"$#{truncate(value.name)}\" provided to field \"#{f.name}\" for OneOf Input Object type \"#{t.name}\" to provide a runtime value.", at)
+      elsif x.raw.nil?
+        report("Expected variable \"$#{truncate(value.name)}\" provided to field \"#{f.name}\" for OneOf Input Object type \"#{t.name}\" not to be null.", at)
+      end
+      return false
+    end
+    x.nil? && !required
+  end
+
+  # Whether a variable is written anywhere in *v*. The parser bounds its depth.
+  private def has_variable?(v : Value) : Bool
+    case v
+    when Variable    then true
+    when ListValue   then v.items.any? { |x| has_variable?(x) }
+    when ObjectValue then v.fields.any? { |f| has_variable?(f.value) }
+    else                  false
+    end
+  end
+
+  private def leaf_from_literal(t : TypeDef, v : Value) : Any?
+    if check = t.check
+      # Validation knows no variable's value, and takes each to be a valid one (spec 5.6.1).
+      return Any.new(nil) if @variables.nil? && has_variable?(v)
+      x = literal(v, @variables || {} of String => Any)
+      return x ? checked(check.call(x), v.loc) : nil
+    end
+    return enum_from_literal(t, v) if t.kind.enum?
+    case t.name
+    when "Int"
+      return report("Int cannot represent non-integer value: #{printed(v)}", v.loc) unless v.is_a?(IntValue)
+      i = v.raw.to_i64?
+      return Any.new(i) if i && i >= -2147483648_i64 && i <= 2147483647_i64
+      report("Int cannot represent non 32-bit signed integer value: #{printed(v)}", v.loc)
+    when "Float"
+      return report("Float cannot represent non numeric value: #{printed(v)}", v.loc) unless v.is_a?(IntValue) || v.is_a?(FloatValue)
+      f = v.raw.to_f?
+      return Any.new(f) if f && f.finite?
+      report("Float cannot represent non-finite value: #{printed(v)}", v.loc)
+    when "String"
+      return Any.new(v.value) if v.is_a?(StringValue)
+      report("String cannot represent a non string value: #{printed(v)}", v.loc)
+    when "Boolean"
+      return Any.new(v.value) if v.is_a?(BooleanValue)
+      report("Boolean cannot represent a non boolean value: #{printed(v)}", v.loc)
+    when "ID"
+      return Any.new(v.value) if v.is_a?(StringValue)
+      return Any.new(v.raw) if v.is_a?(IntValue)
+      report("ID cannot represent a non-string and non-integer value: #{printed(v)}", v.loc)
+    else
+      literal(v, @variables || {} of String => Any)
+    end
+  end
+
+  private def enum_from_literal(t : TypeDef, v : Value) : Any?
+    unless v.is_a?(EnumValue)
+      text = printed(v)
+      hint = text.ends_with?("...") ? "" : enum_hint(t, text)
+      return report("Enum \"#{t.name}\" cannot represent non-enum value: #{text}.#{hint}", v.loc)
+    end
+    return Any.new(v.name) if t.values.any? { |e| e.name == v.name }
+    report("Value \"#{printed(v)}\" does not exist in \"#{t.name}\" enum.#{enum_hint(t, v.name)}", v.loc)
+  end
+
+  # --- shared ---
+
+  # What a custom scalar's check answered. Its code and extensions are kept.
+  private def checked(answer : Any | GraphQLError, loc : Loc) : Any?
+    return report(answer.text, loc, answer.code, answer.extensions) if answer.is_a?(GraphQLError)
+    answer
+  end
+
+  # An input field's default, coerced. Not done when no variables are known.
+  private def default_of(f : InputValueDef) : Any?
+    d = f.default
+    held = @variables
+    return nil unless d && held
+    @variables = {} of String => Any
+    @path << Any.new(f.name)
+    x = from_literal(f.type, d)
+    @path.pop
+    @variables = held
+    x
+  end
+
+  private def enter? : Bool
+    if @depth >= MAX_DEPTH
+      report("Input value is nested more than #{MAX_DEPTH} levels deep.")
+      return false
+    end
+    @depth += 1
+    true
+  end
+end
+
+def one_of_message(t : TypeDef) : String
+  "Within OneOf Input Object type \"#{t.name}\", exactly one field must be specified, and the value for that field must be non-null."
+end
+
+def whole?(f : Float64) : Bool
+  return false unless f.finite?
+  # Past 2^53 every Float64 is an integer.
+  f >= 9007199254740992.0 || f <= -9007199254740992.0 || f.to_i64.to_f == f
+end
+
+# --- how values are written in messages (graphql-js `inspect` and `print`) ---
+
+pub def truncate(s : String, max : Int32 = 100) : String
+  s.size <= max ? s : s[0, max] + "..."
+end
+
+# The message keeps 1000 characters. Printing a large or deep literal whole costs its size at
+# every level of it, which a small request can make take seconds, so no more is made.
+def printed(v : Value) : String
+  return truncate(Language.print_value(v), 1000) if small?(v)
+  made = [] of String
+  write_cut(v, made, 1000)
+  truncate(made.join, 1000)
+end
+
+# Whether *v* is small and shallow enough to print whole, without walking past that.
+def small?(v : Value) : Bool
+  size = 0
+  todo = [] of Tuple(Value, Int32)
+  todo << {v, 0}
+  while entry = todo.pop?
+    value, depth = entry
+    return false if depth > 16
+    case value
+    when ListValue
+      size += value.items.size * 2
+      return false if size > 2000
+      value.items.each { |x| todo << {x, depth + 1}; nil }
+    when ObjectValue
+      size += value.fields.size * 4
+      return false if size > 2000
+      value.fields.each do |f|
+        size += f.name.size
+        todo << {f.value, depth + 1}
+        nil
+      end
+    when StringValue then size += value.value.size
+    else                  size += 8
+    end
+    return false if size > 2000
+  end
+  true
+end
+
+# Writes *v* on one line into *made*, stopping once *room* characters are written; answers what
+# room is left. The parser bounds the depth.
+def write_cut(v : Value, made : Array(String), room : Int32) : Int32
+  return room if room <= 0
+  case v
+  when ListValue
+    made << "["
+    room -= 1
+    i = 0
+    while i < v.items.size && room > 0
+      if i > 0
+        made << ", "
+        room -= 2
+      end
+      room = write_cut(v.items[i], made, room)
+      i += 1
+    end
+    made << "]"
+    room - 1
+  when ObjectValue
+    made << "{ "
+    room -= 2
+    i = 0
+    while i < v.fields.size && room > 0
+      if i > 0
+        made << ", "
+        room -= 2
+      end
+      f = v.fields[i]
+      made << f.name + ": "
+      room = write_cut(f.value, made, room - f.name.size - 2)
+      i += 1
+    end
+    made << " }"
+    room - 2
+  when StringValue
+    s = truncate(v.value, room)
+    made << Language.print_value(StringValue.new(s, false))
+    room - s.size - 2
+  else
+    s = truncate(Language.print_value(v), room)
+    made << s
+    room - s.size
+  end
+end
+
+# A JSON value as graphql-js shows it: two levels, ten members each.
+def inspect_value(v : Any, depth : Int32) : String
+  if s = v.as_s?
+    Any.new(truncate(s)).to_json
+  elsif v.raw.nil?
+    "null"
+  elsif items = v.as_a?
+    return "[]" if items.empty?
+    return "[Array]" if depth >= 2
+    parts = [] of String
+    i = 0
+    while i < items.size && i < 10
+      parts << inspect_value(items[i], depth + 1)
+      i += 1
+    end
+    more = items.size - i
+    parts << (more == 1 ? "... 1 more item" : "... #{more} more items") if more > 0
+    "[" + parts.join(", ") + "]"
+  elsif h = v.as_h?
+    return "{}" if h.empty?
+    return "[Object]" if depth >= 2
+    keys = h.keys
+    parts = [] of String
+    i = 0
+    while i < keys.size && i < 10
+      parts << truncate(keys[i]) + ": " + inspect_value(h[keys[i]], depth + 1)
+      i += 1
+    end
+    parts << "..." if i < keys.size
+    "{ " + parts.join(", ") + " }"
+  elsif (f = v.as_f?) && v.as_i64?.nil?
+    number_text(f)
+  else
+    v.to_json
+  end
+end
+
+# A Float64 as JavaScript writes it: `1`, `0.000001`, `1e+100`, `Infinity`.
+def number_text(f : Float64) : String
+  return "NaN" unless f == f
+  return f > 0.0 ? "Infinity" : "-Infinity" unless f.finite?
+  return "0" if f == 0.0
+  text = f.to_s
+  sign = ""
+  if text.starts_with?("-")
+    sign = "-"
+    text = text[1, text.size - 1]
+  end
+  parts = text.split("e")
+  exponent = parts.size > 1 ? parts[1].to_i64? || 0_i64 : 0_i64
+  halves = parts[0].split(".")
+  digits = halves[0] + (halves.size > 1 ? halves[1] : "")
+  point = halves[0].size + exponent.to_i32
+  while digits.starts_with?("0")
+    digits = digits[1, digits.size - 1]
+    point -= 1
+  end
+  while digits.ends_with?("0")
+    digits = digits[0, digits.size - 1]
+  end
+  k = digits.size
+  sign + if k <= point && point <= 21
+    digits + "0" * (point - k)
+  elsif 0 < point && point <= 21
+    digits[0, point] + "." + digits[point, k - point]
+  elsif -6 < point && point <= 0
+    "0." + "0" * (0 - point) + digits
+  else
+    e = point - 1
+    mantissa = k == 1 ? digits : digits[0, 1] + "." + digits[1, k - 1]
+    mantissa + "e" + (e < 0 ? e.to_s : "+" + e.to_s)
+  end
+end
+
+# --- suggestions (graphql-js `suggestionList` and `didYouMean`) ---
+
+def enum_hint(t : TypeDef, word : String) : String
+  did_you_mean(word, t.values.map { |e| e.name }, "the enum value ")
+end
+
+pub def did_you_mean(word : String, options : Array(String), noun : String) : String
+  threshold = word.size * 2 // 5 + 1
+  found = [] of Tuple(Int32, String)
+  options.each do |option|
+    if d = distance(word, option, threshold)
+      found << {d, option}
+    end
+    nil
+  end
+  return "" if found.empty?
+  ranked = found.sorted { |a, b| a[0] == b[0] ? natural(a[1], b[1]) : a[0] - b[0] }
+  shown = [] of String
+  i = 0
+  while i < ranked.size && i < 5
+    shown << "\"" + ranked[i][1] + "\""
+    i += 1
+  end
+  list = case shown.size
+         when 1 then shown[0]
+         when 2 then shown[0] + " or " + shown[1]
+         else        first_of(shown, shown.size - 1).join(", ") + ", or " + shown[shown.size - 1]
+         end
+  " Did you mean " + noun + list + "?"
+end
+
+def first_of(items : Array(String), count : Int32) : Array(String)
+  made = [] of String
+  i = 0
+  while i < count
+    made << items[i]
+    i += 1
+  end
+  made
+end
+
+# Edits to turn one into the other, a swap of neighbours counting once and any
+# change of case counting once; nil when more than *threshold*.
+def distance(input : String, option : String, threshold : Int32) : Int32?
+  return 0 if input == option
+  return nil if input.size - option.size > threshold
+  low_input = input.downcase
+  low_option = option.downcase
+  return 1 if low_input == low_option
+  gap = low_input.size - low_option.size
+  return nil if gap > threshold || 0 - gap > threshold
+  a = low_option.chars
+  b = low_input.chars
+  if a.size < b.size
+    a, b = b, a
+  end
+  before = [] of Int32
+  above = [] of Int32
+  j = 0
+  while j <= b.size
+    above << j
+    j += 1
+  end
+  i = 1
+  while i <= a.size
+    row = [i]
+    smallest = i
+    j = 1
+    while j <= b.size
+      cost = a[i - 1] == b[j - 1] ? 0 : 1
+      cell = above[j] + 1
+      cell = row[j - 1] + 1 if row[j - 1] + 1 < cell
+      cell = above[j - 1] + cost if above[j - 1] + cost < cell
+      if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1]
+        cell = before[j - 2] + 1 if before[j - 2] + 1 < cell
+      end
+      smallest = cell if cell < smallest
+      row << cell
+      j += 1
+    end
+    return nil if smallest > threshold
+    before = above
+    above = row
+    i += 1
+  end
+  d = above[b.size]
+  d <= threshold ? d : nil
+end
+
+# Order with runs of digits compared as numbers.
+pub def natural(a : String, b : String) : Int32
+  x = a.chars
+  y = b.chars
+  i = 0
+  j = 0
+  while i < x.size && j < y.size
+    if digit?(x[i]) && digit?(y[j])
+      m = 0_i64
+      while i < x.size && digit?(x[i])
+        m = m * 10 + (x[i].ord - 48) if m < 100000000000000000_i64
+        i += 1
+      end
+      n = 0_i64
+      while j < y.size && digit?(y[j])
+        n = n * 10 + (y[j].ord - 48) if n < 100000000000000000_i64
+        j += 1
+      end
+      return m < n ? -1 : 1 if m != n
+    else
+      return x[i].ord < y[j].ord ? -1 : 1 if x[i] != y[j]
+      i += 1
+      j += 1
+    end
+  end
+  (x.size - i) - (y.size - j)
+end
+
+def digit?(c : Char) : Bool
+  c >= '0' && c <= '9'
+end

@@ -1,0 +1,90 @@
+# No module line: a module named `path` makes iyi 0.22.0 warn about std's `Path`.
+import std/http
+import std/http::{Server, HTTP, Response}
+import std/socket::{IyiSocket}
+import graphql/dsl::*
+import graphql/engine
+import graphql/http
+import graphql/http::{HTTPTransport}
+import graphql/client::{Client, Result}
+import graphql/wire::{Request, NoContext}
+
+class Query
+  graphql_type
+  @[Field]
+  def hello(name : String) : String
+    "hello, " + name
+  end
+end
+
+# The typed operation gqlgen will write; by hand until then.
+pub struct HelloQuery
+  DOCUMENT = "query Hello($name: String!) { hello(name: $name) }"
+  getter name : String
+
+  def initialize(@name : String)
+  end
+
+  def request(document : String = DOCUMENT) : Request
+    Request.new(document, variables: {"name" => Encode.from(@name)}, operation_name: "Hello")
+  end
+
+  def run(client : Client) : Result(HelloData)
+    client.call(request, HelloData)
+  end
+end
+
+pub struct HelloData
+  graphql_data
+  field hello : String
+end
+
+def serve(socket : IyiSocket) : Nil
+  engine = GraphqlIyi::Engine.build(query: Query.new)
+  Server.serve(socket) do |request|
+    request.path == "/graphql" ? GraphqlIyi::Http.answer(engine, request) { |r| NoContext.new } : Response.new(404, "")
+  end
+end
+
+def failed(message : String) : Int32
+  puts "PATH FAILED: #{message}"
+  1
+end
+
+# Asks for a field the schema does not have.
+def miss(url : String) : Int32
+  asked = HelloQuery.new("ada")
+  request = asked.request("query Hello($name: String!) { helo(name: $name) }")
+  result = Client.new(HTTPTransport.new(url)).call(request, HelloData)
+  result.errors.empty? ? 0 : failed(result.errors[0].text)
+end
+
+def ask(url : String) : Int32
+  got = HTTP.request("POST", url, {"Content-Type" => "application/json"}, %({"query":"{ hello(name: \\"ada\\") }"}))
+  return failed(got.message) unless got.is_a?(Response)
+  puts "http #{got.status} #{got.body}"
+  result = HelloQuery.new("ada").run(Client.new(HTTPTransport.new(url)))
+  return failed(result.errors[0].text) unless result.errors.empty?
+  data = result.data
+  return failed("no data") unless data
+  puts "typed #{data.hello}"
+  puts "PATH OK"
+  0
+end
+
+mode = Program.args.empty? ? "" : Program.args[0]
+if mode == "serve"
+  socket = IyiSocket.listen("127.0.0.1", 4000)
+  puts "listening on http://localhost:4000/graphql"
+  serve(socket)
+else
+  socket = IyiSocket.listen("127.0.0.1", 0)
+  url = "http://127.0.0.1:#{socket.local_port}/graphql"
+  code = 0
+  group do |g|
+    g.spawn { serve(socket) }
+    code = mode == "miss" ? miss(url) : ask(url)
+    g.cancel_children
+  end
+  exit(code)
+end

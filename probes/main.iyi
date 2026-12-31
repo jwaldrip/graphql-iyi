@@ -1,0 +1,174 @@
+module main
+
+import graphql/dsl::{graphql_type, graphql_interface, graphql_union, graphql_input, graphql_scalar, authorize, field, Field, Maybe, Access}
+import graphql/execution::{ObjectType, ID, Loader, Later, Source, Call, Values}
+import graphql/wire::{Context, GraphQLError, Request, Payload, stream, Incremental}
+import graphql/ast::{Document, Definition, OperationDefinition, OperationKind, VariableDefinition, Directive, Selection, Argument, IntValue, ObjectValue, StringValue, Value}
+import graphql/ast
+import graphql/engine
+import std/json::{JSON, Any}
+
+@[Values(names: {"Admin" => "SUPERUSER"})]
+enum Role
+  Admin
+  PendingApproval
+end
+
+struct Day
+  graphql_scalar "Date", specified_by: "https://example.com/date"
+
+  def initialize(@text : String)
+  end
+
+  def self.parse(v : Any) : Day | GraphQLError
+    s = v.as_s?
+    s && s.size == 10 ? Day.new(s) : GraphQLError.new("Expected a date.", "BAD_USER_INPUT")
+  end
+
+  def serialize : Any | GraphQLError
+    Any.new(@text)
+  end
+end
+
+class AppCtx
+  getter user : String
+  getter names : Loader(String, String)
+
+  def initialize(@user : String)
+    @names = Loader(String, String).new { |ks| h = {} of String => String; ks.each { |k| h[k] = "name of #{k}" }; h }
+  end
+end
+
+impl Context for AppCtx
+end
+
+trait Named : ObjectType
+  graphql_interface description: "Has a name"
+  @[Field]
+  abstract def full_name(ctx : AppCtx) : Later(String?)
+end
+
+class Post
+  graphql_type
+  field title : String
+  field at : Day
+
+  def initialize(@title : String, @at : Day = Day.new("2026-01-01"))
+  end
+end
+
+struct Hit
+  graphql_union User, Post, description: "A search hit"
+end
+
+class User
+  graphql_type "User", implements: [Named], description: "A person"
+  authorize AppCtx do |viewer|
+    viewer.user == "ada" ? Access.all : Access.only("id", "fullName")
+  end
+  field id : ID, description: "global"
+  field nick_name : String?
+  field role : Role
+
+  def initialize(@id : ID, @role : Role, @nick_name : String? = nil)
+  end
+
+  @[Field(description: "posts", complexity: 5)]
+  def posts(ctx : AppCtx, first : Int32 = 2, role : Role? = nil) : Array(Post)
+    [Post.new(ctx.user + first.to_s + role.to_s)]
+  end
+
+  @[Field]
+  def boss : User | GraphQLError
+    self
+  end
+
+  @[Field]
+  def search : Array(Hit)
+    [Hit.new(self), Hit.new(Post.new("u"))]
+  end
+
+  @[Field]
+  def slow(info : Call) : Later(String)
+    info.async { sleep(20); "done" }
+  end
+end
+
+impl Named for User
+  @[Field]
+  def full_name(ctx : AppCtx) : Later(String?)
+    ctx.names.load(@id.value)
+  end
+end
+
+class NewPost
+  graphql_input description: "what to post"
+  field title : String
+  field role : Role = Role::Admin
+  field nick : Maybe(String?)
+end
+
+class Query
+  graphql_type
+  @[Field]
+  def me : User
+    User.new(ID.new("1"), Role::Admin, "al")
+  end
+
+  @[Field]
+  def named : Array(Named)
+    [me] of Named
+  end
+end
+
+class Mutation
+  graphql_type
+  @[Field]
+  def add_post(input : NewPost) : Post | GraphQLError
+    return GraphQLError.new("empty", "BAD_USER_INPUT") if input.title == ""
+    Post.new("#{input.title} #{input.role} given=#{input.nick.given}")
+  end
+end
+
+class Subscription
+  graphql_type
+  @[Field]
+  def ticks(to : Int32) : Source(Post)
+    c = Channel(Post).new(16)
+    to.times { |i| c.send(Post.new("t#{i}")) }
+    c.close
+    Source(Post).new(c) { puts "closed" }
+  end
+end
+
+def fd(name : String, sels : Array(Selection) = [] of Selection, args : Array(Argument) = [] of Argument) : Selection
+  x = [GraphqlIyi::Ast::Field.new(name, nil, args, [] of Directive, sels)] of Selection
+  x[0]
+end
+
+def doc(kind : OperationKind, sels : Array(Selection)) : Document
+  Document.new([OperationDefinition.new(kind, nil, [] of VariableDefinition, [] of Directive, sels)] of Definition)
+end
+
+def hit(sels : Array(Selection)) : Document
+  doc(OperationKind::Query, sels)
+end
+
+docs = {
+  "q1" => hit([fd("me", [fd("id"), fd("nickName"), fd("role"), fd("fullName"), fd("slow"), fd("posts", [fd("title"), fd("at")]), fd("search", [fd("__typename")]), fd("boss", [fd("id")])]), fd("named", [fd("fullName")])]),
+  "m1" => doc(OperationKind::Mutation, [fd("addPost", [fd("title")], [Argument.new("input", ObjectValue.new([Argument.new("title", StringValue.new("hi"))]))])]),
+  "s1" => doc(OperationKind::Subscription, [fd("ticks", [fd("title")], [Argument.new("to", IntValue.new("3"))])]),
+}
+e = GraphqlIyi::Engine.build(query: Query.new, mutation: Mutation.new, subscription: Subscription.new)
+docs.each { |k, v| e.remember(k, v); nil }
+e.schema.types.each do |n, t|
+  next if n.starts_with?("__")
+  puts "#{t.kind} #{n} #{t.interfaces} #{t.members} #{t.values.map { |v| v.name }}"
+  t.fields.each { |f| puts "  #{f.name}(#{f.args.map { |a| "#{a.name}: #{a.type} default=#{!a.default.nil?}" }.join(", ")}): #{f.type}" }
+  t.input_fields.each { |f| puts "  #{f.name}: #{f.type} default=#{!f.default.nil?}" }
+end
+["q1", "m1", "s1"].each do |q|
+  stream(e, Request.new(q, context: AppCtx.new("ada"))) { |p| puts p.to_any.to_json; true }
+end
+stream(e, Request.new("q1", context: AppCtx.new("bob"))) { |p| puts p.to_any.to_json; true }
+puts e.shape(Request.new("s1"))

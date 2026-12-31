@@ -1,0 +1,16 @@
+Int [] []
+Float [] []
+String [] []
+Boolean [] []
+ID [] []
+Query [] ["films(first,after,last,before): FilmConnection!"]
+FilmConnection [] ["edges(): [FilmEdge!]!", "nodes(): [Film!]!", "pageInfo(): PageInfo!", "totalCount(): Int"]
+FilmEdge [] ["node(): Film", "cursor(): String!"]
+Film ["Node"] ["title(): String!", "slow(): String!", "id(): ID!"]
+Node [] ["id(): ID!"]
+PageInfo [] ["hasNextPage(): Boolean!", "hasPreviousPage(): Boolean!", "startCursor(): String", "endCursor(): String"]
+Incremental
+true ["a/...", "b/..."]
+false ["a/a!", "b/b!"]
+0
+{"slow":"x"}

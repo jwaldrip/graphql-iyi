@@ -1,0 +1,128 @@
+module cache_test
+
+import std/json::{JSON, Any}
+import dsl::*
+import engine
+import cache
+import cache::{CacheHints}
+import wire::{Request, Payload, Service, GraphQLError, Incremental, stream}
+
+class Secret
+  graphql_type directives: "@cacheControl(maxAge: 300, scope: PRIVATE)"
+  field code : String = "s", directives: "@cacheControl(maxAge: 300)"
+end
+
+class Book
+  graphql_type directives: "@cacheControl(maxAge: 120)"
+  field title : String = "t", directives: "@cacheControl(maxAge: 30)"
+  field pages : Int32 = 3, directives: "@cacheControl(maxAge: 90)"
+  field draft : String = "d"
+end
+
+struct Hit
+  graphql_union Book, Secret
+end
+
+class Query
+  graphql_type
+
+  @[Field]
+  def book : Book
+    Book.new
+  end
+
+  @[Field(directives: "@cacheControl(maxAge: 600)")]
+  def hit : Hit
+    Hit.new(Book.new)
+  end
+
+  @[Field(directives: "@cacheControl(maxAge: 60)")]
+  def now : Int32
+    1
+  end
+
+  @[Field(directives: "@cacheControl(maxAge: 60, scope: PRIVATE)")]
+  def mine : Int32
+    1
+  end
+
+  @[Field]
+  def plain : Int32
+    1
+  end
+
+  @[Field(directives: "@cacheControl(maxAge: 60)")]
+  def broken : Int32 | GraphQLError | Nil
+    GraphQLError.new("no", "BAD_USER_INPUT")
+  end
+end
+
+# What `take` answers for one query, and that it leaves nothing behind.
+def header(source : String, incremental : Incremental = Incremental::Off, private_max_age : Bool = false) : String
+  e = GraphqlIyi::Engine.build(query: Query.new)
+  layer = CacheHints(typeof(e)).new(e, private_max_age: private_max_age)
+  got = [] of String
+  r = Request.new(source)
+  r.incremental = incremental
+  stream(layer, r) do |p|
+    value = Cache.take(p)
+    got << (value || "none")
+    assert !p.to_any.to_json.includes?(Cache.extension_key)
+    true
+  end
+  got.join(" | ")
+end
+
+test "the minimum maxAge wins" do
+  assert_eq header("{ now }"), "max-age=60, public"
+  assert_eq header("{ book { pages } }"), "max-age=90, public"
+  assert_eq header("{ book { title pages } now }"), "max-age=30, public"
+end
+
+test "private wins, on a field or on a type" do
+  assert_eq header("{ now mine }"), "no-store"
+  assert_eq header("{ hit { ... on Secret { code } } }"), "no-store"
+end
+
+test "a type a union could be keeps the answer private even when not selected" do
+  assert_eq header("{ hit { ... on Book { title } } }"), "no-store"
+  assert_eq header("{ hit { __typename } }"), "no-store"
+end
+
+test "a private answer is kept by the browser only when the layer is told to" do
+  assert_eq header("{ now mine }", private_max_age: true), "max-age=60, private"
+  assert_eq header("{ hit { __typename } }", private_max_age: true), "max-age=120, private"
+  assert_eq header("{ now }", private_max_age: true), "max-age=60, public"
+end
+
+test "a field with no hint leaves no policy" do
+  assert_eq header("{ now plain }"), "none"
+  assert_eq header("{ book { draft } }"), "none"
+  assert_eq header("{ __typename }"), "none"
+  assert_eq header("{ now __schema { queryType { name } } }"), "none"
+end
+
+test "fragments and aliases are followed" do
+  assert_eq header("query { a: book { ...B } } fragment B on Book { b: title ... { pages } }"), "max-age=30, public"
+  assert_eq header("{ book { ...B } } fragment B on Book { draft }"), "none"
+end
+
+test "the named operation is the one read" do
+  e = GraphqlIyi::Engine.build(query: Query.new)
+  layer = CacheHints(typeof(e)).new(e)
+  r = Request.new("query A { plain } query B { now }", operation_name: "B")
+  p = layer.policy_of(r)
+  assert_eq p ? p.header : nil, "max-age=60, public"
+end
+
+test "errors, refusals and several parts get no policy" do
+  assert_eq header("{ now broken }"), "none"
+  assert_eq header("{ nope }"), "none"
+  assert_eq header("{ now ... @defer { mine } }", Incremental::V2), "none | none"
+  assert_eq header("{ now ... @defer { mine } }"), "no-store"
+end
+
+test "without the layer nothing is added, and take answers nil" do
+  p = Payload.new(Any.new(1_i64), true)
+  assert_eq Cache.take(p), nil
+end

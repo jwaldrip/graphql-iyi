@@ -1,0 +1,183 @@
+module encoding
+
+import std/json::{Any}
+import wire::{Payload, Incremental, GraphQLError, PendingEntry, IncrementalEntry, CompletedEntry}
+
+# The elements of a JSON list that may be absent.
+def list(v : Any?) : Array(Any)
+  (v ? v.as_a? : nil) || [] of Any
+end
+
+# One response's payloads as wire objects. Stateful: Legacy names a fragment by path and label,
+# which only `pending` carries. Make one per response.
+pub class Encoder
+  def initialize(@format : Incremental)
+    @places = {} of String => PendingEntry
+    # Stream items already written, by pending id.
+    @sent = {} of String => Int32
+  end
+
+  # Empty when the format has nothing to say for this payload.
+  def encode(payload : Payload) : Array(Any)
+    @format.legacy? ? legacy(payload) : [payload.to_any]
+  end
+
+  private def legacy(payload : Payload) : Array(Any)
+    payload.pending.each do |p|
+      @places[p.id] = p
+      nil
+    end
+    entries = [] of Any
+    payload.incremental.each do |e|
+      entries << entry(e)
+      nil
+    end
+    payload.completed.each do |c|
+      entries << failed(c) unless c.errors.empty?
+      nil
+    end
+    h = {} of String => Any
+    unless payload.errors.empty?
+      h["errors"] = Any.new(payload.errors.map { |e| e.to_any })
+    end
+    if payload.has_data
+      h["data"] = payload.data || Any.new(nil)
+    end
+    h["incremental"] = Any.new(entries) unless entries.empty?
+    h["extensions"] = Any.new(payload.extensions) unless payload.extensions.empty?
+    more = payload.has_next
+    # Only `pending` or a clean `completed`: nothing to write, unless this ends the response.
+    return [] of Any if h.empty? && more == true
+    h["hasNext"] = Any.new(more) unless more.nil?
+    [Any.new(h)]
+  end
+
+  private def entry(e : IncrementalEntry) : Any
+    path = [] of Any
+    label : String? = nil
+    start = 0
+    if place = @places[e.id]?
+      path.concat(place.path)
+      label = place.label
+      start = place.start
+    end
+    path.concat(e.sub_path)
+    items = e.items
+    if items
+      sent = @sent[e.id]? || 0
+      path << Any.new((start + sent).to_i64)
+      @sent[e.id] = sent + items.size
+    end
+    h = named(path, label)
+    if items
+      h["items"] = Any.new(items)
+    else
+      h["data"] = e.data || Any.new(nil)
+    end
+    unless e.errors.empty?
+      h["errors"] = Any.new(e.errors.map { |x| x.to_any })
+    end
+    if x = e.extensions
+      h["extensions"] = Any.new(x)
+    end
+    Any.new(h)
+  end
+
+  private def failed(c : CompletedEntry) : Any
+    path = [] of Any
+    label : String? = nil
+    stream = false
+    if place = @places[c.id]?
+      path.concat(place.path)
+      label = place.label
+      stream = place.stream
+    end
+    h = named(path, label)
+    h[stream ? "items" : "data"] = Any.new(nil)
+    h["errors"] = Any.new(c.errors.map { |x| x.to_any })
+    Any.new(h)
+  end
+
+  private def named(path : Array(Any), label : String?) : Hash(String, Any)
+    h = {"path" => Any.new(path)}
+    if l = label
+      h["label"] = Any.new(l)
+    end
+    h
+  end
+end
+
+# The way back, for client transports. Stateful like `Encoder`: make one per response.
+#
+# Legacy has no ids, so a fragment or stream gets one the first time its path and label are seen,
+# and its `pending` entry arrives in the same payload as its first result. A fragment completes with
+# its result; a stream when the response ends.
+pub class Decoder
+  def initialize(@format : Incremental)
+    @ids = {} of String => String
+    # Ids of streams that have not been completed.
+    @open = [] of String
+  end
+
+  def decode(value : Any) : Payload | GraphQLError
+    p = Payload.from_any(value)
+    return GraphQLError.new("not a GraphQL response", "BAD_RESPONSE") if p.nil?
+    legacy(value, p) if @format.legacy?
+    p
+  end
+
+  # Rewrites what `from_any` read of the entries, which are in the other shape.
+  private def legacy(value : Any, p : Payload) : Nil
+    p.pending = [] of PendingEntry
+    p.incremental = [] of IncrementalEntry
+    p.completed = [] of CompletedEntry
+    h = value.as_h?
+    return if h.nil?
+    list(h["incremental"]?).each do |e|
+      read(e, p)
+      nil
+    end
+    if p.has_next == false
+      @open.each do |id|
+        p.completed << CompletedEntry.new(id)
+        nil
+      end
+      @open = [] of String
+    end
+  end
+
+  private def read(e : Any, p : Payload) : Nil
+    path = list(e["path"]?)
+    label = (l = e["label"]?) ? l.as_s? : nil
+    errors = list(e["errors"]?).map { |x| GraphQLError.from_any(x) }
+    extensions = (x = e["extensions"]?) ? x.as_h? : nil
+    items = (i = e["items"]?) ? i.as_a? : nil
+    data = e["data"]?
+    data = nil if data && data.raw.nil?
+    # A stream's path ends with the index of its first item here, also when it failed.
+    start = 0
+    streamed = false
+    if data.nil? && !path.empty?
+      if e["items"]? && (at = path[path.size - 1].as_i?)
+        start = at.to_i32
+        streamed = true
+        path = path[0, path.size - 1]
+      end
+    end
+    key = "#{Any.new(path).to_json} #{label}"
+    id = @ids[key]?
+    if id.nil?
+      id = @ids.size.to_s
+      @ids[key] = id
+      p.pending << PendingEntry.new(id, path, label, start, !e["items"]?.nil?)
+      @open << id if items
+    end
+    if items || data
+      p.incremental << IncrementalEntry.new(id, [] of Any, data, items, errors, extensions, streamed ? start : nil)
+      p.completed << CompletedEntry.new(id) unless streamed
+    else
+      p.completed << CompletedEntry.new(id, errors)
+      @open.delete(id)
+    end
+  end
+end

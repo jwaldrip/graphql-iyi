@@ -1,0 +1,60 @@
+module pubsub_test
+
+import execution::{Source, Finished}
+import pubsub::{PubSub}
+
+def take(source : Source(String)) : String
+  got = source.next
+  got.is_a?(Finished) ? "over" : got
+end
+
+test "a value goes to the topic's subscribers, and closing a source takes it off" do
+  bus = PubSub(String).new
+  first = bus.subscribe("a")
+  second = bus.subscribe("a")
+  other = bus.subscribe("b")
+  assert_eq 2, bus.publish("a", "x")
+  assert_eq "x", take(first)
+  assert_eq "x", take(second)
+  first.close
+  first.close
+  assert_eq 1, bus.subscribers("a")
+  assert_eq 1, bus.publish("a", "y")
+  assert_eq "y", take(second)
+  second.close
+  other.close
+  assert_eq 0, bus.subscribers("a")
+  assert_eq 0, bus.subscribers("b")
+  assert_eq 0, bus.publish("a", "z")
+end
+
+test "a subscriber its capacity behind is dropped, after what it was handed" do
+  bus = PubSub(String).new(2)
+  slow = bus.subscribe("a")
+  assert_eq 1, bus.publish("a", "1")
+  assert_eq 1, bus.publish("a", "2")
+  assert_eq 0, bus.publish("a", "3")
+  assert_eq 0, bus.subscribers("a")
+  assert_eq "1", take(slow)
+  assert_eq "2", take(slow)
+  assert_eq "over", take(slow)
+end
+
+def fill(bus : PubSub(String), tag : String) : Nil
+  50.times do |i|
+    bus.publish("a", tag)
+  end
+  nil
+end
+
+test "publishers on several threads never wait on a full subscriber" do
+  bus = PubSub(String).new(8)
+  held = bus.subscribe("a")
+  group do |g|
+    g.spawn { fill(bus, "x") }
+    g.spawn { fill(bus, "y") }
+    g.spawn { fill(bus, "z") }
+  end
+  assert_eq 0, bus.subscribers("a")
+  held.close
+end

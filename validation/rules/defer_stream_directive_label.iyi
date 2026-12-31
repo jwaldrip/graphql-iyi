@@ -1,0 +1,32 @@
+module validation/rules/defer_stream_directive_label
+
+import ast::*
+import validation/rules/walk::{Rule}
+import validation/rules/context::{Checker}
+
+# The labels of `@defer` and `@stream` are fixed text, each used once.
+pub class DeferStreamDirectiveLabelRule
+  def initialize(@ctx : Checker)
+    @known = {} of String => Loc
+  end
+end
+
+impl Rule for DeferStreamDirectiveLabelRule
+  def enter_directive(node : Directive, location : String) : Nil
+    return nil unless node.name == "defer" || node.name == "stream"
+    found = node.arguments.find { |a| a.name == "label" }
+    return nil unless found
+    v = found.value
+    return nil if v.is_a?(NullValue)
+    unless v.is_a?(StringValue)
+      @ctx.report.error("Argument \"@#{node.name}(label:)\" must be a static string.", [node.loc])
+      return nil
+    end
+    if first = @known[v.value]?
+      @ctx.report.error("Value for arguments \"defer(label:)\" and \"stream(label:)\" must be unique across all Defer/Stream directive usages.", [first, node.loc])
+    else
+      @known[v.value] = node.loc
+    end
+    nil
+  end
+end

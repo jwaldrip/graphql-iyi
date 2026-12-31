@@ -1,0 +1,348 @@
+@[Unsafe("Document is trusted Share: the parser writes it and is done before any other unit reads it")]
+module ast
+
+pub struct Loc
+  getter line : Int32
+  getter column : Int32
+  getter start : Int32
+  getter stop : Int32
+
+  def initialize(@line : Int32 = 0, @column : Int32 = 0, @start : Int32 = 0, @stop : Int32 = 0)
+  end
+end
+
+# --- values ---
+pub alias Value = Variable | IntValue | FloatValue | StringValue | BooleanValue | NullValue | EnumValue | ListValue | ObjectValue
+
+pub class Variable
+  getter name : String
+  getter loc : Loc
+
+  def initialize(@name : String, @loc : Loc = Loc.new)
+  end
+end
+
+pub class IntValue
+  getter raw : String
+  getter loc : Loc
+
+  def initialize(@raw : String, @loc : Loc = Loc.new)
+  end
+end
+
+pub class FloatValue
+  getter raw : String
+  getter loc : Loc
+
+  def initialize(@raw : String, @loc : Loc = Loc.new)
+  end
+end
+
+pub class StringValue
+  getter value : String
+  getter block : Bool
+  getter loc : Loc
+
+  def initialize(@value : String, @block : Bool = false, @loc : Loc = Loc.new)
+  end
+end
+
+pub class BooleanValue
+  getter value : Bool
+  getter loc : Loc
+
+  def initialize(@value : Bool, @loc : Loc = Loc.new)
+  end
+end
+
+pub class NullValue
+  getter loc : Loc
+
+  def initialize(@loc : Loc = Loc.new)
+  end
+end
+
+pub class EnumValue
+  getter name : String
+  getter loc : Loc
+
+  def initialize(@name : String, @loc : Loc = Loc.new)
+  end
+end
+
+pub class ListValue
+  getter items : Array(Value)
+  getter loc : Loc
+
+  def initialize(@items : Array(Value), @loc : Loc = Loc.new)
+  end
+end
+
+pub class ObjectValue
+  getter fields : Array(Argument)
+  getter loc : Loc
+
+  def initialize(@fields : Array(Argument), @loc : Loc = Loc.new)
+  end
+end
+
+pub class Argument
+  getter name : String
+  getter value : Value
+  getter loc : Loc
+
+  def initialize(@name : String, @value : Value, @loc : Loc = Loc.new)
+  end
+end
+
+# --- types ---
+pub alias TypeNode = NamedType | ListType | NonNullType
+
+pub class NamedType
+  getter name : String
+  getter loc : Loc
+
+  def initialize(@name : String, @loc : Loc = Loc.new)
+  end
+end
+
+pub class ListType
+  getter of : TypeNode
+  getter loc : Loc
+
+  def initialize(@of : TypeNode, @loc : Loc = Loc.new)
+  end
+end
+
+pub class NonNullType
+  getter of : NamedType | ListType
+  getter loc : Loc
+
+  def initialize(@of : NamedType | ListType, @loc : Loc = Loc.new)
+  end
+end
+
+pub class Directive
+  getter name : String
+  getter arguments : Array(Argument)
+  getter loc : Loc
+
+  def initialize(@name : String, @arguments : Array(Argument) = [] of Argument, @loc : Loc = Loc.new)
+  end
+end
+
+# --- executable ---
+pub alias Selection = Field | FragmentSpread | InlineFragment
+
+pub class Field
+  getter name : String
+  getter alias_name : String?
+  getter arguments : Array(Argument)
+  getter directives : Array(Directive)
+  getter selections : Array(Selection)
+  getter loc : Loc
+  # Written with `{ }`, which may hold nothing.
+  getter braces : Bool
+  # The `{`, when written.
+  getter selections_loc : Loc
+
+  def initialize(@name : String, @alias_name : String? = nil, @arguments : Array(Argument) = [] of Argument, @directives : Array(Directive) = [] of Directive, @selections : Array(Selection) = [] of Selection, @loc : Loc = Loc.new, @braces : Bool = false, @selections_loc : Loc = Loc.new)
+  end
+
+  def response_key : String
+    @alias_name || @name
+  end
+end
+
+pub class FragmentSpread
+  getter name : String
+  getter directives : Array(Directive)
+  getter loc : Loc
+  getter name_loc : Loc
+
+  def initialize(@name : String, @directives : Array(Directive) = [] of Directive, @loc : Loc = Loc.new, @name_loc : Loc = Loc.new)
+  end
+end
+
+pub class InlineFragment
+  getter type_condition : String?
+  getter directives : Array(Directive)
+  getter selections : Array(Selection)
+  getter loc : Loc
+  getter type_condition_loc : Loc
+
+  def initialize(@type_condition : String?, @directives : Array(Directive) = [] of Directive, @selections : Array(Selection) = [] of Selection, @loc : Loc = Loc.new, @type_condition_loc : Loc = Loc.new)
+  end
+end
+
+pub enum OperationKind
+  Query
+  Mutation
+  Subscription
+end
+
+pub class VariableDefinition
+  getter name : String
+  getter type : TypeNode
+  getter default : Value?
+  getter directives : Array(Directive)
+  getter loc : Loc
+  getter description : String?
+  # The description was a block string.
+  getter block_description : Bool
+  getter name_loc : Loc
+
+  def initialize(@name : String, @type : TypeNode, @default : Value? = nil, @directives : Array(Directive) = [] of Directive, @loc : Loc = Loc.new, @description : String? = nil, @block_description : Bool = false, @name_loc : Loc = Loc.new)
+  end
+end
+
+pub class OperationDefinition
+  getter kind : OperationKind
+  getter name : String?
+  getter variables : Array(VariableDefinition)
+  getter directives : Array(Directive)
+  getter selections : Array(Selection)
+  getter description : String?
+  getter loc : Loc
+  getter block_description : Bool
+  getter name_loc : Loc
+  # The `{`.
+  getter selections_loc : Loc
+
+  def initialize(@kind : OperationKind, @name : String?, @variables : Array(VariableDefinition), @directives : Array(Directive), @selections : Array(Selection), @description : String? = nil, @loc : Loc = Loc.new, @block_description : Bool = false, @name_loc : Loc = Loc.new, @selections_loc : Loc = Loc.new)
+  end
+end
+
+pub class FragmentDefinition
+  getter name : String
+  getter type_condition : String
+  getter directives : Array(Directive)
+  getter selections : Array(Selection)
+  getter description : String?
+  getter loc : Loc
+  getter block_description : Bool
+  getter name_loc : Loc
+  getter type_condition_loc : Loc
+
+  def initialize(@name : String, @type_condition : String, @directives : Array(Directive), @selections : Array(Selection), @description : String? = nil, @loc : Loc = Loc.new, @block_description : Bool = false, @name_loc : Loc = Loc.new, @type_condition_loc : Loc = Loc.new)
+  end
+end
+
+# --- type system: one node class for all named type definitions and extensions ---
+pub enum TypeKind
+  Scalar
+  Object
+  Interface
+  Union
+  Enum
+  InputObject
+end
+
+pub class InputValueDefinition
+  getter name : String
+  getter type : TypeNode
+  getter default : Value?
+  getter description : String?
+  getter directives : Array(Directive)
+  getter loc : Loc
+  getter block_description : Bool
+
+  def initialize(@name : String, @type : TypeNode, @default : Value? = nil, @description : String? = nil, @directives : Array(Directive) = [] of Directive, @loc : Loc = Loc.new, @block_description : Bool = false)
+  end
+end
+
+pub class FieldDefinition
+  getter name : String
+  getter arguments : Array(InputValueDefinition)
+  getter type : TypeNode
+  getter description : String?
+  getter directives : Array(Directive)
+  getter loc : Loc
+  getter block_description : Bool
+
+  def initialize(@name : String, @arguments : Array(InputValueDefinition), @type : TypeNode, @description : String? = nil, @directives : Array(Directive) = [] of Directive, @loc : Loc = Loc.new, @block_description : Bool = false)
+  end
+end
+
+pub class EnumValueDefinition
+  getter name : String
+  getter description : String?
+  getter directives : Array(Directive)
+  getter loc : Loc
+  getter block_description : Bool
+
+  def initialize(@name : String, @description : String? = nil, @directives : Array(Directive) = [] of Directive, @loc : Loc = Loc.new, @block_description : Bool = false)
+  end
+end
+
+pub class TypeDefinition
+  getter kind : TypeKind
+  getter name : String
+  getter extension : Bool
+  getter description : String?
+  getter directives : Array(Directive)
+  getter interfaces : Array(NamedType)
+  getter fields : Array(FieldDefinition)
+  getter input_fields : Array(InputValueDefinition)
+  getter members : Array(NamedType)
+  getter values : Array(EnumValueDefinition)
+  getter loc : Loc
+  getter block_description : Bool
+  getter name_loc : Loc
+
+  def initialize(@kind : TypeKind, @name : String, @extension : Bool = false, @description : String? = nil, @directives : Array(Directive) = [] of Directive, @interfaces : Array(NamedType) = [] of NamedType, @fields : Array(FieldDefinition) = [] of FieldDefinition, @input_fields : Array(InputValueDefinition) = [] of InputValueDefinition, @members : Array(NamedType) = [] of NamedType, @values : Array(EnumValueDefinition) = [] of EnumValueDefinition, @loc : Loc = Loc.new, @block_description : Bool = false, @name_loc : Loc = Loc.new)
+  end
+end
+
+pub class DirectiveDefinition
+  getter name : String
+  getter arguments : Array(InputValueDefinition)
+  getter repeatable : Bool
+  getter locations : Array(String)
+  getter description : String?
+  getter directives : Array(Directive)
+  getter loc : Loc
+  getter block_description : Bool
+  # `extend directive @name`, which only adds directives.
+  getter extension : Bool
+  getter name_loc : Loc
+
+  def initialize(@name : String, @arguments : Array(InputValueDefinition), @repeatable : Bool, @locations : Array(String), @description : String? = nil, @directives : Array(Directive) = [] of Directive, @loc : Loc = Loc.new, @block_description : Bool = false, @extension : Bool = false, @name_loc : Loc = Loc.new)
+  end
+end
+
+# One `query: Name` of a schema definition, repeats included.
+pub class OperationTypeDefinition
+  getter kind : OperationKind
+  getter type : NamedType
+  getter loc : Loc
+
+  def initialize(@kind : OperationKind, @type : NamedType, @loc : Loc = Loc.new)
+  end
+end
+
+pub class SchemaDefinition
+  getter extension : Bool
+  getter description : String?
+  getter directives : Array(Directive)
+  getter query : String?
+  getter mutation : String?
+  getter subscription : String?
+  getter loc : Loc
+  getter block_description : Bool
+  getter operation_types : Array(OperationTypeDefinition)
+
+  def initialize(@extension : Bool, @query : String?, @mutation : String?, @subscription : String?, @description : String? = nil, @directives : Array(Directive) = [] of Directive, @loc : Loc = Loc.new, @block_description : Bool = false, @operation_types : Array(OperationTypeDefinition) = [] of OperationTypeDefinition)
+  end
+end
+
+pub alias Definition = OperationDefinition | FragmentDefinition | SchemaDefinition | TypeDefinition | DirectiveDefinition
+
+# Trusted: the parser is the only writer, and it is done before anyone reads.
+@[Share]
+pub class Document
+  getter definitions : Array(Definition)
+
+  def initialize(@definitions : Array(Definition))
+  end
+end

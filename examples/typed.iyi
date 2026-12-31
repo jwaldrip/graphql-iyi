@@ -1,0 +1,55 @@
+# Operations typed by gqlgen, run against the engine that serves them, with no network.
+#
+#   iyi run tools/gqlgen.iyi -- client --schema typed/schema.graphql --documents 'typed/*.graphql' --out typed/gen
+#   iyi run typed.iyi
+import graphql/testing
+import graphql/wire::{NoContext}
+import typed/server::{engine}
+import typed/gen/films::{FilmsQuery, AddFilmMutation, PremiereSubscription, FilmsDataSearchFilm, FilmsDataSearchSeries}
+import typed/gen/types::{NewFilm}
+
+client = GraphqlIyi::Testing.client(engine) { NoContext.new }
+
+# The first state and the last: in between, the taglines land in any order.
+states = 0
+FilmsQuery.new(tagline: true).each(client) do |result|
+  states += 1
+  if (data = result.data) && (states == 1 || !result.has_next)
+    rows = data.films.map do |f|
+      card = f.film_card
+      more = f.more
+      line = "#{card.title} (#{card.genre}) by #{card.director.name}"
+      if more
+        line += ", \"#{more.tagline.value}\""
+      end
+      line
+    end
+    puts "#{result.has_next ? "first" : "then"}: #{rows.join("; ")}"
+    unless result.has_next
+      found = data.search.map do |s|
+        value = s.value
+        case value
+        when FilmsDataSearchFilm   then "film #{value.title}"
+        when FilmsDataSearchSeries then "series #{value.title}, #{value.seasons} seasons"
+        else                            value.type_name
+        end
+      end
+      puts "found: #{found.join("; ")}"
+    end
+  end
+  result.errors.each { |e| puts "error: #{e.text}"; nil }
+  true
+end
+
+added = AddFilmMutation.new(NewFilm.new("Primer")).run(client)
+if made = added.data
+  card = made.add_film.film_card
+  puts "added: #{card.title} (#{card.genre}) by #{card.director.name}"
+end
+
+PremiereSubscription.new.subscribe(client) do |result|
+  if event = result.data
+    puts "premiere: #{event.premiere.title}"
+  end
+  true
+end
