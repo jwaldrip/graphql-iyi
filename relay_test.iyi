@@ -6,14 +6,17 @@ import testing
 import std/base64::{Base64}
 import std/json::{JSON, Any}
 import execution::{ID}
+import validation/limits::{Limits}
 import wire::{Context, GraphQLError}
 import relay::{Node, GlobalID, PageInfo, Edge, Connection, node_field, expose, client_mutation_id}
 
 class Ctx
   getter counted : Int32
+  property looked : Int32
 
   def initialize
     @counted = 0
+    @looked = 0
   end
 
   def count : Int32
@@ -58,6 +61,7 @@ class Person
   end
 
   def self.find(key : String, ctx : Ctx) : Person?
+    ctx.looked += 1
     Person.new(key, "p" + key)
   end
 end
@@ -160,6 +164,36 @@ end
 
 def global(type : String, key : String) : String
   GlobalID.new(type, key).to_id.value
+end
+
+# ---- nodes is bounded ------------------------------------------------------------
+
+def person_ids(count : Int32) : Hash(String, Any)
+  ids = [] of Any
+  count.times do |i|
+    ids << Any.new(global("Person", i.to_s))
+    nil
+  end
+  {"ids" => Any.new(ids)}
+end
+
+NODES = "query($ids: [ID!]!) { nodes(ids: $ids) { id } }"
+
+test "nodes refuses more than MAX_NODES ids before it looks one up" do
+  ctx = Ctx.new
+  got = Testing.run(build, NODES, variables: person_ids(1001), context: ctx)
+  assert_eq "nodes takes at most 1000 ids, not 1001.", got.errors[0].text
+  assert_eq 0, ctx.looked
+end
+
+test "the length of the ids is charged to the operation's cost" do
+  e = Engine.build(query: Query.new, limits: Limits.new(max_complexity: 10))
+  ctx = Ctx.new
+  got = Testing.run(e, NODES, variables: person_ids(6), context: ctx)
+  assert_eq "Operation costs 12, over the max_complexity limit of 10.", got.errors[0].text
+  assert_eq 0, ctx.looked
+  assert_eq 0, Testing.run(e, NODES, variables: person_ids(5), context: ctx).errors.size
+  assert_eq 5, ctx.looked
 end
 
 # ---- ApplyCursorsToEdges --------------------------------------------------------

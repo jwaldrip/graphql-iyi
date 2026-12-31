@@ -227,6 +227,16 @@ pub macro client_mutation_id
   ::GraphqlIyi::Dsl.field client_mutation_id : ::String?
 end
 
+# The most IDs `Query.nodes` looks up in one selection. `Limits` also charges the
+# length of the list to the operation's cost.
+MAX_NODES = 1000
+
+# What `nodes` answers for *asked* IDs before it looks any up.
+pub def refused_nodes(asked : Int32) : GraphQLError?
+  return nil if asked <= MAX_NODES
+  GraphQLError.new("nodes takes at most #{MAX_NODES} ids, not #{asked}.", "BAD_USER_INPUT")
+end
+
 # `Query.node(id:)` and `Query.nodes(ids:)` over types that write
 # `def self.find(key : String, ctx : AppCtx) : T | GraphQLError | Nil`.
 # A type whose `find` answers a `Later` needs a hand-written `node` that maps it.
@@ -241,7 +251,9 @@ pub macro node_field(context, *types)
     nil
   end
   @[::GraphqlIyi::Dsl::Field(description: "Fetches objects by their global IDs, null where there is none.")]
-  def nodes(ctx : {{ context }}, ids : Array(::GraphqlIyi::Execution::ID)) : Array(::GraphqlIyi::Relay::Node | ::GraphqlIyi::Wire::GraphQLError | Nil)
+  def nodes(ctx : {{ context }}, ids : Array(::GraphqlIyi::Execution::ID)) : Array(::GraphqlIyi::Relay::Node | ::GraphqlIyi::Wire::GraphQLError | Nil) | ::GraphqlIyi::Wire::GraphQLError
+    refused = ::GraphqlIyi::Relay.refused_nodes(ids.size)
+    return refused if refused
     found = [] of ::GraphqlIyi::Relay::Node | ::GraphqlIyi::Wire::GraphQLError | Nil
     ids.each { |id| found << node(ctx, id); nil }
     found

@@ -5,6 +5,7 @@ import std/mutex::{Mutex}
 import std/json::{Any}
 import ast::*
 import language
+import shelf::{Shelf}
 import validation/rules
 import validation/types
 import validation/limits
@@ -41,18 +42,36 @@ def incremental?(selections : Array(Selection)) : Bool
   false
 end
 
+# What the prepared-document cache may hold: entries, bytes in all, and bytes for
+# one. A document over the last is parsed and validated every time it is sent.
+CACHED_DOCUMENTS =           1000
+CACHED_BYTES     = 67_108_864_i64
+CACHED_ENTRY     =  2_097_152_i64
+
 @[Share]
 pub class Engine(Q, M, S)
   getter schema : Schema
   getter limits : Limits
 
   def initialize(@query : Q, @mutation : M, @subscription : S, @schema : Schema, @added : Hash(String, AddedField), @limits : Limits)
-    @prepared = Mutex(Hash(String, Prepared)).new { {} of String => Prepared }
+    @prepared = Mutex(Shelf(Prepared)).new { Shelf(Prepared).new(CACHED_DOCUMENTS, CACHED_BYTES, CACHED_ENTRY) }
+  end
+
+  # Whether the document of this text is held prepared.
+  def cached?(source : String) : Bool
+    held = @prepared.get { |h| h.take(source) }
+    held.is_a?(Prepared)
+  end
+
+  # What the held documents are taken to weigh.
+  def cached_bytes : Int64
+    held = @prepared.get { |h| h.bytes }
+    held.is_a?(Int64) ? held : 0_i64
   end
 
   # Parsed and validated once per text.
   def prepare(source : String) : Prepared | GraphQLError
-    held = @prepared.get { |h| h[source]? }
+    held = @prepared.get { |h| h.take(source) }
     return held if held.is_a?(Prepared)
     document = Language.parse(source, @limits.max_tokens)
     return document.to_error if document.is_a?(Language::SyntaxError)
@@ -61,12 +80,21 @@ pub class Engine(Q, M, S)
 
   def remember(source : String, document : Document) : Prepared
     p = Prepared.new(document, Validation::Rules.check(@schema, document))
+    cost = weight(source)
     @prepared.lock do |h|
-      h.delete(h.keys[0]) if h.size >= 1000
-      h[source] = p
+      h.put(source, p, cost)
       nil
     end
     p
+  end
+
+  # A cached document's bytes: its text, and 128 bytes of tree for each token it
+  # may hold.
+  private def weight(source : String) : Int64
+    tokens = source.bytesize // 2
+    most = @limits.max_tokens
+    tokens = most if most > 0 && tokens > most
+    source.bytesize.to_i64 + tokens.to_i64 * 128_i64
   end
 
   # The request's variables coerced, or why the operation cannot run with them.

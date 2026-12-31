@@ -1,9 +1,9 @@
 module validation/limits
 
 import std/json::{Any}
-import ast::{Document, OperationDefinition, FragmentDefinition, Selection, Field, FragmentSpread, InlineFragment, Variable, IntValue}
+import ast::{Document, OperationDefinition, FragmentDefinition, Selection, Field, FragmentSpread, InlineFragment, Value, Variable, IntValue, ListValue}
 import wire::{GraphQLError, Location}
-import schema::{Schema}
+import schema::{Schema, FieldDef, InputValueDef}
 
 # What an operation may cost. 0 is no limit.
 #
@@ -19,7 +19,9 @@ pub struct Limits
   # standard introspection query of GraphiQL and code generators still runs.
   getter max_depth : Int32
   # The sum over the operation's fields of `complexity` (or 1) plus what is
-  # under the field, times its `first` or `last` argument when given.
+  # under the field, times its `first` or `last` argument or the length of a list
+  # of IDs it takes, the schema's defaults included. A field read on an
+  # interface costs what the dearest type implementing it would charge.
   getter max_complexity : Int32
   # Aliased fields, counted once for every place a fragment puts them.
   getter max_aliases : Int32
@@ -125,6 +127,7 @@ class Walk
     @summed = {} of String => Frame
     @open = {} of String => Bool
     @stack = [] of Frame
+    @implementors = {} of String => Array(String)
   end
 
   def run(operation : OperationDefinition) : Frame
@@ -188,8 +191,14 @@ class Walk
   end
 
   private def field(into : Frame, node : Field, depth : Int32, meta : Int32, fragments : Int32, cost : Int64, aliases : Int64) : Nil
-    found = @schema.field_on(into.type, node.name)
-    own = found ? found.complexity || 1 : 1
+    charged = price(@schema.field_on(into.type, node.name), node, cost)
+    implementors(into.type).each do |name|
+      if f = @schema.field_on(name, node.name)
+        theirs = price(f, node, cost)
+        charged = theirs if theirs > charged
+      end
+      nil
+    end
     if node.name == "__schema" || node.name == "__type"
       # Its own depth counts against the introspection limit alone.
       into.depth = 1 if into.depth < 1
@@ -199,7 +208,7 @@ class Walk
       into.meta = meta + 1 if meta > 0 && meta + 1 > into.meta
     end
     into.fragments = fragments if fragments > into.fragments
-    into.cost = add(into.cost, multiply(add(own < 0 ? 0_i64 : own.to_i64, cost), count(node)))
+    into.cost = add(into.cost, charged)
     into.aliases = add(into.aliases, add(aliases, node.alias_name ? 1_i64 : 0_i64))
     nil
   end
@@ -213,26 +222,69 @@ class Walk
     nil
   end
 
-  # How many times over a field's cost counts: the larger of `first` and `last`,
-  # and 1 when neither says more.
-  private def count(node : Field) : Int64
+  # The object types an interface can be, whose own definitions of a field are
+  # what run; none for any other type.
+  private def implementors(type : String) : Array(String)
+    if held = @implementors[type]?
+      return held
+    end
+    found = @schema.type?(type)
+    names = found && found.kind.interface? ? @schema.possible(type) : [] of String
+    @implementors[type] = names
+    names
+  end
+
+  # What a field costs under one definition of it, *cost* being what is under it.
+  private def price(found : FieldDef?, node : Field, cost : Int64) : Int64
+    own = found ? found.complexity || 1 : 1
+    multiply(add(own < 0 ? 0_i64 : own.to_i64, cost), found ? count(found, node) : 1_i64)
+  end
+
+  # How many times over a field's cost counts: the largest of `first`, `last` and
+  # the length of each list of IDs, and 1 when none says more.
+  private def count(found : FieldDef, node : Field) : Int64
     most = 1_i64
-    node.arguments.each do |a|
-      if a.name == "first" || a.name == "last"
-        v = a.value
-        n = 1_i64
-        case v
-        when IntValue
-          n = v.raw.to_i64? || (v.raw.starts_with?("-") ? 1_i64 : CEILING)
-        when Variable
-          if given = @variables[v.name]?
-            n = given.as_i64? || 1_i64
-          end
-        end
+    found.args.each do |d|
+      pages = d.name == "first" || d.name == "last"
+      if pages || (d.type.list? && d.type.name == "ID")
+        n = pages ? number(effective(node, d)) : length(effective(node, d))
         most = n > CEILING ? CEILING : n if n > most
       end
       nil
     end
     most
+  end
+
+  # What the resolver will get for an argument: what is written, a variable's
+  # value, or the schema's default when neither gives one.
+  private def effective(node : Field, d : InputValueDef) : Value | Any | Nil
+    written : Value? = nil
+    node.arguments.each do |a|
+      written = a.value if a.name == d.name
+      nil
+    end
+    if v = written
+      return v unless v.is_a?(Variable)
+      return @variables[v.name] if @variables.has_key?(v.name)
+    end
+    d.default
+  end
+
+  private def number(v : Value | Any | Nil) : Int64
+    case v
+    when IntValue then v.raw.to_i64? || (v.raw.starts_with?("-") ? 1_i64 : CEILING)
+    when Any      then v.as_i64? || 1_i64
+    else               1_i64
+    end
+  end
+
+  private def length(v : Value | Any | Nil) : Int64
+    case v
+    when ListValue then v.items.size.to_i64
+    when Any
+      items = v.as_a?
+      items ? items.size.to_i64 : 1_i64
+    else 1_i64
+    end
   end
 end
