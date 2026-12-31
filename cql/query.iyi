@@ -6,8 +6,8 @@ import std/text
 import wire::{GraphQLError}
 import dsl::{Access, Page}
 import relay::{Connection, Edge, PageInfo}
-import cql/tree::{Datum, Op, Where, Compare, All, Record, compare, all_of, any_of}
-import cql/model::{Table, OrderKey, Kind, input, json}
+import cql/tree::{Datum, Op, Where, Compare, All, AnyOf, Not, Raw, Record, compare, all_of, any_of, negate}
+import cql/model::{Table, OrderKey, Kind, input, json, filterable?}
 import cql/sql::{Dialect, Sql, Statement}
 import cql/memory::{holds, arrange}
 
@@ -37,12 +37,15 @@ pub class Plan
   end
 
   # Also *more*, a condition of the code's own: authorization does not apply to it.
+  # A `Compare` with no column, as `compare` builds it, takes the column of the
+  # stored field it names; a name that is no stored field is a bug and raises.
   def restrict(more : Where) : Plan
     held = @where
     parts = [] of Where
     held.is_a?(All) ? held.parts.each { |p| parts << p; nil } : parts << held
-    parts << more
-    Plan.new(@table, parts.size == 1 ? more : all_of(parts), @order, @access, @limit)
+    added = columned(more)
+    parts << added
+    Plan.new(@table, parts.size == 1 ? added : all_of(parts), @order, @access, @limit)
   end
 
   # *name* is one of *values*: what a batched relationship asks. Split *values*
@@ -73,14 +76,21 @@ pub class Plan
     s.statement
   end
 
-  # `select count(*)` of the rows, or one `(by, count)` per value of the column *by*.
-  def count(dialect : Dialect, by : String? = nil) : Statement | GraphQLError
-    grouped(dialect, "count(*)", nil, by)
+  # `select count(*)` of the rows, or one `(by, count)` per value of a group.
+  #
+  # *by* is a stored field, which the viewer must be allowed to read: groups show
+  # its values. *by_column* is a column that only code names, such as a
+  # relationship's foreign key, and is not checked. Give one of them.
+  def count(dialect : Dialect, by : String? = nil, by_column : String? = nil) : Statement | GraphQLError
+    column = group_column(by, by_column)
+    return column if column.is_a?(GraphQLError)
+    grouped(dialect, "count(*)", nil, column)
   end
 
-  # `sum`, `min` and the like of the stored field *name*, per value of the column
-  # *by* when given. A field the viewer may not read is `FORBIDDEN`.
-  def aggregate(dialect : Dialect, function : Aggregate, name : String, by : String? = nil) : Statement | GraphQLError
+  # `sum`, `min` and the like of the stored field *name*, per group when *by* or
+  # *by_column* is given, as for `count`. A field the viewer may not read is
+  # `FORBIDDEN`.
+  def aggregate(dialect : Dialect, function : Aggregate, name : String, by : String? = nil, by_column : String? = nil) : Statement | GraphQLError
     return GraphQLError.new("Not allowed to read " + name + ".", "FORBIDDEN") unless @access.allows?(name)
     c = @table.column?(name)
     fits = c && case function
@@ -98,7 +108,9 @@ pub class Plan
            when Aggregate::Min   then "min("
            else                       "max("
            end
-    grouped(dialect, word, c.column, by)
+    group = group_column(by, by_column)
+    return group if group.is_a?(GraphQLError)
+    grouped(dialect, word, c.column, group)
   end
 
   # The page `first`, `after`, `last` and `before` name, by keyset.
@@ -152,6 +164,36 @@ pub class Plan
       nil
     end
     kept
+  end
+
+  private def group_column(by : String?, by_column : String?) : String | GraphQLError | Nil
+    raise "cql: give `by` or `by_column`, not both" if by && by_column
+    return by_column unless by
+    return GraphQLError.new("Not allowed to read " + by + ".", "FORBIDDEN") unless @access.allows?(by)
+    c = @table.column?(by)
+    return GraphQLError.new("`" + by + "` cannot be grouped by.", "BAD_USER_INPUT") unless c && filterable?(c.kind)
+    c.column
+  end
+
+  private def columned(w : Where) : Where
+    case w
+    when All   then all_of(w.parts.map { |p| columned(p) })
+    when AnyOf then any_of(w.parts.map { |p| columned(p) })
+    when Not   then negate(columned(w.part))
+    when Raw
+      same = [w] of Where
+      same[0]
+    else
+      return compared(w, w.column) unless w.column.empty?
+      c = @table.column?(w.name)
+      raise "cql: `#{w.name}` is no stored field of #{@table.name}" unless c
+      compared(w, c.column)
+    end
+  end
+
+  private def compared(w : Compare, column : String) : Where
+    one = [Compare.new(w.name, w.op, w.values, column)] of Where
+    one[0]
   end
 
   private def grouped(dialect : Dialect, call : String, column : String?, by : String?) : Statement | GraphQLError
@@ -227,19 +269,22 @@ pub class Plan
   end
 end
 
-# The most a cursor may be, far above what one holds.
+# The most bytes a cursor may be: none longer is issued or read.
 MAX_CURSOR = 8192
 
 private def specs(keys : Array(OrderKey)) : Array(String)
   keys.map { |k| k.to_s }
 end
 
-# The cursor of *row* under *keys*.
-pub def cursor(keys : Array(OrderKey), row : Record) : String
+# The cursor of *row* under *keys*. A row whose ordered values do not fit in
+# `MAX_CURSOR` bytes has none, since `read_cursor` would refuse it.
+pub def cursor(keys : Array(OrderKey), row : Record) : String | GraphQLError
   body = {} of String => Any
   body["k"] = Any.new(specs(keys).map { |s| Any.new(s) })
   body["v"] = Any.new(keys.map { |k| json(row.gql_datum(k.name)) })
-  Base64.encode(Any.new(body).to_json)
+  text = Base64.encode(Any.new(body).to_json)
+  return text if text.bytesize <= MAX_CURSOR
+  GraphQLError.new("Cannot page this list: a value it is ordered by is too long for a cursor.", "BAD_USER_INPUT")
 end
 
 # A cursor's values. A cursor of another ordering, or not ours, is refused; the
@@ -303,22 +348,27 @@ pub class Paged
     @query.apply(items)
   end
 
-  # The connection of *rows*, which `query` answered in its order.
+  # The connection of *rows*, which `query` answered in its order: a
+  # `Connection(T)`, or the `GraphQLError` of a row no cursor can be issued for.
   #
   # Neither form writes its return type: on iyi 0.22.0, `: Connection(T)` on a
   # `forall T` method outside `relay` leaves `@edges` of a new `T` uninferred.
   def connection(rows : Array(T), total : Int32? = nil) forall T
-    edges, info = cut(rows)
+    made = cut(rows)
+    return made if made.is_a?(GraphQLError)
+    edges, info = made
     Connection(T).new(edges, info, total)
   end
 
   # The same, counting only when `totalCount` is selected.
   def connection(rows : Array(T), &total_count : -> Int32) forall T
-    edges, info = cut(rows)
+    made = cut(rows)
+    return made if made.is_a?(GraphQLError)
+    edges, info = made
     Connection(T).new(edges, info, &total_count)
   end
 
-  private def cut(rows : Array(T)) : {Array(Edge(T)), PageInfo} forall T
+  private def cut(rows : Array(T)) : {Array(Edge(T)), PageInfo} | GraphQLError forall T
     first = @page.first
     last = @page.last
     asked = @backward ? last : first
@@ -340,7 +390,13 @@ pub class Paged
       end
     end
     keys = @plan.order
-    edges = kept.map { |row| Edge(T).new(row, cursor(keys, row)) }
+    edges = [] of Edge(T)
+    kept.each do |row|
+      at = cursor(keys, row)
+      return at if at.is_a?(GraphQLError)
+      edges << Edge(T).new(row, at)
+      nil
+    end
     info = PageInfo.new(following, previous, edges.empty? ? nil : edges[0].cursor, edges.empty? ? nil : edges[edges.size - 1].cursor)
     {edges, info}
   end
