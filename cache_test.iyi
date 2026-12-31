@@ -58,9 +58,9 @@ class Query
 end
 
 # What `take` answers for one query, and that it leaves nothing behind.
-def header(source : String, incremental : Incremental = Incremental::Off) : String
+def header(source : String, incremental : Incremental = Incremental::Off, private_max_age : Bool = false) : String
   e = GraphqlIyi::Engine.build(query: Query.new)
-  layer = CacheHints(typeof(e)).new(e)
+  layer = CacheHints(typeof(e)).new(e, private_max_age: private_max_age)
   got = [] of String
   r = Request.new(source)
   r.incremental = incremental
@@ -80,13 +80,19 @@ test "the minimum maxAge wins" do
 end
 
 test "private wins, on a field or on a type" do
-  assert_eq header("{ now mine }"), "max-age=60, private"
-  assert_eq header("{ hit { ... on Secret { code } } }"), "max-age=120, private"
+  assert_eq header("{ now mine }"), "no-store"
+  assert_eq header("{ hit { ... on Secret { code } } }"), "no-store"
 end
 
 test "a type a union could be keeps the answer private even when not selected" do
-  assert_eq header("{ hit { ... on Book { title } } }"), "max-age=30, private"
-  assert_eq header("{ hit { __typename } }"), "max-age=120, private"
+  assert_eq header("{ hit { ... on Book { title } } }"), "no-store"
+  assert_eq header("{ hit { __typename } }"), "no-store"
+end
+
+test "a private answer is kept by the browser only when the layer is told to" do
+  assert_eq header("{ now mine }", private_max_age: true), "max-age=60, private"
+  assert_eq header("{ hit { __typename } }", private_max_age: true), "max-age=120, private"
+  assert_eq header("{ now }", private_max_age: true), "max-age=60, public"
 end
 
 test "a field with no hint leaves no policy" do
@@ -113,7 +119,7 @@ test "errors, refusals and several parts get no policy" do
   assert_eq header("{ now broken }"), "none"
   assert_eq header("{ nope }"), "none"
   assert_eq header("{ now ... @defer { mine } }", Incremental::V2), "none | none"
-  assert_eq header("{ now ... @defer { mine } }"), "max-age=60, private"
+  assert_eq header("{ now ... @defer { mine } }"), "no-store"
 end
 
 test "without the layer nothing is added, and take answers nil" do

@@ -51,14 +51,14 @@ end
 # first, so the server is the only check:
 #
 # - no `Origin`: served. Every browser sends one, so this is not a web page.
-# - an `Origin` with the request's own `Host`: served.
+# - the server's own origin (see `own_origin?`): served.
 # - a listed origin: served. Without `credentials` it is served as CORS would
 #   serve it, with no `Cookie` or `Authorization`.
 # - any other origin, under `*` without `credentials`: served the same way.
 # - any other origin: refused.
 pub def socket(request : ::Std::Http::Request, options : HTTPOptions) : ::Std::Http::Request?
   origin = request.header("Origin")
-  return request if origin.nil? || own_origin?(request, origin)
+  return request if origin.nil? || own_origin?(request, options, origin)
   return options.credentials ? request : anonymous(request) if listed?(options, origin)
   anyone?(options) ? anonymous(request) : nil
 end
@@ -72,14 +72,39 @@ def anyone?(options : HTTPOptions) : Bool
   !options.credentials && options.origins.includes?("*")
 end
 
-# Whether the page at *origin* is served by the host this request asks for. The
-# scheme is not compared: behind a proxy that ends TLS it is not known.
-def own_origin?(request : ::Std::Http::Request, origin : String) : Bool
-  parts = origin.split("://")
+# Whether *origin* is the server's own. With `public_origins`, it is one of them,
+# scheme and all. Without, it is the request's `Host` over `https`, or over `http`
+# only on a loopback host: std does not say whether a request came over TLS, and a
+# page fetched in the clear must not be taken for the one TLS serves. A server
+# reached in the clear by another name, or behind a proxy that rewrites `Host`,
+# declares `public_origins`.
+def own_origin?(request : ::Std::Http::Request, options : HTTPOptions, origin : String) : Bool
+  given = origin.downcase
+  unless options.public_origins.empty?
+    i = 0
+    while i < options.public_origins.size
+      return true if options.public_origins[i].downcase == given
+      i += 1
+    end
+    return false
+  end
+  parts = given.split("://")
   host = request.header("Host")
-  return false unless host && parts.size == 2
-  scheme = parts[0].downcase
-  (scheme == "http" || scheme == "https") && parts[1].downcase == host.downcase
+  return false unless host && parts.size == 2 && parts[1] == host.downcase
+  return true if parts[0] == "https"
+  parts[0] == "http" && !over_tls?(request) && loopback?(parts[1])
+end
+
+# What std shows of TLS: a client certificate or a resumed session. Neither is
+# there for most TLS requests, so their absence says nothing.
+def over_tls?(request : ::Std::Http::Request) : Bool
+  !request.peer_certificates.empty? || request.tls_resumed?
+end
+
+def loopback?(authority : String) : Bool
+  return true if authority == "[::1]" || authority.starts_with?("[::1]:")
+  name = authority.split(':')[0]
+  name == "localhost" || name == "127.0.0.1" || name.ends_with?(".localhost")
 end
 
 # The same upgrade without what a browser adds on its own.

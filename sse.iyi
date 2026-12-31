@@ -7,8 +7,12 @@ import std/json::{JSON, Any}
 import std/mutex::{Mutex}
 import std/random::{Random}
 import std/text
+import std/time::{Time}
+import std/list::{List}
 import std/uri::{URI, Params}
+import std/x509::{Certificate}
 import cache
+import http/body
 import wire::{Service, Sink, Request, Payload, Context, GraphQLError, Incremental, BlockSink}
 import encoding::{Encoder}
 import ws::{request_of, payload_of, contained, Incoming, Inbox}
@@ -18,12 +22,18 @@ import ast::{OperationDefinition}
 
 # graphql-sse, distinct connections: the request's own response is the event stream. `POST` a
 # JSON body, or `GET` a query. A comment goes out every *heartbeat_ms* (0: never), which is how a
-# reader that left a quiet subscription is found.
-pub def answer(service : Service, request : ::Std::Http::Request, heartbeat_ms : Int32 = 12000, &context : ::Std::Http::Request -> Context) : Response
-  distinct_answer(service, request, heartbeat_ms, context)
+# reader that left a quiet subscription is found. A body over *max_body* is 413; serve with
+# `stream_bodies: true` so that no more of it than that is ever read.
+pub def answer(service : Service, request : ::Std::Http::Request, heartbeat_ms : Int32 = 12000, max_body : Int32 = 1048576, &context : ::Std::Http::Request -> Context) : Response
+  distinct_answer(service, request, heartbeat_ms, max_body, context)
 end
 
-def distinct_answer(service : Service, request : ::Std::Http::Request, heartbeat_ms : Int32, context : Proc(::Std::Http::Request, Context)) : Response
+def distinct_answer(service : Service, request : ::Std::Http::Request, heartbeat_ms : Int32, max_body : Int32, context : Proc(::Std::Http::Request, Context)) : Response
+  if request.method == "POST" && json_body?(request)
+    got = ::GraphqlIyi::Http::Body.read(request, max_body)
+    return refused(got.status, got.reason) unless got.is_a?(::GraphqlIyi::Http::Body::Body)
+    request = got.request
+  end
   r = incoming(request)
   return r if r.is_a?(Response)
   r.context = context.call(request)
@@ -137,8 +147,13 @@ def incoming(request : ::Std::Http::Request) : Request | Response
   end
 end
 
+# The URL's parameters. `Request#form` would read a form body to add its fields.
+def url_params(request : ::Std::Http::Request) : Params
+  Params.parse(request.query || "")
+end
+
 def from_query(request : ::Std::Http::Request) : Request | Response
-  h = query_object(request.form)
+  h = query_object(url_params(request))
   return h if h.is_a?(Response)
   r = request_of(h)
   return refused(422, r.text) if r.is_a?(GraphQLError)
@@ -259,7 +274,8 @@ end
 # --- single connection ---------------------------------------------------------------------------
 
 # What a request asks of the task that holds a reserved stream. Every request may arrive on
-# another worker, so this crosses threads and holds only text.
+# another worker, so this crosses threads and holds only what nothing writes: text, and the
+# DER of the certificates the server verified on that request's connection.
 struct Job
   getter id : String
   getter seq : Int32
@@ -270,13 +286,55 @@ struct Job
   getter headers : String
   getter body : String
   getter remote : String?
+  getter peer : List(List(UInt8))
+  getter resumed : Bool
 
-  def initialize(@id : String, @seq : Int32, @cancels : Bool, @method : String, @path : String, @query : String?, @headers : String, @body : String, @remote : String?)
+  def initialize(@id : String, @seq : Int32, @cancels : Bool, @method : String, @path : String, @query : String?, @headers : String, @body : String, @remote : String?, @peer : List(List(UInt8)) = List(List(UInt8)).new([] of List(UInt8)), @resumed : Bool = false)
   end
 
   def numbered(seq : Int32) : Job
-    Job.new(@id, seq, @cancels, @method, @path, @query, @headers, @body, @remote)
+    Job.new(@id, seq, @cancels, @method, @path, @query, @headers, @body, @remote, @peer, @resumed)
   end
+
+  # The bytes it holds while it waits and runs.
+  def cost : Int64
+    query = @query
+    total = @body.bytesize.to_i64 + @headers.bytesize.to_i64 + @path.bytesize.to_i64 + (query ? query.bytesize.to_i64 : 0_i64)
+    @peer.each do |der|
+      total += der.size
+      nil
+    end
+    total
+  end
+
+  # The request the operation's context is made from: the one that asked for it.
+  def request : ::Std::Http::Request
+    made = ::Std::Http::Request.new(@method, @path, @query, headers_of(@headers), @body, remote_address: @remote)
+    made.peer_certificates = certificates
+    made.tls_resumed = @resumed
+    made
+  end
+
+  # The verified chain again. The server checked these bytes; reading them says the same.
+  private def certificates : Array(Certificate)
+    chain = [] of Certificate
+    @peer.each do |der|
+      bytes = [] of UInt8
+      der.each do |b|
+        bytes << b
+        nil
+      end
+      read = Certificate.parse(bytes)
+      chain << read if read.is_a?(Certificate)
+      nil
+    end
+    chain
+  end
+end
+
+# The DER of *chain*, as a `Job` may carry it.
+def der_of(chain : Array(Certificate)) : List(List(UInt8))
+  List(List(UInt8)).new(chain.map { |c| List(UInt8).new(c.raw) })
 end
 
 # A reserved stream, only ever touched inside the registry's lock.
@@ -288,6 +346,9 @@ class Reservation
   property seq : Int32
   # The operations accepted whose tasks have not ended, the stopped ones among them.
   property running : Int32
+  # What those operations' requests hold.
+  property bytes : Int64
+  getter born : Time::Span
 
   def initialize
     @jobs = Channel(Job).new(256)
@@ -295,43 +356,110 @@ class Reservation
     @open = false
     @seq = 0
     @running = 0
+    @bytes = 0_i64
+    @born = Time.monotonic
   end
 end
 
-# Drops the oldest reservation nobody has opened; false when every one is in use.
-def evict(held : Hash(String, Reservation)) : Bool
-  idle = held.keys.find { |k| !held[k].open }
-  return false if idle.nil?
-  if gone = held[idle]?
-    held.delete(idle)
-    gone.jobs.close
+# A server's reservations, only ever touched inside its lock. One nobody opens within
+# `lifetime_ms` is gone, with what waited in it.
+class Registry
+  getter held : Hash(String, Reservation)
+  # What every reservation's operations hold together.
+  property queued : Int64
+
+  def initialize(@lifetime_ms : Int32)
+    @held = {} of String => Reservation
+    @queued = 0_i64
+    @swept = Time.monotonic
   end
-  true
-end
 
-def accept_job(held : Hash(String, Reservation), token : String, job : Job, most : Int32) : Int32
-  r = held[token]?
-  return 404 unless r
-  return 409 if r.ops.has_key?(job.id)
-  # A stopped operation may go on for a while, so its task is counted apart: a
-  # caller that posts and deletes without end is held here too.
-  return 429 unless r.ops.size < most && r.running < most * 2 && r.jobs.send_ready?
-  r.running += 1
-  r.seq += 1
-  r.ops[job.id] = r.seq
-  r.jobs.send(job.numbered(r.seq))
-  202
-end
+  def find(token : String) : Reservation?
+    r = @held[token]?
+    return r unless r && stale?(r, Time.monotonic)
+    drop(token)
+    nil
+  end
 
-def revoke_job(held : Hash(String, Reservation), token : String, id : String) : Int32
-  r = held[token]?
-  return 404 unless r
-  seq = r.ops[id]?
-  return 404 unless seq
-  return 429 unless r.jobs.send_ready?
-  r.ops.delete(id)
-  r.jobs.send(Job.new(id, seq, true, "", "", nil, "", "", nil))
-  200
+  def drop(token : String) : Nil
+    if gone = @held[token]?
+      @held.delete(token)
+      @queued -= gone.bytes
+      gone.jobs.close
+    end
+    nil
+  end
+
+  # Drops every reservation that waited too long. At most once a second, or once a
+  # lifetime when that is shorter: it looks at all of them.
+  def sweep : Nil
+    now = Time.monotonic
+    return if (now - @swept).total_milliseconds < (@lifetime_ms < 1000 ? @lifetime_ms : 1000)
+    @swept = now
+    old = [] of String
+    @held.each do |token, r|
+      old << token if stale?(r, now)
+      nil
+    end
+    old.each do |token|
+      drop(token)
+      nil
+    end
+    nil
+  end
+
+  private def stale?(r : Reservation, now : Time::Span) : Bool
+    !r.open && (now - r.born).total_milliseconds > @lifetime_ms
+  end
+
+  # Drops the oldest reservation nobody has opened; false when every one is in use.
+  def evict : Bool
+    idle = @held.keys.find { |k| !@held[k].open }
+    return false if idle.nil?
+    drop(idle)
+    true
+  end
+
+  # 202, or why not: 404, 409, 429 for what the stream already holds, 503 for what the
+  # server does.
+  def accept(token : String, job : Job, most : Int32, stream_bytes : Int32, all_bytes : Int32) : Int32
+    r = find(token)
+    return 404 unless r
+    return 409 if r.ops.has_key?(job.id)
+    # A stopped operation may go on for a while, so its task is counted apart: a
+    # caller that posts and deletes without end is held here too.
+    cost = job.cost
+    return 429 unless r.ops.size < most && r.running < most * 2 && r.bytes + cost <= stream_bytes && r.jobs.send_ready?
+    return 503 unless @queued + cost <= all_bytes
+    r.running += 1
+    r.bytes += cost
+    @queued += cost
+    r.seq += 1
+    r.ops[job.id] = r.seq
+    r.jobs.send(job.numbered(r.seq))
+    202
+  end
+
+  def revoke(token : String, id : String) : Int32
+    r = find(token)
+    return 404 unless r
+    seq = r.ops[id]?
+    return 404 unless seq
+    return 429 unless r.jobs.send_ready?
+    r.ops.delete(id)
+    r.jobs.send(Job.new(id, seq, true, "", "", nil, "", "", nil))
+    200
+  end
+
+  # An operation's task is over: what it held is free.
+  def ended(token : String, cost : Int64) : Nil
+    if r = @held[token]?
+      r.running -= 1
+      r.bytes -= cost
+      @queued -= cost
+    end
+    nil
+  end
 end
 
 def headers_text(headers : Hash(String, String)) : String
@@ -359,20 +487,28 @@ end
 # graphql-sse, single connection: the reservations a server holds. Share; one per process.
 # `PUT` reserves a stream, `GET` opens it, `POST` runs an operation whose results go to it, and
 # `DELETE ?operationId=` stops one. A request with no token is served as `answer` serves it.
-# At *capacity* the oldest reservation nobody opened makes room. A stream holds
-# at most *max_operations* operations at once; one more is refused with 429.
+# At *capacity* the oldest reservation nobody opened makes room, and one nobody opens
+# within *reservation_ms* is dropped with what was posted to it. A stream holds
+# at most *max_operations* operations at once; one more is refused with 429. A
+# request's body is at most *max_body* bytes (413); the requests of one stream's
+# operations together at most *max_stream* (429), and of every stream's *max_queued*
+# (503), until each operation ends.
 pub class Streams
-  def initialize(@capacity : Int32 = 10000, @heartbeat_ms : Int32 = 12000, @max_operations : Int32 = 100)
-    @held = Mutex(Hash(String, Reservation)).new { {} of String => Reservation }
+  def initialize(@capacity : Int32 = 10000, @heartbeat_ms : Int32 = 12000, @max_operations : Int32 = 100, @max_body : Int32 = 1048576, @max_stream : Int32 = 4194304, @max_queued : Int32 = 67108864, reservation_ms : Int32 = 60000)
+    @held = Mutex(Registry).new { Registry.new(reservation_ms) }
   end
 
   # Answers one request of the protocol; the block makes each operation's context from the
   # request that asked for it.
   def answer(service : Service, request : ::Std::Http::Request, &context : ::Std::Http::Request -> Context) : Response
-    token = request.header("X-GraphQL-Event-Stream-Token") || request.form["token"]?
+    token = request.header("X-GraphQL-Event-Stream-Token") || url_params(request)["token"]?
+    @held.lock do |reg|
+      reg.sweep
+      nil
+    end
     return reserve if request.method == "PUT"
     if token.nil?
-      return distinct_answer(service, request, @heartbeat_ms, context) if request.method == "GET" || request.method == "POST"
+      return distinct_answer(service, request, @heartbeat_ms, @max_body, context) if request.method == "GET" || request.method == "POST"
       return refused(400, "The stream token is missing.")
     end
     case request.method
@@ -385,16 +521,16 @@ pub class Streams
   end
 
   private def operation?(request : ::Std::Http::Request) : Bool
-    form = request.form
+    form = url_params(request)
     ["query", "documentId", "doc_id", "id", "extensions"].any? { |k| !form[k]?.nil? }
   end
 
   private def reserve : Response
     token = Random::Secure.hex(16)
     capacity = @capacity
-    made = @held.get do |h|
-      room = h.size < capacity || evict(h)
-      h[token] = Reservation.new if room
+    made = @held.get do |reg|
+      room = reg.held.size < capacity || reg.evict
+      reg.held[token] = Reservation.new if room
       room
     end
     return refused(503, "Too many event streams are reserved.") unless made == true
@@ -402,7 +538,7 @@ pub class Streams
   end
 
   private def connect(service : Service, request : ::Std::Http::Request, token : String, context : Proc(::Std::Http::Request, Context)) : Response
-    status = @held.get { |h| (r = h[token]?) ? (r.open ? 409 : 200) : 404 }
+    status = @held.get { |reg| (r = reg.find(token)) ? (r.open ? 409 : 200) : 404 }
     return refused(404, "Stream not found.") if status == 404
     return refused(409, "The stream is already open.") unless status == 200
     legacy = wanted(request.header("Accept")).legacy?
@@ -416,8 +552,8 @@ pub class Streams
   # The task that writes the stream runs its operations too: a `Request` and its context belong
   # to one thread.
   private def serve(service : Service, token : String, events : Events, context : Proc(::Std::Http::Request, Context)) : Nil
-    jobs = @held.get do |h|
-      r = h[token]?
+    jobs = @held.get do |reg|
+      r = reg.find(token)
       if r && !r.open
         r.open = true
         r.jobs
@@ -466,22 +602,24 @@ pub class Streams
   # A def of its own: a local captured inside a loop body is one variable for every turn of it.
   private def begin_job(g : IyiGroup, service : Service, token : String, jobs : Channel(Job), events : Events, context : Proc(::Std::Http::Request, Context), live : Hash(String, Operation), job : Job) : Nil
     h = json_object(job.body)
-    return unless h
+    return ended(token, job.cost) unless h
     request = request_of(h)
-    return if request.is_a?(GraphQLError)
+    return ended(token, job.cost) if request.is_a?(GraphQLError)
+    # What a `GET` asked for may only be a query, when it runs as when it was accepted.
+    request.read_only = job.method == "GET"
     op = Operation.new(job.seq, request)
     live[job.id] = op
     g.spawn(unit: :same) do
       ran = contained { perform(service, jobs, events, context, job, op) }
       finish(token, jobs, events, live, job.id, op, ran)
-      ended(token)
+      ended(token, job.cost)
     end
     nil
   end
 
   private def perform(service : Service, jobs : Channel(Job), events : Events, context : Proc(::Std::Http::Request, Context), job : Job, op : Operation) : Nil
     return unless op.live
-    http = ::Std::Http::Request.new(job.method, job.path, job.query, headers_of(job.headers), job.body, remote_address: job.remote)
+    http = job.request
     request = op.request
     request.context = context.call(http)
     # The stream's reader or the operation's sender may ask for Legacy.
@@ -519,13 +657,19 @@ pub class Streams
   # validate, bad variables, a mutation by `GET`) is refused here, not on the stream.
   private def submit(service : Service, request : ::Std::Http::Request, token : String) : Response
     get = request.method == "GET"
+    text = ""
     if get
-      made = query_object(request.form)
+      made = query_object(url_params(request))
       return made if made.is_a?(Response)
       h = made
+      text = Any.new(h).to_json
+      return refused(413, "The request is over #{@max_body} bytes.") if text.bytesize > @max_body
     else
       return refused(415, "The content type must be application/json.") unless json_body?(request)
-      parsed = body_object(request.body)
+      got = ::GraphqlIyi::Http::Body.read(request, @max_body)
+      return refused(got.status, got.reason) unless got.is_a?(::GraphqlIyi::Http::Body::Body)
+      text = got.text
+      parsed = body_object(text)
       return parsed if parsed.is_a?(Response)
       h = parsed
     end
@@ -537,22 +681,29 @@ pub class Streams
     checked.read_only = get
     problems = service.refusals(checked)
     return turned_away(::GraphqlIyi::Http::Status.refused(problems, false), problems) unless problems.empty?
-    body = get ? Any.new(h).to_json : request.body
-    job = Job.new(id, 0, false, request.method, request.path, request.query, headers_text(request.headers), body, request.remote_address)
+    # `refusals` is a service's to leave empty; a `GET` runs a query or nothing.
+    if get
+      service.shape(checked)
+      return refused(405, "Only queries may run over GET.", "METHOD_NOT_ALLOWED", {"Allow" => "POST"}) unless query?(checked)
+    end
+    job = Job.new(id, 0, false, request.method, request.path, request.query, headers_text(request.headers), text, request.remote_address, der_of(request.peer_certificates), request.tls_resumed?)
     most = @max_operations
-    status = @held.get { |held| accept_job(held, token, job, most) }
+    stream_bytes = @max_stream
+    all_bytes = @max_queued
+    status = @held.get { |reg| reg.accept(token, job, most, stream_bytes, all_bytes) }
     case status
     when 202 then Response.new(202, "")
     when 404 then refused(404, "Stream not found.")
     when 409 then refused(409, "Operation with ID already exists.")
+    when 503 then refused(503, "Too much is queued on this server.")
     else          refused(429, "The stream has too many operations.")
     end
   end
 
   private def revoke(request : ::Std::Http::Request, token : String) : Response
-    id = request.form["operationId"]?
+    id = url_params(request)["operationId"]?
     return refused(400, "Operation ID is missing.") unless id
-    status = @held.get { |held| revoke_job(held, token, id) }
+    status = @held.get { |reg| reg.revoke(token, id) }
     case status
     when 200 then Response.new(200, "")
     when 404 then refused(404, "Stream or operation not found.")
@@ -561,19 +712,17 @@ pub class Streams
   end
 
   # An operation's task is over, stopped or not.
-  private def ended(token : String) : Nil
-    @held.lock do |h|
-      if r = h[token]?
-        r.running -= 1
-      end
+  private def ended(token : String, cost : Int64) : Nil
+    @held.lock do |reg|
+      reg.ended(token, cost)
       nil
     end
     nil
   end
 
   private def forget(token : String, id : String, seq : Int32) : Nil
-    @held.lock do |h|
-      if (r = h[token]?) && r.ops[id]? == seq
+    @held.lock do |reg|
+      if (r = reg.held[token]?) && r.ops[id]? == seq
         r.ops.delete(id)
       end
       nil
@@ -584,11 +733,8 @@ pub class Streams
   private def release(token : String) : Nil
     # Asked again when a cancelled task is refused the lock, or the reservation would stay.
     while true
-      done = @held.lock do |h|
-        if r = h[token]?
-          h.delete(token)
-          r.jobs.close
-        end
+      done = @held.lock do |reg|
+        reg.drop(token)
         nil
       end
       break if done.nil?
@@ -599,24 +745,68 @@ end
 
 # --- the client ----------------------------------------------------------------------------------
 
+# The longest event a client holds while it waits for the blank line that ends it.
+MAX_EVENT = 16777216
+
+# How much of the event being received an `EventParser` holds, which has no limit of its own:
+# its lines so far, comments left out once they end. A blank line ends it.
+class Pending
+  def initialize(@limit : Int32)
+    # The bytes of the event's ended lines, and of the line being received.
+    @size = 0
+    @line = 0
+    @comment = false
+    @after_cr = false
+  end
+
+  # False once the event is past the limit, and the parser is not to be fed *piece*.
+  def take(piece : String) : Bool
+    i = 0
+    while i < piece.bytesize
+      c = piece.byte_at(i)
+      i += 1
+      # The LF of a CRLF ended nothing new.
+      crlf = c == 10_u8 && @after_cr
+      @after_cr = c == 13_u8
+      next if crlf
+      if c == 10_u8 || c == 13_u8
+        if @line == 0
+          @size = 0
+        elsif !@comment
+          @size += @line
+        end
+        @line = 0
+      else
+        @comment = c == 58_u8 if @line == 0
+        @line += 1
+        return false if @line > @limit - @size
+      end
+    end
+    true
+  end
+end
+
 # A graphql-sse server in single connection mode as a Service: one reserved event stream carries
 # every operation. Its reader lives in *group*, so the connection ends with it: call `close`
 # before that group's block ends, or cancel the group.
 pub class SSEStreamTransport
   # Reserves a stream at *url* and opens it; *headers* go with every request. A reader never
   # waits for a slow operation: one with *max_unread* payloads not yet read is stopped and ends
-  # with a `NETWORK_ERROR`.
-  def self.connect(group : IyiGroup, url : String, headers : Hash(String, String) = {} of String => String, max_unread : Int32 = 1000) : SSEStreamTransport | GraphQLError
+  # with a `NETWORK_ERROR`. An event over *max_event* bytes closes the stream, and every
+  # operation ends with a `BAD_RESPONSE`.
+  def self.connect(group : IyiGroup, url : String, headers : Hash(String, String) = {} of String => String, max_unread : Int32 = 1000, max_event : Int32 = MAX_EVENT) : SSEStreamTransport | GraphQLError
     got = HTTP.open("PUT", url, headers.dup, "") do |response|
-      body = response.body_io.read_all
+      body = response.body_io.read_all(4096_i64)
       response.status == 201 && body.is_a?(String) ? body.strip : GraphQLError.new("HTTP #{response.status}: no event stream was reserved.", "BAD_RESPONSE")
     end
     return got if got.is_a?(GraphQLError)
     return GraphQLError.new(got.message, "NETWORK_ERROR") unless got.is_a?(String)
-    new(url, headers, got, max_unread).open(group)
+    new(url, headers, got, max_unread, max_event).open(group)
   end
 
-  private def initialize(@url : String, @headers : Hash(String, String), @token : String, @max_unread : Int32)
+  private def initialize(@url : String, @headers : Hash(String, String), @token : String, @max_unread : Int32, @max_event : Int32)
+    # Why the stream was given up, when this end did.
+    @failure = nil.as(GraphQLError?)
     @inboxes = {} of String => Inbox
     @last_id = 0
     @closed = false
@@ -664,9 +854,14 @@ pub class SSEStreamTransport
   private def dispatch(response : Response) : Nil
     reader = response.body_io
     parser = EventParser.new
+    pending = Pending.new(@max_event)
     while !@closed
       piece = reader.read(65536)
       break unless piece.is_a?(String) && piece.bytesize > 0
+      unless pending.take(piece)
+        @failure = GraphQLError.new("An event is over #{@max_event} bytes.", "BAD_RESPONSE")
+        break
+      end
       parser.feed(piece) do |event|
         handle(event.event, event.data)
         nil
@@ -703,8 +898,9 @@ pub class SSEStreamTransport
     @closed = true
     open_boxes = @inboxes.values
     @inboxes = {} of String => Inbox
+    why = @failure || GraphQLError.new("The event stream ended.", "NETWORK_ERROR")
     open_boxes.each do |box|
-      box.add(Payload.new(errors: [GraphQLError.new("The event stream ended.", "NETWORK_ERROR")]))
+      box.add(Payload.new(errors: [why]))
       box.finish
       nil
     end
@@ -762,7 +958,7 @@ pub class SSEStreamTransport
     accept = request.incremental.legacy? ? "application/json; deferSpec=20220824" : "application/json"
     got = HTTP.open("POST", @url, authorized({"Content-Type" => "application/json", "Accept" => accept}), Any.new(body).to_json) do |response|
       next nil.as(GraphQLError?) if response.status == 202
-      whole = response.body_io.read_all
+      whole = response.body_io.read_all(@max_event.to_i64)
       parsed = whole.is_a?(String) ? JSON.parse?(whole) : nil
       payload = parsed ? Payload.from_any(parsed) : nil
       first = payload && !payload.errors.empty? ? payload.errors[0] : nil
@@ -814,9 +1010,10 @@ impl Service for SSEStreamTransport
 end
 
 # A graphql-sse server as a Service, one connection per operation (distinct connections).
-# `request.cancel` and a sink that says false close it, which is how the server learns.
+# `request.cancel` and a sink that says false close it, which is how the server learns. An
+# event over *max_event* bytes ends the operation with a `BAD_RESPONSE`.
 pub class SSETransport
-  def initialize(@url : String, @headers : Hash(String, String) = {} of String => String)
+  def initialize(@url : String, @headers : Hash(String, String) = {} of String => String, @max_event : Int32 = MAX_EVENT)
   end
 end
 
@@ -849,7 +1046,7 @@ impl Service for SSETransport
     content_type = response.header("Content-Type")
     reader = response.body_io
     unless response.status == 200 && content_type && content_type.includes?("text/event-stream")
-      whole = reader.read_all
+      whole = reader.read_all(@max_event.to_i64)
       parsed = whole.is_a?(String) ? JSON.parse?(whole) : nil
       payload = parsed ? Payload.from_any(parsed) : nil
       return GraphQLError.new("HTTP #{response.status}: not a GraphQL event stream.", "BAD_RESPONSE") unless payload
@@ -857,6 +1054,7 @@ impl Service for SSETransport
       return nil
     end
     parser = EventParser.new
+    pending = Pending.new(@max_event)
     answers = Incoming.new
     over = false
     unreadable = false
@@ -865,6 +1063,7 @@ impl Service for SSETransport
       piece = reader.read(65536)
       return GraphQLError.new(piece.message, "NETWORK_ERROR") unless piece.is_a?(String)
       return GraphQLError.new("The stream ended before it completed.", "NETWORK_ERROR") if piece.bytesize == 0
+      return GraphQLError.new("An event is over #{@max_event} bytes.", "BAD_RESPONSE") unless pending.take(piece)
       parser.feed(piece) do |event|
         if !over && event.event == "complete"
           over = true
@@ -880,6 +1079,8 @@ impl Service for SSETransport
       end
       # `complete` needs no `data:` line, and an event with none reaches no parser's caller.
       tail = piece.bytesize >= 24 ? piece : tail + piece
+      # Short pieces, heartbeats say, would otherwise be kept for as long as the stream is open.
+      tail = tail[tail.bytesize - 24, 24] if piece.bytesize < 24 && tail.bytesize > 24
       over = true if bare_complete?(tail)
     end
     unreadable ? GraphQLError.new("An event was not JSON.", "BAD_RESPONSE") : nil

@@ -18,8 +18,11 @@ pub struct Policy
   def initialize(@max_age : Int32, @personal : Bool = false)
   end
 
-  # The `Cache-Control` value.
-  def header : String
+  # The `Cache-Control` value. A personal answer is `no-store`: `private` alone
+  # lets one browser answer the next person signed in to it with the last one's
+  # data. With *private_max_age* it may be kept by the viewer's browser.
+  def header(private_max_age : Bool = false) : String
+    return "no-store" if @personal && !private_max_age
     "max-age=#{@max_age}, #{@personal ? "private" : "public"}"
   end
 end
@@ -171,11 +174,15 @@ end
 # Puts a query's policy on its answer, for `take`. It reads the schema and the
 # parsed document, so it wraps the engine itself; other layers go outside it:
 # `PersistedQueries(...).new(CacheHints(typeof(engine)).new(engine))`.
-# Answers with errors, and answers in several parts, get no policy.
+# Answers with errors, and answers in several parts, get no policy. A `PRIVATE`
+# answer is `no-store` unless *private_max_age*: set it only when the context is
+# made from `Authorization` or `Cookie` alone, which the response then varies on,
+# or from nothing that changes under one browser.
 pub class CacheHints(S)
   getter inner : S
+  getter private_max_age : Bool
 
-  def initialize(@inner : S)
+  def initialize(@inner : S, @private_max_age : Bool = false)
   end
 
   # The policy of *request*'s operation, nil when there is none.
@@ -203,7 +210,7 @@ impl Sink for HintSink(S) forall S
     payload.extensions.delete(extension_key)
     if payload.has_next.nil? && payload.has_data && payload.errors.empty?
       if p = @layer.policy_of(@request)
-        payload.extensions[extension_key] = Any.new(p.header)
+        payload.extensions[extension_key] = Any.new(p.header(@layer.private_max_age))
       end
     end
     @sink.push(payload)

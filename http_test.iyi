@@ -748,11 +748,58 @@ end
 test "a cache policy becomes Cache-Control and never reaches the body" do
   e = build(Channel(Int32).new(1))
   serving(CacheHints(typeof(e)).new(e), Channel(String).new(8)) do |url|
+    # `price` is PRIVATE: the browser may not answer the next viewer with it.
     a = post(url, query("{ price }"))
-    assert_eq "max-age=60, private", a.cache
+    assert_eq "no-store", a.cache
+    assert_eq "Accept", a.vary
     assert_eq %({"data":{"price":7}}), a.body
     b = post(url, query("{ hello }"))
     assert b.cache.nil?
+  end
+  serving(CacheHints(typeof(e)).new(e, private_max_age: true), Channel(String).new(8)) do |url|
+    a = post(url, query("{ price }"))
+    assert_eq "max-age=60, private", a.cache
+    assert_eq "Accept, Authorization, Cookie", a.vary
+  end
+end
+
+# ---- the size of a body ----------------------------------------------------
+
+# A server that leaves bodies on the connection, so that `max_body` bounds what is read.
+def streaming(options : HTTPOptions, &use : Int32 -> Nil) : Nil
+  engine = build(Channel(Int32).new(1))
+  socket = IyiSocket.listen("127.0.0.1", 0)
+  port = socket.local_port
+  group do |g|
+    g.spawn do
+      Server.serve(socket, stream_bodies: true) do |request|
+        GraphqlIyi::Http.answer(engine, request, options) do |r|
+          # The context block still reads the body the answer was made from.
+          r.body.includes?("hello") ? NoContext.new : Response.new(401, "saw \"#{r.body}\"")
+        end
+      end
+    end
+    use.call(port)
+    g.cancel_children
+  end
+  nil
+end
+
+test "a body over max_body is refused while it is read, not after it has all arrived" do
+  streaming(HTTPOptions.new(max_body: 100)) do |port|
+    a = post("http://127.0.0.1:#{port}/graphql", query("{ hello }"))
+    assert_eq %(200 {"data":{"hello":"hello, world"}}), "#{a.status} #{a.body}"
+    client = IyiSocket.connect("127.0.0.1", port)
+    assert client.is_a?(IyiSocket)
+    if client.is_a?(IyiSocket)
+      client.read_timeout_ms = 3000
+      # A chunked body that has not ended, 200 bytes of it sent.
+      client.write("POST /graphql HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\nc8\r\n" + "x" * 200 + "\r\n")
+      got = client.read
+      assert got.is_a?(String)
+      assert got.to_s.starts_with?("HTTP/1.1 413 ")
+      client.close
+    end
   end
 end
 

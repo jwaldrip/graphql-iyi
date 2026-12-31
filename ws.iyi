@@ -21,7 +21,8 @@ pub struct WSOptions
   # A socket has no Accept header, so the server says which incremental shape `next` carries.
   getter incremental : Incremental
   # Whose pages may open a socket: give it the options `Http.answer` has. Only
-  # `origins` and `credentials` are read. By default, this server's own pages.
+  # `origins`, `credentials` and `public_origins` are read. By default, this
+  # server's own pages over `https`, or over `http` on a loopback host.
   getter cors : HTTPOptions
   # How many operations one socket may run at once; one more is answered with an `error`.
   getter max_operations : Int32

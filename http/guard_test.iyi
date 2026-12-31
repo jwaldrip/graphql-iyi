@@ -165,6 +165,33 @@ def upgrade(headers : Hash(String, String)) : ::Std::Http::Request
   ::Std::Http::Request.new("GET", "/ws", nil, headers, "")
 end
 
+def admitted(host : String, origin : String, options : HTTPOptions, tls : Bool = false) : Bool
+  request = upgrade({"Host" => host, "Origin" => origin})
+  request.tls_resumed = tls
+  !GraphqlIyi::Http::Guard.socket(request, options).nil?
+end
+
+test "the own origin has a scheme: https, loopback in the clear, or the declared public origins" do
+  none = HTTPOptions.new
+  assert admitted("api.example", "https://api.example", none)
+  assert !admitted("api.example", "http://api.example", none)
+  ["localhost:4000", "127.0.0.1", "[::1]:4000", "app.localhost"].each do |host|
+    assert admitted(host, "http://" + host, none)
+    # A request known to have come over TLS takes no page fetched in the clear.
+    assert !admitted(host, "http://" + host, none, tls: true)
+    assert admitted(host, "https://" + host, none, tls: true)
+    nil
+  end
+  assert !admitted("localhost.evil.example", "http://localhost.evil.example", none)
+  # A proxy that ends TLS and rewrites Host: only what is declared is the server's own.
+  declared = HTTPOptions.new(public_origins: ["https://public.example"])
+  assert admitted("internal:8080", "https://public.example", declared)
+  assert admitted("internal:8080", "https://PUBLIC.example", declared)
+  assert !admitted("internal:8080", "http://public.example", declared)
+  assert !admitted("internal:8080", "https://internal:8080", declared)
+  assert !admitted("localhost:8080", "http://localhost:8080", declared)
+end
+
 # What the context block of an upgrade would see of the cookie, or that it is refused.
 def seen(headers : Hash(String, String), options : HTTPOptions) : String
   got = GraphqlIyi::Http::Guard.socket(upgrade(headers), options)
@@ -186,7 +213,9 @@ test "a WebSocket is admitted by Origin, and keeps its cookies only where CORS w
   # No Origin is not a web page; the server's own pages are its own.
   assert_eq whole, seen(socket_headers(nil), none)
   assert_eq whole, seen(socket_headers("https://api.example:4000"), none)
-  assert_eq whole, seen(socket_headers("http://API.example:4000"), none)
+  assert_eq whole, seen(socket_headers("https://API.example:4000"), none)
+  # A page fetched in the clear is another origin than the one TLS serves.
+  assert_eq "refused", seen(socket_headers("http://api.example:4000"), none)
   assert_eq "refused", seen(socket_headers("https://api.example"), none)
   assert_eq "refused", seen(socket_headers(EVIL), none)
   assert_eq "refused", seen(socket_headers("null"), none)
