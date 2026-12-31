@@ -350,10 +350,7 @@ pub class Paged
 
   # The connection of *rows*, which `query` answered in its order: a
   # `Connection(T)`, or the `GraphQLError` of a row no cursor can be issued for.
-  #
-  # Neither form writes its return type: on iyi 0.22.0, `: Connection(T)` on a
-  # `forall T` method outside `relay` leaves `@edges` of a new `T` uninferred.
-  def connection(rows : Array(T), total : Int32? = nil) forall T
+  def connection(rows : Array(T), total : Int32? = nil) : Connection(T) | GraphQLError forall T
     made = cut(rows)
     return made if made.is_a?(GraphQLError)
     edges, info = made
@@ -361,7 +358,7 @@ pub class Paged
   end
 
   # The same, counting only when `totalCount` is selected.
-  def connection(rows : Array(T), &total_count : -> Int32) forall T
+  def connection(rows : Array(T), &total_count : -> Int32) : Connection(T) | GraphQLError forall T
     made = cut(rows)
     return made if made.is_a?(GraphQLError)
     edges, info = made

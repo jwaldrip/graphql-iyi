@@ -5,6 +5,7 @@ import std/json::{JSON, Any}
 import std/time::{Time}
 import std/uuid::{UUID}
 import std/enum
+import std/text
 import std/tuple
 import wire::{GraphQLError}
 import execution::{ID, ScalarType, Names, Values}

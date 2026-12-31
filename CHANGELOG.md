@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.1
+
+- The documentation builds on docs.iyi.dev. `Paged#connection` writes its return type, and `Dsl::Registry.no_error`, an internal helper, is no longer public.
+- `graphql/validation/limits` compiles when it is the only module a file imports.
+- CI builds the docs and imports each module alone.
+
 ## 0.1.0
 
 The first release.

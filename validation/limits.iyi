@@ -1,6 +1,7 @@
 module validation/limits
 
 import std/json::{Any}
+import std/text
 import ast::{Document, OperationDefinition, FragmentDefinition, Selection, Field, FragmentSpread, InlineFragment, Value, Variable, IntValue, ListValue}
 import wire::{GraphQLError, Location}
 import schema::{Schema, FieldDef, InputValueDef}

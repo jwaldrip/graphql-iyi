@@ -341,6 +341,12 @@ end
 
 # ---- iyi types to schema types ----------------------------------------------------
 
+# The type a resolver's union leaves once the error is taken out. Not exported:
+# a union less one member cannot be written as a return type.
+def no_error(v : U) forall U
+  v.is_a?(Error) ? raise("never") : v
+end
+
 # Builds schema types from iyi types, one per GraphQL name.
 pub class Registry
   getter schema : Schema
@@ -531,7 +537,7 @@ pub class Registry
 
   def ref(t : T.class) : TypeRef forall T
     {% if T.union? && T.union_types.any? { |u| u < Error } %}
-      ref(typeof(Registry.no_error(Registry.one(T))))
+      ref(typeof(no_error(Registry.one(T))))
     {% elsif T.nilable? %}
       ref(typeof(Coerce.non_nil(nil.as(T)))).nullable
     {% elsif T.union? %}
@@ -564,10 +570,6 @@ pub class Registry
   def self.one(t : T.class) : T forall T
     x = uninitialized T
     x
-  end
-
-  def self.no_error(v : U) forall U
-    v.is_a?(Error) ? raise("never") : v
   end
 
   def value(v : Nil) : Value
@@ -653,7 +655,7 @@ pub struct Check
 
   def self.output(t : T.class, at : N) : Nil forall T, N
     {% if T.union? && T.union_types.any? { |u| u < Error } && T.union_types.any? { |u| !(u < Error) && u != Nil } %}
-      Check.output(typeof(Registry.no_error(Registry.one(T))), at)
+      Check.output(typeof(no_error(Registry.one(T))), at)
     {% elsif T.union? && T.nilable? %}
       Check.output(typeof(Coerce.non_nil(nil.as(T))), at)
     {% elsif T.union? %}
