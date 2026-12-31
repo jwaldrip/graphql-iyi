@@ -12,6 +12,7 @@ import ast
 import ast::{Document, Definition, Selection, Directive, VariableDefinition, OperationDefinition, OperationKind, FragmentDefinition, FragmentSpread, InlineFragment}
 import validation/limits
 import validation/limits::{Limits}
+import execution::{ObjectType}
 import wire::{Context, NoContext, GraphQLError}
 
 # Counts the resolvers that ran in one request.
@@ -49,6 +50,40 @@ class Query
   @[Field]
   def nodes : Array(Node)
     [Node.new]
+  end
+
+  @[Field]
+  def page(ctx : Ran, first : Int32 = 20) : Array(Node)
+    ctx.count += 1
+    [Node.new]
+  end
+
+  @[Field]
+  def priced(ctx : Ran) : Priced
+    ctx.count += 1
+    Dear.new
+  end
+
+  @[Field]
+  def dear : Dear
+    Dear.new
+  end
+end
+
+trait Priced : ObjectType
+  graphql_interface
+  @[Field]
+  abstract def worth : Int32
+end
+
+class Dear
+  graphql_type implements: [Priced]
+end
+
+impl Priced for Dear
+  @[Field(complexity: 50)]
+  def worth : Int32
+    1
   end
 end
 
@@ -147,6 +182,17 @@ test "a cost past any number stops instead of overflowing" do
   stops(Limits.new, huge, "Operation costs 8589934588, over the max_complexity limit of 100000.")
   twice = "{ items(first: 2147483647) { " + "a: id " * 500 + "} }"
   stops(Limits.new, twice, "Operation costs 1000000000000, over the max_complexity limit of 100000.")
+end
+
+test "a schema default for first is charged when the argument or its variable is absent" do
+  ten = Limits.new(max_complexity: 10)
+  stops(ten, "{ page { id } }", "Operation costs 40, over the max_complexity limit of 10.")
+  stops(ten, "query($n: Int) { page(first: $n) { id } }", "Operation costs 40, over the max_complexity limit of 10.")
+  passes(ten, "{ page(first: 2) { id } }")
+end
+
+test "a field on an interface costs what its dearest implementation charges" do
+  stops(Limits.new(max_complexity: 10), "{ priced { worth } }", "Operation costs 51, over the max_complexity limit of 10.")
 end
 
 test "aliased fields are counted" do

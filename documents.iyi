@@ -6,6 +6,7 @@ import std/file
 import std/digest::{SHA256}
 import std/json::{JSON}
 import wire::{Service, Shape, Sink, Request, Payload, GraphQLError}
+import shelf::{Shelf}
 
 # A layer is a Service that holds a Service. Generic in what it holds, so it is Share when that is.
 
@@ -35,30 +36,24 @@ pub def manifest(path : String) : Hash(String, String) | GraphQLError
 end
 
 # Automatic persisted queries, Apollo's `extensions.persistedQuery`. At most
-# *capacity* texts are held; the one used longest ago goes first.
+# *capacity* texts and *max_bytes* bytes of text are held; the one used longest
+# ago goes first. A text over *max_entry* bytes runs but is not held, so its
+# client sends it again each time.
 pub class PersistedQueries(S)
-  def initialize(@inner : S, @capacity : Int32 = 1000)
-    @held = Mutex(Hash(String, String)).new { {} of String => String }
+  def initialize(@inner : S, capacity : Int32 = 1000, max_bytes : Int32 = 16_777_216, max_entry : Int32 = 65_536)
+    @held = Mutex(Shelf(String)).new { Shelf(String).new(capacity, max_bytes.to_i64, max_entry.to_i64) }
   end
 
   # The text held for *hash*, which counts as a use of it.
   def held(hash : String) : String?
-    r = @held.get do |h|
-      text = h.delete(hash)
-      h[hash] = text if text
-      text
-    end
+    r = @held.get { |h| h.take(hash) }
     r.is_a?(String) ? r : nil
   end
 
   # Holds *query* under *hash*. The caller has checked that one is the other's hash.
   def hold(hash : String, query : String) : Nil
-    return nil if @capacity < 1
     @held.lock do |h|
-      if h.delete(hash).nil? && h.size >= @capacity
-        h.shift?
-      end
-      h[hash] = query
+      h.put(hash, query, query.bytesize.to_i64)
       nil
     end
     nil
