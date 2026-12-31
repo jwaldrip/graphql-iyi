@@ -1,0 +1,249 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>graphql-iyi: GraphQL server and client for iyi</title>
+<meta name="description" content="A GraphQL server and client library for iyi. Your classes are the schema, the engine sends deferred fields as they are ready, and gqlgen writes the typed client.">
+<link rel="canonical" href="{{base}}">
+<meta property="og:title" content="graphql-iyi">
+<meta property="og:description" content="Your classes are the schema. A GraphQL server and client library for iyi.">
+<meta property="og:type" content="website">
+<meta property="og:url" content="{{base}}">
+<meta property="og:image" content="{{base}}assets/img/card.jpg">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="theme-color" content="#cadfae">
+<link rel="icon" href="assets/favicon.svg" type="image/svg+xml">
+<link rel="preload" href="assets/fonts/anybody.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="assets/site.css">
+</head>
+<body class="home">
+<a class="skip" href="#main">Skip to the page</a>
+<header class="masthead">
+  <a class="name" href="./">{{mark}}graphql-iyi</a>
+  <nav aria-label="Site">
+    <a href="docs/getting-started.html">Getting started</a>
+    <a href="docs/recipes.html">Recipes</a>
+    <a href="docs/reference.html">Reference</a>
+    <a href="docs/limits.html">Limits</a>
+    <a href="{{github}}">GitHub</a>
+  </nav>
+</header>
+
+<main id="main">
+<section class="hero">
+  <img src="assets/img/hero.webp" width="2880" height="1234" fetchpriority="high" alt="A length of orange motion picture negative running out of an open film can across green paper.">
+  <h1>Your classes are the schema.</h1>
+  <div class="lede">
+    <div>
+      <sample lang="sh">
+iyi get github.com/jwaldrip/graphql-iyi --as graphql
+</sample>
+      <p>With iyi 0.22.0 or later. <a href="docs/getting-started.html#a-server">A whole server</a> is one short file.</p>
+    </div>
+    <p>graphql-iyi is a GraphQL server and client library for <a href="https://iyi.dev">iyi</a>. Mark a class with <code>graphql_type</code> and the compiler reads the GraphQL type from it. The engine answers over HTTP, WebSocket and server-sent events, sends deferred fields as they are ready, and <code>gqlgen</code> writes the client.</p>
+  </div>
+</section>
+
+<section class="splice">
+  <h2>One class, one GraphQL type</h2>
+  <p>There is no second file to keep in step. The iyi below is from the <a href="{{github}}/tree/main/examples/blog">blog example</a>. The GraphQL is what its engine prints, and CI fails if the two part ways.</p>
+  <img src="assets/img/splice.webp" width="2880" height="1234" loading="lazy" alt="Two strips of film meeting end to end under a piece of clear splicing tape.">
+  <table class="pairs">
+    <thead><tr><th scope="col">iyi</th><th scope="col">GraphQL</th></tr></thead>
+    <tbody>
+      <tr>
+        <td><line lang="iyi" src="examples/blog/posts.iyi">graphql_type implements: [Node], description: "A blog post"</line></td>
+        <td><line lang="graphql" src="examples/blog/schema.graphql">type Post implements Node {</line></td>
+      </tr>
+      <tr>
+        <td><line lang="iyi" src="examples/blog/posts.iyi">field title : String</line></td>
+        <td><line lang="graphql" src="examples/blog/schema.graphql">title: String!</line></td>
+      </tr>
+      <tr>
+        <td><line lang="iyi" src="examples/blog/posts.iyi">def author(ctx : AppCtx) : Later(User?)</line><p>The question mark is what makes it nullable. <code>Later</code> is a loader's batch.</p></td>
+        <td><line lang="graphql" src="examples/blog/schema.graphql">author: User</line></td>
+      </tr>
+      <tr>
+        <td><line lang="iyi" src="examples/blog/posts.iyi">def posts(ctx : AppCtx, page : Page) : Connection(Post)</line><p>A parameter called <code>page</code> is Relay's four arguments.</p></td>
+        <td><line lang="graphql" src="examples/blog/schema.graphql">posts(after: String, before: String, first: Int, last: Int): PostConnection!</line></td>
+      </tr>
+      <tr>
+        <td><line lang="iyi" src="examples/blog/schema.iyi">def publish(ctx : AppCtx, input : NewPost) : Post | GraphQLError</line><p>Errors are returned, not raised.</p></td>
+        <td><line lang="graphql" src="examples/blog/schema.graphql">publish(input: NewPost!): Post!</line></td>
+      </tr>
+    </tbody>
+  </table>
+</section>
+
+<section class="refused">
+  <img src="assets/img/trims.webp" width="1600" height="1519" loading="lazy" alt="Eight rejected single frames cut from orange film, beside a blade.">
+  <div>
+    <h2>A type GraphQL cannot say does not build</h2>
+    <p>The compiler names the field and the fix. CI builds each of these programs and checks that it fails with this message.</p>
+    <div class="fault">
+      <line lang="iyi" src="probes/bad/undescribed.iyi">def me : User?</line>
+      <line lang="text" src="probes/bad/undescribed.err">Query.me: `Probes::Bad::Undescribed::User` has no `graphql_type`: add `graphql_type`</line>
+    </div>
+    <div class="fault">
+      <line lang="iyi" src="probes/bad/implements.iyi">graphql_type implements: [Named]</line>
+      <line lang="text" src="probes/bad/implements.err">says `implements: [Named]` and does not implement it: add `impl Named for User`</line>
+    </div>
+    <div class="fault">
+      <line lang="iyi" src="probes/bad/one_of.iyi">field name : String</line>
+      <line lang="text" src="probes/bad/one_of.err">By.name: every field of a `one_of` input is nullable: write `field name : String?`</line>
+    </div>
+    <div class="fault">
+      <line lang="iyi" src="probes/bad/getter.iyi">getter name : String</line>
+      <line lang="text" src="probes/bad/getter.err">Query.name: `@[Field]` on a getter marks the instance variable, not a method: write `field name : String`</line>
+    </div>
+  </div>
+</section>
+
+<section class="strip">
+  <header>
+    <h2>Slow fields come later, on the same response</h2>
+    <p>This query defers two fields. The title is sent at once, and each deferred field follows when its resolver is done. Under each frame is the part of the response that made it, as recorded.</p>
+  </header>
+  <ol class="frames" id="frames">
+    <li class="in">
+      <div class="frame"><dl>
+        <div><dt>title</dt><dd>{{post.title}}</dd></div>
+        <div class="wait"><dt>readers</dt><dd></dd></div>
+        <div class="wait"><dt>comments</dt><dd></dd></div>
+      </dl></div>
+      {{part.1}}
+    </li>
+    <li class="in">
+      <div class="frame"><dl>
+        <div><dt>title</dt><dd>{{post.title}}</dd></div>
+        <div><dt>readers</dt><dd>{{post.readers}}</dd></div>
+        <div class="wait"><dt>comments</dt><dd></dd></div>
+      </dl></div>
+      {{part.2}}
+    </li>
+    <li class="in">
+      <div class="frame"><dl>
+        <div><dt>title</dt><dd>{{post.title}}</dd></div>
+        <div><dt>readers</dt><dd>{{post.readers}}</dd></div>
+        <div><dt>comments</dt><dd>{{post.comments}}</dd></div>
+      </dl></div>
+      {{part.3}}
+    </li>
+  </ol>
+  <footer>
+    <button type="button" id="replay">Play it at speed</button>
+    <span>In the example <code>readers</code> waits 100 ms and <code>comments</code> 400 ms. <a href="{{github}}/blob/main/site/recordings/defer.txt">The whole response</a></span>
+  </footer>
+</section>
+
+<section class="seam">
+  <div>
+    <h2>Every transport is a <code>Service</code></h2>
+    <p>The engine is one, and so is every client transport. A layer such as persisted queries wraps one and is one. CI runs released clients against a server built from this library, at the versions below.</p>
+    <table class="wires">
+      <thead><tr><th scope="col">Wire</th><th scope="col">Server</th><th scope="col">iyi client</th><th scope="col">Run against it in CI</th></tr></thead>
+      <tbody>
+        <tr><th scope="row">HTTP</th><td data-label="Server"><code>Http.answer</code></td><td data-label="iyi client"><code>HTTPTransport</code></td><td data-label="Run against it in CI">Apollo Client {{npm:@apollo/client}}, urql {{npm:@urql/core}}, Relay {{npm:relay-runtime}}, and the graphql-http {{npm:graphql-http}} server audit</td></tr>
+        <tr><th scope="row">WebSocket</th><td data-label="Server"><code>Ws.upgrade</code></td><td data-label="iyi client"><code>WSTransport</code></td><td data-label="Run against it in CI">graphql-ws {{npm:graphql-ws}}</td></tr>
+        <tr><th scope="row">Server-sent events</th><td data-label="Server"><code>Sse.answer</code> <code>Sse::Streams</code></td><td data-label="iyi client"><code>SSETransport</code> <code>SSEStreamTransport</code></td><td data-label="Run against it in CI">graphql-sse {{npm:graphql-sse}}</td></tr>
+        <tr><th scope="row">Your own</th><td data-label="Server">a loop that calls the service</td><td data-label="iyi client"><code>impl Service</code></td><td data-label="Run against it in CI">the blog example, over newline-delimited JSON</td></tr>
+      </tbody>
+    </table>
+    <sample lang="iyi" src="examples/custom_transport.iyi">
+impl Service for Lines
+  def call(request : Request, sink : Sink) : Nil
+    socket = IyiSocket.connect("127.0.0.1", @port)
+    unless socket.is_a?(IyiSocket)
+      sink.push(Payload.new(errors: [GraphQLError.new("No server.", "NETWORK_ERROR")]))
+      return
+    end
+    socket.send(Any.new(payload_of(request)).to_json + "\n")
+    each_line(socket) do |line|
+      parsed = JSON.parse?(line)
+      payload = parsed ? Payload.from_any(parsed) : nil
+      payload ? sink.push(payload) : false
+    end
+    socket.close
+  end
+end
+</sample>
+  </div>
+  <img src="assets/img/spools.webp" width="1300" height="1950" loading="lazy" alt="A strip of film with leads running from it to three metal spools.">
+</section>
+
+<section class="typed">
+  <div class="top">
+    <img src="assets/img/loupe.webp" width="2400" height="1800" loading="lazy" alt="A black ringed magnifier standing over one frame of a strip of film.">
+    <div>
+      <h2>The client knows what it asked for</h2>
+      <p><code>gqlgen</code> checks your operations against the schema and writes a struct for each one. A deferred fragment is nil until all of it has arrived, so it cannot be read early.</p>
+    </div>
+  </div>
+  <div class="steps">
+    <sample lang="graphql" src="examples/typed/films.graphql">
+query Films($first: Int, $tagline: Boolean!) {
+  films(first: $first) {
+    ...FilmCard
+    ... @defer(label: "more") {
+      tagline @include(if: $tagline)
+    }
+  }
+</sample>
+    <sample lang="iyi" src="examples/typed.iyi">
+FilmsQuery.new(tagline: true).each(client) do |result|
+  states += 1
+  if (data = result.data) && (states == 1 || !result.has_next)
+    rows = data.films.map do |f|
+      card = f.film_card
+      more = f.more
+      line = "#{card.title} (#{card.genre}) by #{card.director.name}"
+      if more
+        line += ", \"#{more.tagline.value}\""
+      end
+      line
+    end
+</sample>
+  </div>
+  <sample lang="text" src="examples/typed.out">
+first: Contact (SciFi) by Ada; Arrival (SciFi) by Ada; Stalker (Drama) by Ada
+then: Contact (SciFi) by Ada, "Contact, again"; Arrival (SciFi) by Ada, "Arrival, again"; Stalker (Drama) by Ada, "Stalker, again"
+</sample>
+</section>
+
+<section class="missing">
+  <div>
+    <h2>What it does not do</h2>
+    <ul>
+      <li>No Apollo Federation, and no client-controlled nullability.</li>
+      <li>The typed client has no normalized cache.</li>
+      <li>Resolvers in one operation overlap their waiting, not their CPU work.</li>
+      <li>A panic in a plain resolver loses that whole operation.</li>
+      <li>There are no database drivers here. They are in <a href="https://github.com/jwaldrip/graphql-cql-iyi">graphql-cql-iyi</a>.</li>
+      <li>HTTP statuses are the September 2026 ones: 422 for a query that does not validate, 294 for data with errors beside it. Older tools may expect 200 or 400.</li>
+    </ul>
+    <p><a href="docs/limits.html">All of the limits</a>, and <a href="{{github}}/blob/main/CONFORMANCE.md">the specification item by item</a>, each with the test that exercises it.</p>
+  </div>
+  <img src="assets/img/tin.webp" width="1800" height="1350" loading="lazy" alt="An open, empty metal tin with its lid leaning on the rim.">
+</section>
+</main>
+
+<footer class="contents">
+  <h2>Documentation</h2>
+  {{index}}
+  <p>By <a href="https://jasonwaldrip.com">Jason Waldrip</a>, after his Elixir library <a href="https://github.com/gigsmart/greenfairy">GreenFairy</a>. MIT license.</p>
+  <p>The photographs are generated. The code and its output are not: each block names the file it is copied from, and CI runs that file.</p>
+</footer>
+
+<script>
+  const frames = document.getElementById("frames"), items = [...frames.children], replay = document.getElementById("replay");
+  let timers = [];
+  replay.addEventListener("click", () => {
+    timers.forEach(clearTimeout);
+    items.forEach((item) => item.classList.remove("in"));
+    frames.classList.add("playing");
+    timers = [0, 100, 400].map((ms, i) => setTimeout(() => items[i].classList.add("in"), 500 + ms));
+  });
+</script>
+</body>
+</html>

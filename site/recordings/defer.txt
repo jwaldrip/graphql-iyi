@@ -1,0 +1,20 @@
+HTTP/1.1 200 OK
+Content-Type: multipart/mixed; boundary="-"; incrementalSpec=v0.2
+Vary: Accept
+Transfer-Encoding: chunked
+Connection: keep-alive
+
+
+---
+Content-Type: application/json; charset=utf-8
+
+{"data":{"post":{"title":"Notes on the engine"}},"pending":[{"id":"0","path":["post"]},{"id":"1","path":["post"]}],"hasNext":true}
+---
+Content-Type: application/json; charset=utf-8
+
+{"incremental":[{"id":"0","data":{"readers":42}}],"completed":[{"id":"0"}],"hasNext":true}
+---
+Content-Type: application/json; charset=utf-8
+
+{"incremental":[{"id":"1","data":{"comments":["First.","Read it twice."]}}],"completed":[{"id":"1"}],"hasNext":false}
+-----

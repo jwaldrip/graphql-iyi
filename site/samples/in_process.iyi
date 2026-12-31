@@ -1,0 +1,16 @@
+import graphql/dsl::*
+import graphql/engine
+import graphql/testing
+
+class Query
+  graphql_type
+
+  @[Field]
+  def hello(name : String = "world") : String
+    "hello, " + name
+  end
+end
+
+engine = GraphqlIyi::Engine.build(query: Query.new)
+puts GraphqlIyi::Testing.run(engine, %({ hello(name: "ada") })).json
+puts GraphqlIyi::Testing.run(engine, "{ helo }").json
