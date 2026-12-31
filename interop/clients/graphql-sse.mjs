@@ -44,8 +44,18 @@ export default function graphqlSse({ http, sse }) {
     });
 
     check("request and field errors", async (client) => {
-      const [refused] = await all(client, { query: "{ helo }" });
-      assert.equal(refused.errors[0].message, UNKNOWN_FIELD);
+      if (singleConnection) {
+        // PROTOCOL.md streams only results and leaves request problems to GraphQL over HTTP, so
+        // the POST is refused, as graphql-sse's own server does.
+        await assert.rejects(all(client, { query: "{ helo }" }), async (error) => {
+          assert.equal(error.response.status, 422);
+          assert.equal((await error.response.json()).errors[0].message, UNKNOWN_FIELD);
+          return true;
+        });
+      } else {
+        const [refused] = await all(client, { query: "{ helo }" });
+        assert.equal(refused.errors[0].message, UNKNOWN_FIELD);
+      }
       const [partial] = await all(client, { query: "{ maybeFail hello }" });
       assert.deepEqual(partial.data, { maybeFail: null, hello: "hello, world" });
       assert.deepEqual(partial.errors[0].path, ["maybeFail"]);

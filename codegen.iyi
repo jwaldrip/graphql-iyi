@@ -246,7 +246,8 @@ def load(command : Command) : Schema | Int32
     body = Any.new({"query" => Any.new(Sdl::INTROSPECTION_QUERY)}).to_json
     got = HTTP.request("POST", source, headers, body)
     return refused("#{source}: #{got.message}") unless got.is_a?(Response)
-    return refused("#{source}: HTTP #{got.status}") unless got.status == 200
+    # 2xx: a result with errors beside its data is 294.
+    return refused("#{source}: HTTP #{got.status}") unless got.status >= 200 && got.status < 300
     return introspected(source, got.body)
   end
   text = File.read?(source)

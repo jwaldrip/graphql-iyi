@@ -14,6 +14,7 @@ import encoding::{Encoder, Decoder}
 import http/explorer
 import http/guard
 import http/options::{HTTPOptions}
+import http/status
 import http/upload
 import ws::{request_of}
 import wire::{Service, Shape, Sink, BlockSink, Request, Payload, Context, GraphQLError, Incremental, stream, UploadFile}
@@ -381,23 +382,12 @@ def single(service : Service, r : Request, reply : Reply) : Response
   json(status, payload.to_any, reply, headers)
 end
 
-# Section 5.4. With data it is 200. A request error, which has none, is a 4xx or 5xx
-# by its cause, whichever media type carries it.
+# Section 5.4. With data it is 200, or 294 (partial success) with errors beside
+# it. A request error, which has no data, is a 4xx or 5xx by its cause. The media
+# type does not change it.
 def status_of(payload : Payload, reply : Reply) : Int32
-  return 200 if payload.has_data
-  code = payload.errors.empty? ? nil : payload.errors[0].code
-  case code
-  when "GRAPHQL_PARSE_FAILED"         then 400
-  when "UNAUTHENTICATED", "FORBIDDEN" then 403
-  when "METHOD_NOT_ALLOWED"           then 405
-  when "INTERNAL_SERVER_ERROR", "NETWORK_ERROR", "BAD_RESPONSE"
-    500
-    # A legacy client of persisted queries waits for this inside a 200.
-  when "PERSISTED_QUERY_NOT_FOUND" then reply == Reply::Json ? 200 : 422
-  else
-    # Validation, operation selection, coercion, and what a policy refuses.
-    422
-  end
+  return payload.errors.empty? ? 200 : 294 if payload.has_data
+  ::GraphqlIyi::Http::Status.refused(payload.errors, reply == Reply::Json)
 end
 
 # The errors of a refused request as the one part of a multipart response, in the

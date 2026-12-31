@@ -12,7 +12,7 @@ import http
 import http::{HTTPTransport}
 import http/options::{HTTPOptions}
 import testing
-import client::{Assembler}
+import client::{Assembler, Client, Result}
 import documents::{PersistedQueries}
 import cache::{CacheHints}
 import execution::{Later, Call, Source}
@@ -444,13 +444,36 @@ test "section 5.4: an operation that cannot be determined is 422" do
   request_error(%({"query":"query A { hello }","operationName":"B"}), JSON_TYPE, 422)
 end
 
-test "section 5.4: an execution error is 200, in the media type asked for" do
+pub struct Greeting
+  graphql_data
+  field hello : String
+  field boom : String?
+end
+
+test "section 5.4: data with errors is 294, in the media type asked for" do
   served do |url|
     a = post(url, query("{ hello boom }"), JSON_TYPE)
-    assert_eq "200 application/json; charset=utf-8", "#{a.status} #{a.type}"
+    assert_eq "294 application/json; charset=utf-8", "#{a.status} #{a.type}"
     assert a.has?("errors") && a.has?("data")
+    # `data` is there, though null.
     b = post(url, query("{ boom }"), RESPONSE_JSON)
-    assert_eq "200 #{RESPONSE_CONTENT}", "#{b.status} #{b.type}"
+    assert_eq "294 #{RESPONSE_CONTENT}", "#{b.status} #{b.type}"
+  end
+end
+
+test "the transport and the typed client take 294 for success" do
+  served do |url|
+    over = HTTPTransport.new(url)
+    # Twice: the kept connection is still good after a 294.
+    2.times do |i|
+      assert_eq %({"errors":[{"message":"boom","locations":[{"line":1,"column":9}],"path":["boom"]}],"data":{"hello":"hello, world","boom":null}}), GraphqlIyi::Testing.run(over, "{ hello boom }").json
+      nil
+    end
+    got = Client.new(over).call(Request.new("{ hello boom }"), Greeting)
+    assert_eq "boom", got.errors[0].text
+    data = got.data
+    assert !data.nil?
+    assert_eq "hello, world", data.hello if data
   end
 end
 

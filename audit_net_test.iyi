@@ -93,10 +93,11 @@ test "a single connection refuses on the POST what GraphQL over HTTP refuses" do
     headers = json
     headers["X-GraphQL-Event-Stream-Token"] = token
     invalid = said("POST", url + "/events", headers, %({"query":"{ nope }","extensions":{"operationId":"1"}}))
-    assert invalid.starts_with?("400 ")
+    # graphql-sse's PROTOCOL.md leaves request problems to GraphQL over HTTP: section 5.4.
+    assert invalid.starts_with?("422 ")
     assert invalid.includes?("GRAPHQL_VALIDATION_FAILED")
     assert said("POST", url + "/events", headers, %({"query":"{","extensions":{"operationId":"2"}})).starts_with?("400 ")
-    assert said("POST", url + "/events", headers, %({"extensions":{"operationId":"3"}})).starts_with?("400 ")
+    assert said("POST", url + "/events", headers, %({"extensions":{"operationId":"3"}})).starts_with?("422 ")
     # A `GET` that carries an operation runs it on the stream and opens none.
     assert said("GET", url + "/events?query=%7Bprice%7D&extensions=%7B%22operationId%22%3A%224%22%7D&token=" + token).starts_with?("202 ")
     assert said("GET", url + "/events?query=mutation%7Ba%7D&extensions=%7B%22operationId%22%3A%225%22%7D&token=" + token).starts_with?("405 ")

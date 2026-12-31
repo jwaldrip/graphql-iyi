@@ -1,0 +1,25 @@
+module http/status
+
+import wire::{GraphQLError}
+
+# The status codes of section 5.4 of GraphQL over HTTP, September 2026, for
+# `Http.answer` and for the refusals of a single SSE connection.
+
+# The status of a request refused with *errors*, so with no data. *legacy* is a
+# caller that does not name `application/graphql-response+json`.
+pub def refused(errors : Array(GraphQLError), legacy : Bool) : Int32
+  code = errors.empty? ? nil : errors[0].code
+  case code
+  when "GRAPHQL_PARSE_FAILED"         then 400
+  when "UNAUTHENTICATED", "FORBIDDEN" then 403
+  when "METHOD_NOT_ALLOWED"           then 405
+  when "INTERNAL_SERVER_ERROR", "NETWORK_ERROR", "BAD_RESPONSE"
+    500
+    # A legacy client of persisted queries waits for this inside a 200.
+  when "PERSISTED_QUERY_NOT_FOUND" then legacy ? 200 : 422
+  else
+    # Validation, operation selection, coercion, a request that is not one, and
+    # what a policy refuses.
+    422
+  end
+end
