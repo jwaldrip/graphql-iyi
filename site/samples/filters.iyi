@@ -6,7 +6,6 @@ import graphql/relay::{Connection}
 import graphql/cql::{Table, Filter, Order, connection}
 import graphql/testing
 
-@[ObjectType]
 @[Table("films", key: "title")]
 class Film
   @[Field]
@@ -21,7 +20,6 @@ end
 
 FILMS = {"Solaris" => 1972, "Stalker" => 1979, "Contact" => 1997, "Arrival" => 2016}
 
-@[ObjectType]
 class Query
   @[Field]
   def films(info : Call, page : Page, where : Filter(Film)? = nil, order_by : Array(Order(Film))? = nil) : Connection(Film) | GraphQLError

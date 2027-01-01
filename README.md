@@ -2,7 +2,7 @@
   <a href="https://jwaldrip.github.io/graphql-iyi/"><img src="site/assets/img/card.png" width="100%" alt="graphql-iyi. Your classes are the schema. Bands run from each part of a class to its line in the GraphQL type Post."></a>
 </p>
 
-A GraphQL server and client library for [iyi](https://iyi.dev). Mark a class with `graphql_type` and the compiler reads the GraphQL type from it. The engine answers over HTTP, WebSocket and server-sent events, sends deferred fields as they are ready, and `gqlgen` writes the typed client.
+A GraphQL server and client library for [iyi](https://iyi.dev). Mark a getter or a method with `@[Field]` and the compiler reads the GraphQL type from its class. The engine answers over HTTP, WebSocket and server-sent events, sends deferred fields as they are ready, and `gqlgen` writes the typed client.
 
 [Documentation](https://jwaldrip.github.io/graphql-iyi/docs/getting-started.html) · [Recipes](https://jwaldrip.github.io/graphql-iyi/docs/recipes.html) · [Reference](https://jwaldrip.github.io/graphql-iyi/docs/reference.html) · [Conformance](CONFORMANCE.md)
 
@@ -48,11 +48,13 @@ deferred state 3: Notes on the engine, readers 42, comments First. Read it twice
 
 ## Install
 
-With iyi 0.22.0 or later, where your `iyi.mod` is:
+v0.2.0 needs an iyi release that has the macro method `as_written`. **iyi 0.22.0 does not have it**, and stops with `undefined macro method 'TypeNode#as_written'`. Where your `iyi.mod` is:
 
 ```sh
-iyi get github.com/jwaldrip/graphql-iyi --as graphql
+iyi get github.com/jwaldrip/graphql-iyi@v0.2.0 --as graphql
 ```
+
+On iyi 0.22.0, get `@v0.1.1`. It declares a schema with macros instead, and the [changelog](CHANGELOG.md#moving-from-011) has the two side by side.
 
 ## Quickstart
 
@@ -68,17 +70,17 @@ import graphql/http
 import graphql/wire::{NoContext}
 
 class Film
-  graphql_type
-  field title : String
-  field year : Int32?
+  @[Field]
+  getter title : String
+
+  @[Field]
+  getter year : Int32?
 
   def initialize(@title : String, @year : Int32? = nil)
   end
 end
 
 class Query
-  graphql_type
-
   @[Field(description: "Films, newest last")]
   def films(first : Int32 = 10) : Array(Film)
     [Film.new("Contact", 1997), Film.new("Arrival", 2016)][0, first]
@@ -104,7 +106,9 @@ curl -s localhost:4000/graphql -H 'content-type: application/json' \
 
 `stream_bodies: true` is what lets `max_body` stop a large body before it is in memory.
 
-`String` is `String!` in the schema and `String?` is `String`. Return `Char` from a field, or list an interface you did not implement, and the program does not build: the compiler names the field and the fix.
+`Film` and `Query` are plain classes. A class is the kind its use makes it: one that a field answers is an object type, and one that a field takes is an input type, read by its `initialize`. An annotation such as `@[ObjectType(description: "...")]` is there for options.
+
+`String` is `String!` in the schema and `String?` is `String`. Return `Char` from a field, or a class with nothing marked `@[Field]`, and the program does not build: the compiler names the field and the fix.
 
 ## What is in it
 
@@ -126,7 +130,7 @@ CI runs Apollo Client, urql, Relay, graphql-ws and graphql-sse, and the graphql-
 - A panic in a plain resolver loses that whole operation.
 - There are no database drivers here. They are in [graphql-cql-iyi](https://github.com/jwaldrip/graphql-cql-iyi).
 - HTTP statuses are those of GraphQL over HTTP, September 2026: 422 for a query that does not validate, 294 for data with errors beside it. Tools written before that edition may expect 200 or 400.
-- Types that refer to each other share a file, or use `graphql_extend`, because iyi's imports form a DAG.
+- Types that refer to each other share a file, or use a `@[TypeExtension]`, because iyi's imports form a DAG.
 
 [All of the limits](https://jwaldrip.github.io/graphql-iyi/docs/limits.html).
 

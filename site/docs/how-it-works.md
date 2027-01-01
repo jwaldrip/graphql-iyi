@@ -2,30 +2,31 @@
 
 ## While it compiles
 
-`graphql_type` and its siblings are macros. They read a class's fields, methods, parameters and return types, and write the code that describes them and calls them. Nothing is looked up by name while the server runs.
+You write plain classes and mark what to expose. `Engine.build` is generic in your root classes, so for each type they reach the compiler reads its getters, methods, parameters and return types, and writes the code that describes them and calls them. Nothing is looked up by name while the server runs.
+
+A class is the kind its use makes it. One that a field answers is an object type. One that a field takes as an argument is an input type, whose fields are the arguments of `initialize`. One class is never both, and a program that tries does not start.
+
+A type or a default means what it means in the file that wrote it. The macro method `as_written` looks its names up there, so your types can be private and the library need not import them. That method is why v0.2.0 [needs a newer iyi](getting-started.md#install) than 0.22.0.
 
 That is why a mistake is a compile error. CI builds this program and checks that it fails:
 
 ```iyi probes/bad/implements.iyi
-class User
-  graphql_type implements: [Named]
-
+@[InterfaceType(implements: [Node])]
+trait Named
   @[Field]
-  def name : String
-    "ada"
-  end
+  abstract def id : ID
 end
 ```
 
 ```text probes/bad/implements.err
-says `implements: [Named]` and does not implement it: add `impl Named for User`
+Probes::Bad::Implements::Named says `implements: [Node]` and does not implement it: write `trait Named : Node`
 ```
 
 ## When the engine is built
 
-`Engine.build` starts at the roots and follows return types, arguments, `implements:` and `adds:` to every type it can reach. It checks the result against the type system's rules, and stops the program if two types have one name.
+`Engine.build` starts at the roots and follows return types, arguments, interfaces and `adds:` to every type it can reach. It checks the result against the type system's rules, and stops the program if two types have one name.
 
-The engine is generic in your root classes, so the compiler also checks that they may be shared between threads. A `Query` that holds a plain `Hash` is refused where you serve it.
+Because the engine is generic in your root classes, the compiler also checks that they may be shared between threads. A `Query` that holds a plain `Hash` is refused where you serve it.
 
 ## When a request arrives
 
@@ -63,7 +64,7 @@ Clients read two formats and [the server writes both](transports.md#deferred-par
 
 | Module | What is in it |
 |---|---|
-| `graphql/dsl` | The macros you write types with |
+| `graphql/dsl` | The annotations you mark types with |
 | `graphql/engine` | `Engine.build` |
 | `graphql/execution` | The executor, `Later`, `Loader`, `Source`, `Call`, `ID` |
 | `graphql/wire` | `Service`, `Request`, `Payload`, `Context`, `GraphQLError` |

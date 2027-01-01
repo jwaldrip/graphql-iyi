@@ -6,7 +6,6 @@ import graphql/engine
 import graphql/http
 import graphql/wire::{NoContext}
 
-@[ObjectType]
 class Film
   @[Field]
   getter title : String
@@ -18,7 +17,6 @@ class Film
   end
 end
 
-@[ObjectType]
 class Query
   @[Field(description: "Films, newest last")]
   def films(first : Int32 = 10) : Array(Film)

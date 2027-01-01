@@ -6,11 +6,11 @@
 
 | Import | For |
 |---|---|
-| `graphql/dsl` | Macros, `Field`, `Arg`, `Maybe`, `Page`, `Access` |
+| `graphql/dsl` | The annotations, `Maybe`, `Page`, `Access`, `Union` |
 | `graphql/engine` | `Engine.build` |
-| `graphql/execution` | `ID`, `Call`, `Later`, `Loader`, `Source`, `Values`, `ObjectType` |
+| `graphql/execution` | `ID`, `Call`, `Later`, `Loader`, `Source` |
 | `graphql/wire` | `Context`, `NoContext`, `GraphQLError`, `Hooks`, `Request`, `Payload`, `Service`, `Sink`, `UploadFile` |
-| `graphql/relay` | `Node`, `GlobalID`, `Connection`, `Edge`, `PageInfo`, `node_field`, `expose`, `client_mutation_id` |
+| `graphql/relay` | `Node`, `GlobalID`, `Connection`, `Edge`, `PageInfo`, `find_node`, `find_nodes` |
 | `graphql/http`, `graphql/http/options` | `Http.answer`, `HTTPTransport`, `HTTPOptions` |
 | `graphql/ws` | `Ws.upgrade`, `WSTransport`, `WSOptions` |
 | `graphql/sse` | `Sse.answer`, `Sse::Streams`, `SSETransport`, `SSEStreamTransport` |
@@ -21,32 +21,46 @@
 | `graphql/cache` | `CacheHints`: `@cacheControl` hints become a `Cache-Control` header |
 | `graphql/sdl` | `Sdl.print`, `Sdl.parse`, `Sdl.build`, `Sdl.from_introspection` |
 | `graphql/validation/limits` | `Limits` |
-| `graphql/cql` | `graphql_table`, `custom_filter`, `Filter`, `Order`, `list`, `connection`, `plan`. [graphql-cql-iyi](https://jwaldrip.github.io/graphql-cql-iyi/) is its database half |
+| `graphql/cql` | `Table`, `CustomFilter`, `Filter`, `Order`, `list`, `connection`, `plan`. [graphql-cql-iyi](https://jwaldrip.github.io/graphql-cql-iyi/) is its database half |
 | `graphql/codegen` | `Codegen.run_cli` |
 
-## Macros
+## Annotations on a type
 
-| Macro | Makes |
-|---|---|
-| `graphql_type` | An object type. `name`, `implements:`, `description:`, `adds:`, `directives:`, `sdl:` |
-| `graphql_interface` | An interface from a trait with the supertrait `ObjectType` |
-| `graphql_union A, B` | A union from a struct that wraps the value |
-| `graphql_input` | An input object. `one_of: true` takes exactly one field |
-| `graphql_scalar` | A scalar from a type with `parse` and `serialize` |
-| `graphql_extend T` | More fields for a type from a module that imports it. `on` is the object |
-| `field name : T` | A stored field. `description:`, `deprecated:`, `name:`, `complexity:`, `directives:`, `default_value:` |
-| `authorize Ctx do` | Which fields a viewer may read |
-| `node_field Ctx, A, B` | `node(id:)` and `nodes(ids:)`, which takes at most 1000 IDs |
-| `expose T, Ctx, name, id : ID` | One field that calls `T.find` |
-| `client_mutation_id` | Relay's `clientMutationId`, in an input or a payload |
+Every one of these also takes `name:`, and the GraphQL kinds take `description:` and `directives:`. The options column has the rest.
 
-## Annotations
+| Annotation | On | Needed | Options |
+|---|---|---|---|
+| `@[ObjectType]` | A class or struct that a field answers | For options | `adds:`, `sdl:` |
+| `@[InputType]` | A class or struct that a field takes | For options | `one_of: true` takes exactly one field |
+| `@[EnumType]` | An enum | For options | `names:`, `descriptions:`, `deprecated:`, `value_directives:`, `open:` |
+| `@[InterfaceType]` | A trait | Always | `implements:`, `adds:` |
+| `@[UnionType(A, B)]` | A struct that includes `GraphqlIyi::Dsl::Union` | Always | No more |
+| `@[ScalarType]` | A type with `self.parse` and `serialize` | Always | `specified_by:` |
+| `@[DataType]` | A class a client reads a response into | Rarely | No more |
+
+These two take none of them:
 
 | Annotation | On |
 |---|---|
-| `@[Field]` | A method. `name:`, `description:`, `deprecated:`, `complexity:`, `directives:` |
-| `@[Arg]` | A parameter. `name:`, `default_value:`, `description:`, `deprecated:`, `directives:` |
-| `@[Values]` | An enum. `names:`, `descriptions:`, `deprecated:` |
+| `@[TypeExtension]` | A class of more fields for a type it imports. `initialize` takes the object |
+| `@[Table("users")]` | An object type whose stored fields make a filter and an order. `key:` is the field that tells rows apart, `id` unless you say. `columns:` renames by GraphQL name |
+
+`@[DataType]` is for a class whose `initialize` takes an argument that is not one of its instance variables. Without the annotation, the client cannot tell that the class is data.
+
+An enum's options are hashes by member, as in `names: {"Admin" => "SUPERUSER"}`. `open: true` reads a value the enum does not have as its member `Unknown`.
+
+`adds:` lists types that no field reaches, and extensions. `sdl:` goes on a root, and holds the SDL of your own directives and of a `schema` definition.
+
+## Annotations on a member
+
+| Annotation | On |
+|---|---|
+| `@[Field]` | A getter or a method. `name:`, `description:`, `deprecated:`, `complexity:`, `directives:` |
+| `@[Arg]` | A parameter of a method, or of an input's `initialize`. `name:`, `default_value:`, `description:`, `deprecated:`, `directives:` |
+| `@[Authorize]` | One `def self.` method that answers an `Access`. It takes the context, and the object as `T?` if it asks for it |
+| `@[CustomFilter("handle", String, ["eq"])]` | A `def self.` method of a `@[Table]` type: a filter of your own, its value's type and its operators |
+
+Write options as literals. A constant of your module by its short name is [an iyi error](limits.md#what-iyi-does-not-allow-yet).
 
 ## Limits
 

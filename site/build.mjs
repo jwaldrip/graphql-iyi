@@ -48,7 +48,7 @@ function check(code, source, where) {
 }
 
 const WORDS = {
-  iyi: /^(module|import|pub|class|struct|trait|impl|for|enum|def|abstract|private|end|do|if|unless|else|elsif|case|when|then|while|return|nil|true|false|self|getter|property|on|as|forall|graphql_\w+|field|authorize|node_field|expose|client_mutation_id|test|puts)$/,
+  iyi: /^(module|import|pub|class|struct|trait|impl|for|enum|def|abstract|private|include|end|do|if|unless|else|elsif|case|when|then|while|return|nil|true|false|self|getter|property|on|as|forall|test|puts)$/,
   graphql: /^(query|mutation|subscription|fragment|on|type|interface|union|enum|input|scalar|implements|directive|extend|schema|true|false|null)$/,
   ts: /^(import|export|from|const|let|new|return|async|await|function|for|of|if|else|continue|yield|type|throw|true|false|null|undefined)$/,
 };
@@ -163,7 +163,7 @@ const DOCS = [
   ["client", "Typed client", "gqlgen reads your operations and writes the iyi that runs them."],
   ["transports", "Transports", "HTTP, WebSocket, server-sent events, and one of your own."],
   ["relay-and-apollo", "Relay and Apollo", "The network layer each of them needs."],
-  ["reference", "Reference", "Modules, macros, options and the gqlgen command line."],
+  ["reference", "Reference", "Modules, annotations, options and the gqlgen command line."],
   ["limits", "Limits", "What it does not do, and what iyi does not allow yet."],
   ["faq", "Questions", "Short answers."],
 ];
@@ -196,12 +196,11 @@ function block(source, from) {
 function declarations(lines) {
   const found = [];
   lines.forEach((line, i) => {
-    const field = line.match(/^\s+field (\w+)/);
-    if (/^\s+graphql_type/.test(line)) found.push({ name: "", from: i, to: i });
-    else if (field) found.push({ name: field[1], from: i, to: i });
+    if (/^@\[ObjectType/.test(line)) found.push({ name: "", from: i, to: i + 1 });
     else if (/^\s+@\[Field/.test(line)) {
-      const to = lines.findIndex((other, n) => n > i && other.trim() === "end" && indentOf(other) === indentOf(line));
-      found.push({ name: lines[i + 1].match(/def (\w+)/)[1], from: i, to });
+      const [, kind, name] = lines[i + 1].match(/(def|getter) (\w+)/);
+      const to = kind === "getter" ? i + 1 : lines.findIndex((other, n) => n > i && other.trim() === "end" && indentOf(other) === indentOf(line));
+      found.push({ name, from: i, to });
     }
   });
   return found;
@@ -253,7 +252,7 @@ function joined({ kind, left, right, links }) {
 
 function classToType() {
   const source = "examples/blog/posts.iyi";
-  const lines = [...block(source, "pub struct Post"), "", ...block(source, "impl Node for Post")];
+  const lines = [...block(source, "@[ObjectType("), "", ...block(source, "impl Node for Post")];
   const printed = "examples/blog/schema.graphql";
   const type = ['"""A blog post"""', ...block(printed, "type Post implements Node {")];
   check(type.join("\n"), printed, "the class and its type");
@@ -272,11 +271,11 @@ function queryToStruct() {
   const made = "examples/blog/gen/ops.iyi";
   const lines = block(source, "query Article");
   const structs = [
-    ["pub struct ArticleQuery", "# ...", "  getter id : ID"],
-    ["pub struct ArticleData", "  graphql_data", "  field post : ArticleDataPost?"],
-    ["pub struct ArticleDataPost", "  field title : String", "  getter readers : ArticleDataPostReaders?", "  getter comments : ArticleDataPostComments?"],
-    ["pub struct ArticleDataPostReaders", "  graphql_data", "  field readers : Int32"],
-    ["pub struct ArticleDataPostComments", "  graphql_data", "  field comments : Array(String)"],
+    ["pub struct ArticleQuery", "  # ...", "  getter id : ID"],
+    ["pub struct ArticleData", "  getter post : ArticleDataPost?"],
+    ["pub struct ArticleDataPost", "  getter title : String", "  getter readers : ArticleDataPostReaders?", "  getter comments : ArticleDataPostComments?"],
+    ["pub struct ArticleDataPostReaders", "  getter readers : Int32"],
+    ["pub struct ArticleDataPostComments", "  getter comments : Array(String)"],
   ];
   structs.forEach((each) => check(each.join("\n"), made, "the query and its structs"));
   const right = structs.flatMap((each, i) => (i ? ["", ...each] : each));
@@ -288,8 +287,8 @@ function queryToStruct() {
   const link = (name, text, long, into) => ({ name, from: { from: at(lines, text), to: at(lines, text) + long - 1 }, to: { from: at(right, into), to: at(right, into) } });
   const links = [
     link("id", "query Article", 1, "getter id"),
-    link("post", "post(id", 1, "field post"),
-    link("title", "title", 1, "field title"),
+    link("post", "post(id", 1, "getter post"),
+    link("title", "title", 1, "getter title"),
     link("readers", '... @defer(label: "readers")', 3, "getter readers"),
     link("comments", '... @defer(label: "comments")', 3, "getter comments"),
   ];

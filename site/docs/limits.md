@@ -30,8 +30,14 @@
 
 ## What iyi does not allow yet
 
-- **`import graphql::{...}`** does not work on iyi 0.22.0. Import the modules: `graphql/dsl`, `graphql/engine`.
-- **One module for each type** is impossible when types refer to each other. `graphql_extend` is [the way round it](schema.md#types-that-name-each-other).
+- **`import graphql::{...}`** finds nothing, because iyi 0.22.0 could not import the root of a package with a hyphen in its name. Import the modules: `graphql/dsl`, `graphql/engine`.
+- **iyi 0.22.0 cannot build v0.2.0.** It has no macro method `as_written`, and [the release that does](getting-started.md#install) is the first that can.
+- **One module for each type** is impossible when types refer to each other. A `@[TypeExtension]` is [the way round it](schema.md#types-that-name-each-other).
+- **A default cannot call a method of yours by its bare name.** `n : Int32 = few` is refused. Write a literal, a constant, or a call on a type.
+- **An annotation does not see your module's constants.** `@[Field(description: TEXT)]` stops with `undefined constant TEXT`. Write the literal, or the full name of a `pub` constant.
+- **A default of your own scalar has no GraphQL literal.** Write the one the schema should show: `@[Arg(default_value: "...")]`.
+- **A subclass with fields of its own must be `pub`** when its parent is in another module. The library cannot name it otherwise.
+- **A subclass with no fields of its own is answered as its parent.** Write `Sub.new.as(Base)`. A bare `Sub.new` is refused, because `Sub` has nothing to expose.
 - **`gqlgen` has no install command.** Keep [a small program](client.md#add-gqlgen-to-a-project) in your project.
 - **There are no database drivers here.** iyi downloads every requirement in a repository's one `iyi.mod`, so code that needs a driver is in a package of its own. `graphql/cql` writes the SQL, and [graphql-cql-iyi](https://jwaldrip.github.io/graphql-cql-iyi/) runs it.
 - **`iyi mod reach` shows sockets** for the whole package, even to a program that only runs an engine in process.

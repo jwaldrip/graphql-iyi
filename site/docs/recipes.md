@@ -58,15 +58,54 @@ impl Node for Post
 end
 ```
 
-Then the root lists it:
+Then the root has the two fields, each one call:
 
 ```iyi examples/blog/schema.iyi
-  node_field AppCtx, User, Post
-  expose User, AppCtx, user, id : ID
-  expose Post, AppCtx, post, id : ID
+  @[Field(description: "Fetches an object by its global ID.")]
+  def node(ctx : AppCtx, id : ID) : Node | GraphQLError | Nil
+    find_node(id, ctx, User, Post)
+  end
+
+  @[Field(description: "Fetches objects by their global IDs, null where there is none.")]
+  def nodes(ctx : AppCtx, ids : Array(ID)) : Array(Node | GraphQLError | Nil) | GraphQLError
+    find_nodes(ids, ctx, User, Post)
+  end
 ```
 
-`node_field` writes `node` and `nodes`, which take global IDs. `expose` writes `user(id:)` and `post(id:)`, which hand the argument to `find` as it came, so they take your own keys. `nodes` takes at most 1000 IDs.
+`node` can answer a type that no other field does, so the root also lists them: `@[ObjectType(adds: [User, Post])]`. `nodes` takes at most 1000 IDs.
+
+A field that looks one up by your own key calls `find` itself:
+
+```iyi examples/blog/schema.iyi
+  @[Field]
+  def user(ctx : AppCtx, id : ID) : User | GraphQLError | Nil
+    User.find(id.to_s, ctx)
+  end
+```
+
+## Echo a client's mutation ID
+
+Relay's `clientMutationId` is an argument and a getter like any other. The input takes it:
+
+```iyi interop/server.iyi
+  def initialize(@client_mutation_id : String?, @title : String, @topic : String = "posts")
+  end
+```
+
+The payload has it as a field, and the resolver passes it across:
+
+```iyi interop/server.iyi
+class AddPostPayload
+  @[Field]
+  getter client_mutation_id : String?
+
+  @[Field]
+  getter post : Post
+
+  def initialize(@client_mutation_id : String?, @post : Post)
+  end
+end
+```
 
 ## Make a slow field deferrable
 
@@ -121,14 +160,16 @@ OPTIONS = HTTPOptions.new(max_uploads: 5, max_batch: 10, heartbeat_ms: HEARTBEAT
 
 ## Filter and order a list
 
-`graphql_table` reads a type's stored fields and writes a filter input and an order input from them. Neither may name a field the viewer cannot read.
+`@[Table]` makes a filter input and an order input from a type's stored fields, the getters marked `@[Field]`. Neither may name a field the viewer cannot read.
 
 ```iyi site/samples/filters.iyi
+@[Table("films", key: "title")]
 class Film
-  graphql_type
-  graphql_table "films", key: "title"
-  field title : String
-  field year : Int32
+  @[Field]
+  getter title : String
+
+  @[Field]
+  getter year : Int32
 
   def initialize(@title : String, @year : Int32)
   end
@@ -137,8 +178,6 @@ end
 FILMS = {"Solaris" => 1972, "Stalker" => 1979, "Contact" => 1997, "Arrival" => 2016}
 
 class Query
-  graphql_type
-
   @[Field]
   def films(info : Call, page : Page, where : Filter(Film)? = nil, order_by : Array(Order(Film))? = nil) : Connection(Film) | GraphQLError
     films = FILMS.map { |title, year| Film.new(title, year) }
@@ -158,7 +197,18 @@ end
 {"data":{"films":{"totalCount":3,"nodes":[{"title":"Arrival","year":2016},{"title":"Contact","year":1997}]}}}
 ```
 
-`list` and `connection` answer from an array. `plan` answers the same query as SQL with bound arguments, for Postgres, MySQL or SQLite. [graphql-cql-iyi](https://jwaldrip.github.io/graphql-cql-iyi/) runs it on each of them, and adds relationships and aggregates that load in batches. A package of your own can implement the `Store` trait instead.
+A filter of your own is a class method. It gets the operator and the values, and answers conditions on stored fields:
+
+```iyi cql_test.iyi
+  # Either name; `email` is hidden from all but admins.
+  @[CustomFilter("handle", String, ["eq", "starts_with"])]
+  def self.by_handle(op : Op, values : Array(Datum)) : Where
+    either = [compare("nickName", op, values), compare("email", op, values)] of Where
+    any_of(either)
+  end
+```
+
+`list` and `connection` answer from an array. `plan` answers the same query as SQL with bound arguments, for Postgres, MySQL or SQLite. A database package builds each row through the type's `initialize`. [graphql-cql-iyi](https://jwaldrip.github.io/graphql-cql-iyi/) runs it on each of them, and adds relationships and aggregates that load in batches. A package of your own can implement the `Store` trait instead.
 
 ## Send a query as its hash
 

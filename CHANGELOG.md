@@ -1,5 +1,62 @@
 # Changelog
 
+## 0.2.0
+
+**Needs an iyi release that has the macro method `as_written`.** iyi 0.22.0 and 0.23.0-rc1 do not have it, and stop with `undefined macro method 'TypeNode#as_written'`. Stay on v0.1.1 until you can move iyi.
+
+The macros that declared a schema are gone, with no compatibility layer. A schema is now plain iyi types and annotations.
+
+- A class is the kind its use makes it. One that a field answers, with members marked `@[Field]`, is an object type. One that a field takes is an input type, whose fields are the arguments of `initialize`. One that a client reads a response into is data. `@[ObjectType]`, `@[InputType]` and `@[EnumType]` are written only for their options.
+- One class is never both an input and an output. `Engine.build` stops the program.
+- Your types can be private. A type or a default is looked up in the file that wrote it.
+- An object type's interfaces are read from `impl`.
+- The one `include` left is `GraphqlIyi::Dsl::Union`, on a union's struct.
+- A guard that would not run is a compile error: on an instance method, on a parent class or a trait, on a `@[TypeExtension]`, or a second one on the same type.
+- A field that answers a trait value that may be nil no longer overflows the stack.
+- A compile error about an argument names it `Query.find(by)`. It was `Query.find(by:)`.
+- `gqlgen` writes the new syntax. Generate your clients and stubs again.
+- A database package reads a row with `record_of(User, values)`, which calls the type's `initialize`.
+
+### Moving from 0.1.1
+
+| 0.1.1 | 0.2.0 |
+|---|---|
+| `graphql_type` | Nothing, or `@[ObjectType]` above the class for options |
+| `graphql_type "Person", description: "..."` | `@[ObjectType(name: "Person", description: "...")]` |
+| `graphql_type implements: [Node]` | Nothing. `impl Node for User` says it |
+| `graphql_type adds: [UserMore]`, `directives:`, `sdl:` | `@[ObjectType(adds: [UserMore])]`, `directives:`, `sdl:` |
+| `field name : String` in an object type | `@[Field]` above `getter name : String`, set in `initialize` |
+| `field name : String, description: "..."` | `@[Field(description: "...")]` above the getter |
+| `graphql_input` with `field name : String` | `getter name : String` and `def initialize(@name : String)` |
+| `graphql_input one_of: true` | `@[InputType(one_of: true)]`, each argument `@name : String? = nil` |
+| `field at : Day, default_value: "..."` in an input | `@[Arg(default_value: "...")] @at : Day = ...` in `initialize` |
+| `graphql_data` | Nothing. `initialize` takes each field |
+| `@[Values(names: {...})]` | `@[EnumType(names: {...})]` |
+| `trait Named : ObjectType` with `graphql_interface` | `@[InterfaceType]` above `trait Named` |
+| `graphql_interface implements: [Node]` | `@[InterfaceType(implements: [Node])]` above `trait Named : Node` |
+| `graphql_union User, Ship` | `@[UnionType(User, Ship)]` above the struct, and `include GraphqlIyi::Dsl::Union` in it |
+| `graphql_scalar "Date", specified_by: "..."` | `@[ScalarType(name: "Date", specified_by: "...")]` |
+| `graphql_extend User` | `@[TypeExtension]`, and `def initialize(@on : User)`. Write `getter on : User` if you call `on` |
+| `authorize AppCtx do \|ctx, user\|` | `@[Authorize]` above `def self.access(ctx : AppCtx, user : User?) : Access` |
+| `node_field AppCtx, User` | Your own `node` and `nodes`, which call `find_node(id, ctx, User)` and `find_nodes(ids, ctx, User)`, and `adds: [User]` on the root. [Copy them](examples/blog/schema.iyi) |
+| `expose User, AppCtx, user, id : ID` | `@[Field]` above `def user(ctx : AppCtx, id : ID) : User \| GraphQLError \| Nil`, which calls `User.find(id.to_s, ctx)` |
+| `client_mutation_id` in an input | `@client_mutation_id : String?` in `initialize` |
+| `client_mutation_id` in a payload | `@[Field]` above `getter client_mutation_id : String?` |
+| `graphql_table "users", key: "id", columns: {...}` | `@[Table("users", key: "id", columns: {...})]` |
+| `custom_filter "handle", String, ["eq"] do \|op, values\|` | `@[CustomFilter("handle", String, ["eq"])]` above `def self.by_handle(op : Op, values : Array(Datum)) : Where` |
+| `graphql_row`, `User.gql_record(values)` | `record_of(User, values)` |
+
+Arguments of `initialize` with a default go last, so an input's fields may change order in the printed schema. Queries do not notice.
+
+### What is refused
+
+- A bare method call as a default, `n : Int32 = few`. Write a literal, a constant, or a call on a type.
+- A constant by its short name as an annotation's option, `@[Field(description: TEXT)]`, which iyi stops with `undefined constant TEXT` in a module. Write the literal, or the full name of a `pub` constant.
+- A default of your own scalar that the schema cannot show. Write it as GraphQL too: `@[Arg(default_value: "\"2026-01-01\"")]`.
+- A subclass with fields of its own that is not `pub`, in another module than its parent. Make it `pub`, or move it beside its parent.
+- A resolver that answers `Sub.new` for a `Base`, when `Sub` has no `@[Field]` of its own. Answer `Sub.new.as(Base)`.
+- A relation as an annotation, in [graphql-cql-iyi](https://github.com/jwaldrip/graphql-cql-iyi). An annotation cannot add a method, so write the method, with one call in it.
+
 ## 0.1.1
 
 - The documentation builds on docs.iyi.dev. `Paged#connection` writes its return type, and `Dsl::Registry.no_error`, an internal helper, is no longer public.

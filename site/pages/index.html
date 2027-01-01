@@ -33,14 +33,14 @@
 <main id="main">
 <section class="hero">
   <h1>Your classes are the schema.</h1>
-  <p>graphql-iyi is a GraphQL server and client library for <a href="https://iyi.dev">iyi</a>. Mark a class with <code>graphql_type</code> and the compiler reads the GraphQL type from it.</p>
+  <p>graphql-iyi is a GraphQL server and client library for <a href="https://iyi.dev">iyi</a>. Mark a getter or a method with <code>@[Field]</code> and the compiler reads the GraphQL type from its class.</p>
   {{join}}
   <div class="start">
     <p>The engine answers over HTTP, WebSocket and server-sent events, and sends deferred fields as they are ready. <code>gqlgen</code> writes the typed client.</p>
     <sample lang="sh">
-iyi get github.com/jwaldrip/graphql-iyi --as graphql
+iyi get github.com/jwaldrip/graphql-iyi@v0.2.0 --as graphql
 </sample>
-    <p>With iyi 0.22.0 or later. <a href="docs/getting-started.html#a-server">A whole server</a> is one short file.</p>
+    <p>v0.2.0 needs an iyi release with the macro method <code>as_written</code>. iyi 0.22.0 <a href="docs/getting-started.html#install">does not have it</a>. <a href="docs/getting-started.html#a-server">A whole server</a> is one short file.</p>
   </div>
   <p class="aside">There is no second file to keep in step. The class is from the <a href="{{github}}/tree/main/examples/blog">blog example</a>. The type is what its engine prints, and CI fails if the two part ways. Lines with no band, such as <code>initialize</code>, never reach the schema.</p>
 </section>
@@ -71,19 +71,19 @@ iyi get github.com/jwaldrip/graphql-iyi --as graphql
   <div class="turns">
     <div class="turn stop">
       <div><line lang="iyi" src="probes/bad/undescribed.iyi">def me : User?</line></div>
-      <div><line lang="text" src="probes/bad/undescribed.err">Query.me: `Probes::Bad::Undescribed::User` has no `graphql_type`: add `graphql_type`</line></div>
+      <div><line lang="text" src="probes/bad/undescribed.err">Query.me: `Probes::Bad::Undescribed::User` has nothing to expose: mark a getter or method of it `@[Field]` (or mark it `@[ScalarType]`)</line></div>
     </div>
     <div class="turn stop">
-      <div><line lang="iyi" src="probes/bad/implements.iyi">graphql_type implements: [Named]</line></div>
-      <div><line lang="text" src="probes/bad/implements.err">says `implements: [Named]` and does not implement it: add `impl Named for User`</line></div>
+      <div><line lang="iyi" src="probes/bad/implements.iyi">@[InterfaceType(implements: [Node])]</line></div>
+      <div><line lang="text" src="probes/bad/implements.err">Probes::Bad::Implements::Named says `implements: [Node]` and does not implement it: write `trait Named : Node`</line></div>
     </div>
     <div class="turn stop">
-      <div><line lang="iyi" src="probes/bad/one_of.iyi">field name : String</line></div>
-      <div><line lang="text" src="probes/bad/one_of.err">By.name: every field of a `one_of` input is nullable: write `field name : String?`</line></div>
+      <div><line lang="iyi" src="probes/bad/one_of.iyi">def initialize(@name : String, @id : ID? = nil)</line></div>
+      <div><line lang="text" src="probes/bad/one_of.err">By.name: every field of a `one_of` input is nullable: write `@name : String? = nil`</line></div>
     </div>
     <div class="turn stop">
-      <div><line lang="iyi" src="probes/bad/getter.iyi">getter name : String</line></div>
-      <div><line lang="text" src="probes/bad/getter.err">Query.name: `@[Field]` on a getter marks the instance variable, not a method: write `field name : String`</line></div>
+      <div><line lang="iyi" src="probes/bad/getter.iyi">@name : String = "a"</line></div>
+      <div><line lang="text" src="probes/bad/getter.err">Query.name: `@[Field]` is on an instance variable nothing reads: write `getter name : String`</line></div>
     </div>
   </div>
 </section>
