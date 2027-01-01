@@ -54,7 +54,6 @@ Arguments of `initialize` with a default go last, so an input's fields may chang
 - A constant by its short name as an annotation's option, `@[Field(description: TEXT)]`, which iyi stops with `undefined constant TEXT` in a module. Write the literal, or the full name of a `pub` constant.
 - A default of your own scalar that the schema cannot show. Write it as GraphQL too: `@[Arg(default_value: "\"2026-01-01\"")]`.
 - A subclass with fields of its own that is not `pub`, in another module than its parent. Make it `pub`, or move it beside its parent.
-- A resolver that answers `Sub.new` for a `Base`, when `Sub` has no `@[Field]` of its own. Answer `Sub.new.as(Base)`.
 - A relation as an annotation, in [graphql-cql-iyi](https://github.com/jwaldrip/graphql-cql-iyi). An annotation cannot add a method, so write the method, with one call in it.
 
 ## 0.1.1

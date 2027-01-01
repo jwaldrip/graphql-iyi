@@ -72,6 +72,10 @@ private class Dog < Base
   end
 end
 
+# One with no fields of its own is answered as its parent.
+private class Bare < Base
+end
+
 private class Note
   @[Field]
   getter text : String = "n"
@@ -97,6 +101,17 @@ pub class Query
   @[Field]
   def pet(dog : Bool) : Base
     dog ? Dog.new : Base.new
+  end
+
+  # The subclass is what these return: iyi types the call by what it returns.
+  @[Field]
+  def bare : Base
+    Bare.new
+  end
+
+  @[Field]
+  def bare_or_none(none : Bool = false) : Base?
+    none ? nil : Bare.new
   end
 
   # A trait value that may be nil is the union of its implementers.

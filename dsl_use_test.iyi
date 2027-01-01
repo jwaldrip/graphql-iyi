@@ -49,6 +49,39 @@ test "a subclass with fields of its own is bound as itself, not as its parent" d
   assert_eq "{\"data\":{\"pet\":{\"id\":1}}}", answer("{ pet(dog: false) { id } }")
 end
 
+test "a subclass with no fields of its own is answered as its parent" do
+  assert_eq "{\"data\":{\"bare\":{\"__typename\":\"Base\",\"id\":1},\"a\":{\"__typename\":\"Base\"},\"b\":null}}", answer("{ bare { __typename id } a: bareOrNone { __typename } b: bareOrNone(none: true) { __typename } }")
+end
+
+class Account
+  @[Authorize]
+  def self.access(ctx : NoContext) : Access
+    Access.only("id")
+  end
+
+  @[Field]
+  getter id : Int32 = 1
+
+  @[Field]
+  getter secret : String = "s"
+end
+
+class Saver < Account
+end
+
+class Accounts
+  @[Field]
+  def one : Account
+    Saver.new
+  end
+end
+
+test "its parent's guard covers it" do
+  got = GraphqlIyi::Testing.run(GraphqlIyi::Engine.build(query: Accounts.new), "{ one { id secret } }").json
+  assert got.includes?("Not allowed to read secret."), got
+  assert !got.includes?("\"s\""), got
+end
+
 test "a client's data needs no annotation" do
   v = JSON.parse("{\"name\": \"f\"}")
   got = deferred(Fetched, v, "l")

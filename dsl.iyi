@@ -1275,7 +1275,11 @@ impl Binder for Reflect
     {% elsif decl.annotation(ObjectType) || decl.methods.any? { |m| m.annotation(Field) || (m.args.empty? && decl.instance_vars.any? { |x| x.name.stringify == m.name.stringify && x.annotation(Field) }) } %}
       bound_of(v)
     {% else %}
-      {% raise "`#{T}` has nothing to expose: mark a getter or method of it `@[Field]`" %}
+      # A subclass with no fields of its own is answered as its parent. A call is typed by
+      # what it returns, so `def x : Base` returning `Sub.new` brings a `Sub` here.
+      {% parent = T.ancestors.find { |x| !x.module? && (x.annotation(ObjectType) || x.methods.any? { |m| m.annotation(Field) || (m.args.empty? && x.instance_vars.any? { |iv| iv.name.stringify == m.name.stringify && iv.annotation(Field) }) }) } %}
+      {% raise "`#{T}` has nothing to expose: mark a getter or method of it `@[Field]`" unless parent %}
+      bind(v.as({{ T.as_written(parent) }}))
     {% end %}
     {% end %}
   end

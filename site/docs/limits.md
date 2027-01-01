@@ -37,7 +37,6 @@
 - **An annotation does not see your module's constants.** `@[Field(description: TEXT)]` stops with `undefined constant TEXT`. Write the literal, or the full name of a `pub` constant.
 - **A default of your own scalar has no GraphQL literal.** Write the one the schema should show: `@[Arg(default_value: "...")]`.
 - **A subclass with fields of its own must be `pub`** when its parent is in another module. The library cannot name it otherwise.
-- **A subclass with no fields of its own is answered as its parent.** Write `Sub.new.as(Base)`. A bare `Sub.new` is refused, because `Sub` has nothing to expose.
 - **`gqlgen` has no install command.** Keep [a small program](client.md#add-gqlgen-to-a-project) in your project.
 - **There are no database drivers here.** iyi downloads every requirement in a repository's one `iyi.mod`, so code that needs a driver is in a package of its own. `graphql/cql` writes the SQL, and [graphql-cql-iyi](https://jwaldrip.github.io/graphql-cql-iyi/) runs it.
 - **`iyi mod reach` shows sockets** for the whole package, even to a program that only runs an engine in process.
