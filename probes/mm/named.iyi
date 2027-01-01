@@ -1,0 +1,9 @@
+module mm/named
+
+import graphql/dsl::{InterfaceType, Field}
+
+@[InterfaceType]
+pub trait Named
+  @[Field]
+  abstract def label(loud : Bool = false) : String
+end

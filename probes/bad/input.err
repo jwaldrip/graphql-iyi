@@ -1,0 +1,1 @@
+Query.find(by): `Probes::Bad::Input::By` is not an input type: an input is read by `initialize`, whose arguments are its fields: write one (or mark it `@[ScalarType]`)

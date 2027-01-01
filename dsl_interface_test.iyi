@@ -4,22 +4,22 @@ import dsl::*
 import engine
 import sdl
 import testing
-import execution::{ObjectType}
+import execution
 
-trait Named : ObjectType
-  graphql_interface
+@[InterfaceType]
+trait Named
   @[Field]
   abstract def name : String
 end
 
+@[InterfaceType(implements: [Named])]
 trait Titled : Named
-  graphql_interface implements: [Named]
   @[Field]
   abstract def name : String
 end
 
+@[ObjectType]
 class Film
-  graphql_type implements: [Named, Titled]
 end
 
 impl Named for Film
@@ -32,8 +32,8 @@ end
 impl Titled for Film
 end
 
+@[ObjectType]
 class Query
-  graphql_type
   @[Field]
   def titled : Titled
     Film.new

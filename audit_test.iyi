@@ -17,17 +17,17 @@ import relay::{GlobalID}
 import wire::{Payload, GraphQLError, Incremental}
 import encoding::{Encoder, Decoder}
 import client::{Assembler}
-import execution::{ID, Values, Later, Source, Call}
+import execution::{ID, Later, Source, Call}
 import std/json::{JSON, Any}
 
-@[Values(open: true)]
+@[EnumType(open: true)]
 enum Color
   Red
   Unknown
 end
 
+@[ScalarType(specified_by: "https://example.com/point")]
 class Point
-  graphql_scalar specified_by: "https://example.com/point"
   getter x : Int32
 
   def initialize(@x : Int32)
@@ -45,26 +45,25 @@ class Point
   end
 end
 
+@[ObjectType]
 class Friend
-  graphql_type
-  field name : String
+  @[Field]
+  getter name : String
 
   def initialize(@name : String)
   end
 end
 
+@[ObjectType]
 class Hero
-  graphql_type
-
   @[Field]
   def friends : Array(Friend)
     [Friend.new("B"), Friend.new("D")]
   end
 end
 
+@[ObjectType]
 class Query
-  graphql_type
-
   @[Field]
   def color : Color?
     Color::Unknown
@@ -121,9 +120,8 @@ class Query
   end
 end
 
+@[ObjectType]
 class Mutation
-  graphql_type
-
   @[Field]
   def a : String
     "a"

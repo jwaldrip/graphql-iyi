@@ -16,9 +16,8 @@ import sse
 import sse::{Streams, SSETransport, SSEStreamTransport}
 import wire::{Context, NoContext, Request, Payload, GraphQLError, Incremental, Service, Sink, stream}
 
+@[ObjectType]
 class Query
-  graphql_type
-
   @[Field]
   def hello(name : String = "you") : String
     "hello, #{name}"
@@ -33,18 +32,16 @@ class Query
   end
 end
 
+@[ObjectType]
 class Mutation
-  graphql_type
-
   @[Field]
   def shout(word : String) : String
     word + "!"
   end
 end
 
+@[ObjectType]
 class Subscription
-  graphql_type
-
   def initialize(@bus : PubSub(String))
   end
 

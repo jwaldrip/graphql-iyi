@@ -5,13 +5,13 @@ import std/json::{Any}
 import wire::{GraphQLError}
 import schema::{TypeRef, FieldDef}
 import ast::{TypeKind}
-import execution::{ObjectType, Call, ID}
-import dsl::{graphql_type, graphql_interface, field, Field, Registry, Page}
+import execution::{ObjectLike, Call, ID}
+import dsl::{ObjectType, InterfaceType, Field, Registry, Page, name_of}
 
 # Relay's object identification: an object one `ID` finds again. Write the type's `id` in
 # `impl Node for User`, as `GlobalID.new("User", key).to_id`.
-pub trait Node : ObjectType
-  graphql_interface description: "An object with a globally unique ID."
+@[InterfaceType(description: "An object with a globally unique ID.")]
+pub trait Node
   @[Field]
   abstract def id : ID
 end
@@ -39,12 +39,16 @@ pub struct GlobalID
 end
 
 # Where a page sits in its list, as the connections specification names it.
+@[ObjectType]
 pub struct PageInfo
-  graphql_type
-  field has_next_page : Bool
-  field has_previous_page : Bool
-  field start_cursor : String?
-  field end_cursor : String?
+  @[Field]
+  getter has_next_page : Bool
+  @[Field]
+  getter has_previous_page : Bool
+  @[Field]
+  getter start_cursor : String?
+  @[Field]
+  getter end_cursor : String?
 
   def initialize(@has_next_page : Bool, @has_previous_page : Bool, @start_cursor : String?, @end_cursor : String?)
   end
@@ -59,7 +63,7 @@ pub struct Edge(T)
   end
 
   def self.gql_name : String
-    T.gql_name + "Edge"
+    name_of(T) + "Edge"
   end
 
   def self.gql_describe(reg : Registry) : Nil
@@ -70,7 +74,7 @@ pub struct Edge(T)
   end
 end
 
-impl ObjectType for Edge(T) forall T
+impl ObjectLike for Edge(T) forall T
   def gql_type : String
     Edge(T).gql_name
   end
@@ -180,7 +184,7 @@ pub class Connection(T)
   end
 
   def self.gql_name : String
-    T.gql_name + "Connection"
+    name_of(T) + "Connection"
   end
 
   def self.gql_describe(reg : Registry) : Nil
@@ -193,7 +197,7 @@ pub class Connection(T)
   end
 end
 
-impl ObjectType for Connection(T) forall T
+impl ObjectLike for Connection(T) forall T
   def gql_type : String
     Connection(T).gql_name
   end
@@ -208,25 +212,6 @@ impl ObjectType for Connection(T) forall T
   end
 end
 
-# Relay's mutation convention, one line in the input and one in the payload: the input
-# takes an optional `clientMutationId`, and the payload answers the one it was given.
-#
-#     class AddShipInput
-#       graphql_input
-#       client_mutation_id
-#       field name : String
-#     end
-#
-#     class AddShipPayload
-#       graphql_type
-#       client_mutation_id
-#       def initialize(@client_mutation_id : String?)
-#       end
-#     end
-pub macro client_mutation_id
-  ::GraphqlIyi::Dsl.field client_mutation_id : ::String?
-end
-
 # The most IDs `Query.nodes` looks up in one selection. `Limits` also charges the
 # length of the list to the operation's cost.
 MAX_NODES = 1000
@@ -237,41 +222,29 @@ pub def refused_nodes(asked : Int32) : GraphQLError?
   GraphQLError.new("nodes takes at most #{MAX_NODES} ids, not #{asked}.", "BAD_USER_INPUT")
 end
 
-# `Query.node(id:)` and `Query.nodes(ids:)` over types that write
-# `def self.find(key : String, ctx : AppCtx) : T | GraphQLError | Nil`.
-# A type whose `find` answers a `Later` needs a hand-written `node` that maps it.
-pub macro node_field(context, *types)
-  @[::GraphqlIyi::Dsl::Field(description: "Fetches an object by its global ID.")]
-  def node(ctx : {{ context }}, id : ::GraphqlIyi::Execution::ID) : ::GraphqlIyi::Relay::Node | ::GraphqlIyi::Wire::GraphQLError | Nil
-    g = ::GraphqlIyi::Relay::GlobalID.decode(id)
-    return g if g.is_a?(::GraphqlIyi::Wire::GraphQLError)
-    {% for t in types %}
-      return {{ t }}.find(g.key, ctx) if g.type == {{ t }}.gql_name
-    {% end %}
-    nil
-  end
-  @[::GraphqlIyi::Dsl::Field(description: "Fetches objects by their global IDs, null where there is none.")]
-  def nodes(ctx : {{ context }}, ids : Array(::GraphqlIyi::Execution::ID)) : Array(::GraphqlIyi::Relay::Node | ::GraphqlIyi::Wire::GraphQLError | Nil) | ::GraphqlIyi::Wire::GraphQLError
-    refused = ::GraphqlIyi::Relay.refused_nodes(ids.size)
-    return refused if refused
-    found = [] of ::GraphqlIyi::Relay::Node | ::GraphqlIyi::Wire::GraphQLError | Nil
-    ids.each { |id| found << node(ctx, id); nil }
-    found
-  end
-
-  # The listed types are in the schema even when no other field answers one.
-  def self.gql_reach(reg : ::GraphqlIyi::Dsl::Registry) : Nil
-    {% for t in types %}
-      reg.describe({{ t }})
-    {% end %}
-  end
+# What `Query.node(id:)` answers, over types that write
+# `def self.find(key : String, ctx : AppCtx) : T | GraphQLError | Nil`:
+#
+#     @[Field(description: "Fetches an object by its global ID.")]
+#     def node(ctx : AppCtx, id : ID) : Node | GraphQLError | Nil
+#       find_node(id, ctx, User, Post)
+#     end
+#
+# and `adds: [User, Post]` on the root, for types no other field answers.
+pub def find_node(id : ID, ctx : C, *types : *T) : Node | GraphQLError | Nil forall C, T
+  g = GlobalID.decode(id)
+  return g if g.is_a?(GraphQLError)
+  {% for i in 0...T.size %}
+    return types[{{ i }}].find(g.key, ctx) if g.type == name_of(types[{{ i }}])
+  {% end %}
+  nil
 end
 
-# `expose User, AppCtx, user, id : ID`: the field `user(id: ID!): User`, answered by
-# `User.find`.
-pub macro expose(type, context, as_name, by)
-  @[::GraphqlIyi::Dsl::Field]
-  def {{ as_name }}(ctx : {{ context }}, {{ by }}) : {{ type }} | ::GraphqlIyi::Wire::GraphQLError | Nil
-    {{ type }}.find({{ by.var }}.to_s, ctx)
-  end
+# What `Query.nodes(ids:)` answers, null where there is none.
+pub def find_nodes(ids : Array(ID), ctx : C, *types : *T) : Array(Node | GraphQLError | Nil) | GraphQLError forall C, T
+  refused = refused_nodes(ids.size)
+  return refused if refused
+  found = [] of Node | GraphQLError | Nil
+  ids.each { |id| found << find_node(id, ctx, *types); nil }
+  found
 end

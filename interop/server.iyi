@@ -9,9 +9,9 @@ import std/text
 import std/tuple
 import std/json::{Any}
 import graphql/dsl::*
-import graphql/execution::{ObjectType, ID, Later, Call, Source}
+import graphql/execution::{ID, Later, Call, Source}
 import graphql/wire::{Context, GraphQLError, UploadFile}
-import graphql/relay::{Node, GlobalID, Connection, node_field, client_mutation_id}
+import graphql/relay::{Node, GlobalID, Connection, find_node, find_nodes}
 import graphql/pubsub::{PubSub}
 import graphql/documents::{PersistedQueries}
 import graphql/http/options::{HTTPOptions}
@@ -49,9 +49,10 @@ end
 # A tuple: a constant the server reaches from several threads must be `Share`.
 TITLES = {"Alpha", "Beta", "Gamma", "Delta", "Epsilon"}
 
+@[ObjectType]
 class Post
-  graphql_type implements: [Node]
-  field title : String
+  @[Field]
+  getter title : String
 
   def initialize(@key : String, @title : String)
   end
@@ -89,36 +90,50 @@ impl Node for Post
   end
 end
 
+@[ObjectType]
 struct PostAdded
-  graphql_type
-  field title : String
+  @[Field]
+  getter title : String
 
   def initialize(@title : String)
   end
 end
 
+@[InputType]
 class AddPostInput
-  graphql_input
-  client_mutation_id
-  field title : String
-  field topic : String = "posts"
+  getter client_mutation_id : String?
+  getter title : String
+  getter topic : String
+
+  def initialize(@client_mutation_id : String?, @title : String, @topic : String = "posts")
+  end
 end
 
+@[ObjectType]
 class AddPostPayload
-  graphql_type
-  client_mutation_id
-  field post : Post
+  @[Field]
+  getter client_mutation_id : String?
+
+  @[Field]
+  getter post : Post
 
   def initialize(@client_mutation_id : String?, @post : Post)
   end
 end
 
+@[ObjectType(name: "UploadedFile")]
 struct Upload
-  graphql_type "UploadedFile"
-  field filename : String
-  field content_type : String
-  field size : Int32
-  field text : String
+  @[Field]
+  getter filename : String
+
+  @[Field]
+  getter content_type : String
+
+  @[Field]
+  getter size : Int32
+
+  @[Field]
+  getter text : String
 
   def initialize(file : UploadFile)
     @filename = file.filename
@@ -128,9 +143,17 @@ struct Upload
   end
 end
 
+@[ObjectType(adds: [Post])]
 class Query
-  graphql_type
-  node_field AppCtx, Post
+  @[Field(description: "Fetches an object by its global ID.")]
+  def node(ctx : AppCtx, id : ID) : Node | GraphQLError | Nil
+    find_node(id, ctx, Post)
+  end
+
+  @[Field(description: "Fetches objects by their global IDs, null where there is none.")]
+  def nodes(ctx : AppCtx, ids : Array(ID)) : Array(Node | GraphQLError | Nil) | GraphQLError
+    find_nodes(ids, ctx, Post)
+  end
 
   def initialize(@bus : PubSub(PostAdded))
   end
@@ -182,9 +205,8 @@ class Query
   end
 end
 
+@[ObjectType]
 class Mutation
-  graphql_type
-
   def initialize(@bus : PubSub(PostAdded))
   end
 
@@ -205,9 +227,8 @@ class Mutation
   end
 end
 
+@[ObjectType]
 class Subscription
-  graphql_type
-
   def initialize(@bus : PubSub(PostAdded))
   end
 

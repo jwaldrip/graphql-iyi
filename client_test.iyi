@@ -17,20 +17,28 @@ import wire::{Service, Sink, Request, Payload, GraphQLError, Context, NoContext,
 
 # ---- the server -------------------------------------------------------------
 
+@[ObjectType]
 class Actor
-  graphql_type
-  field name : String
-  field motto : String?
+  @[Field]
+  getter name : String
+
+  @[Field]
+  getter motto : String?
 
   def initialize(@name : String, @motto : String? = nil)
   end
 end
 
+@[ObjectType]
 class Film
-  graphql_type
-  field title : String
-  field tagline : String?
-  field rating : Float64?
+  @[Field]
+  getter title : String
+
+  @[Field]
+  getter tagline : String?
+
+  @[Field]
+  getter rating : Float64?
 
   def initialize(@title : String)
     @tagline = nil
@@ -69,9 +77,8 @@ end
 impl Context for AppCtx
 end
 
+@[ObjectType]
 class Query
-  graphql_type
-
   @[Field]
   def film(id : ID) : Film?
     id.value == "0" ? nil : Film.new("film " + id.value)
@@ -88,9 +95,10 @@ class Query
   end
 end
 
+@[ObjectType]
 class Tick
-  graphql_type
-  field n : Int32
+  @[Field]
+  getter n : Int32
 
   def initialize(@n : Int32)
   end
@@ -101,9 +109,8 @@ class Tick
   end
 end
 
+@[ObjectType]
 class Subscription
-  graphql_type
-
   @[Field]
   def ticks : Source(Tick)
     c = Channel(Tick).new(3)
@@ -190,14 +197,20 @@ pub struct FilmQuery
   end
 end
 
+@[DataType]
 pub struct FilmData
-  graphql_data
-  field film : FilmDataFilm?
+  getter film : FilmDataFilm?
+
+  def initialize(@film : FilmDataFilm?)
+  end
 end
 
 pub struct FilmDataFilm
-  field title : String
-  field cast : Array(FilmDataFilmCast)
+  @[Field]
+  getter title : String
+
+  @[Field]
+  getter cast : Array(FilmDataFilmCast)
   getter extra : Extra?
   getter outer : Outer?
 
@@ -215,20 +228,27 @@ pub struct FilmDataFilm
   end
 end
 
+@[DataType]
 pub struct FilmDataFilmCast
-  graphql_data
-  field name : String
+  getter name : String
+
+  def initialize(@name : String)
+  end
 end
 
 # Every field may be null, so only their presence tells an arrival.
+@[DataType]
 pub struct Extra
-  graphql_data
-  field tagline : String?
-  field rating : Float64?
+  getter tagline : String?
+  getter rating : Float64?
+
+  def initialize(@tagline : String?, @rating : Float64?)
+  end
 end
 
 pub struct Outer
-  field cast : Array(OuterCast)
+  @[Field]
+  getter cast : Array(OuterCast)
   getter inner : Inner?
 
   def initialize(@cast : Array(OuterCast), @inner : Inner?)
@@ -243,14 +263,20 @@ pub struct Outer
   end
 end
 
+@[DataType]
 pub struct OuterCast
-  graphql_data
-  field motto : String?
+  getter motto : String?
+
+  def initialize(@motto : String?)
+  end
 end
 
+@[DataType]
 pub struct Inner
-  graphql_data
-  field slow : String?
+  getter slow : String?
+
+  def initialize(@slow : String?)
+  end
 end
 
 def show(r : Result(FilmData)) : String
@@ -334,33 +360,49 @@ end
 
 # ---- decode failures --------------------------------------------------------
 
+@[DataType]
 pub struct WrongData
-  graphql_data
-  field film : WrongFilm?
+  getter film : WrongFilm?
+
+  def initialize(@film : WrongFilm?)
+  end
 end
 
+@[DataType]
 pub struct WrongFilm
-  graphql_data
-  field cast : Array(WrongActor)
+  getter cast : Array(WrongActor)
+
+  def initialize(@cast : Array(WrongActor))
+  end
 end
 
+@[DataType]
 pub struct WrongActor
-  graphql_data
-  field name : Int32
+  getter name : Int32
+
+  def initialize(@name : Int32)
+  end
 end
 
+@[DataType]
 pub struct Strict
-  graphql_data
-  field tagline : String
+  getter tagline : String
+
+  def initialize(@tagline : String)
+  end
 end
 
+@[DataType]
 pub struct LateData
-  graphql_data
-  field film : LateFilm?
+  getter film : LateFilm?
+
+  def initialize(@film : LateFilm?)
+  end
 end
 
 pub struct LateFilm
-  field title : String
+  @[Field]
+  getter title : String
   getter extra : Strict?
 
   def initialize(@title : String, @extra : Strict?)
@@ -411,14 +453,20 @@ test "a failed fragment never reads and its error is reported, in both formats" 
   end
 end
 
+@[DataType]
 pub struct TitleData
-  graphql_data
-  field films : Array(TitleFilm)
+  getter films : Array(TitleFilm)
+
+  def initialize(@films : Array(TitleFilm))
+  end
 end
 
+@[DataType]
 pub struct TitleFilm
-  graphql_data
-  field title : String
+  getter title : String
+
+  def initialize(@title : String)
+  end
 end
 
 test "stream items grow the list, in both formats" do
@@ -435,10 +483,13 @@ test "stream items grow the list, in both formats" do
   end
 end
 
+@[DataType]
 pub struct MaybeExtra
-  graphql_data
-  field tagline : String?
-  field rating : Maybe(Float64?)
+  getter tagline : String?
+  getter rating : Maybe(Float64?)
+
+  def initialize(@tagline : String?, @rating : Maybe(Float64?))
+  end
 end
 
 pub struct BareExtra
@@ -452,9 +503,12 @@ pub struct BareExtra
   end
 end
 
+@[DataType]
 pub struct InlineData
-  graphql_data
-  field film : InlineFilm?
+  getter film : InlineFilm?
+
+  def initialize(@film : InlineFilm?)
+  end
 end
 
 pub struct InlineFilm
@@ -490,7 +544,8 @@ pub struct Hit
 end
 
 pub struct HitFragment
-  field cast : Array(Hit)
+  @[Field]
+  getter cast : Array(Hit)
 
   def initialize(@cast : Array(Hit))
   end
@@ -503,9 +558,12 @@ pub struct HitFragment
   end
 end
 
+@[DataType]
 pub struct HitData
-  graphql_data
-  field film : HitFilm?
+  getter film : HitFilm?
+
+  def initialize(@film : HitFilm?)
+  end
 end
 
 pub struct HitFilm
@@ -561,15 +619,21 @@ end
 
 # ---- subscriptions, broken responses, testing helpers -----------------------
 
+@[DataType]
 pub struct TickData
-  graphql_data
-  field ticks : TickDataTicks
+  getter ticks : TickDataTicks
+
+  def initialize(@ticks : TickDataTicks)
+  end
 end
 
+@[DataType]
 pub struct TickDataTicks
-  graphql_data
-  field n : Int32
-  field odd : String?
+  getter n : Int32
+  getter odd : String?
+
+  def initialize(@n : Int32, @odd : String?)
+  end
 end
 
 def ticks(take : Int32) : Array(String)
@@ -619,9 +683,12 @@ test "a result that fits nowhere is an error" do
   assert_eq "BAD_RESPONSE", all.errors[0].code
 end
 
+@[DataType]
 pub struct ViewerData
-  graphql_data
-  field viewer : String
+  getter viewer : String
+
+  def initialize(@viewer : String)
+  end
 end
 
 test "typed operations run against the engine with a context of their own" do

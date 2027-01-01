@@ -12,7 +12,7 @@ import ast
 import ast::{Document, Definition, Selection, Directive, VariableDefinition, OperationDefinition, OperationKind, FragmentDefinition, FragmentSpread, InlineFragment}
 import validation/limits
 import validation/limits::{Limits}
-import execution::{ObjectType}
+import execution
 import wire::{Context, NoContext, GraphQLError}
 
 # Counts the resolvers that ran in one request.
@@ -27,8 +27,8 @@ end
 impl Context for Ran
 end
 
+@[ObjectType]
 class Query
-  graphql_type
   @[Field]
   def node(ctx : Ran) : Node
     ctx.count += 1
@@ -70,14 +70,14 @@ class Query
   end
 end
 
-trait Priced : ObjectType
-  graphql_interface
+@[InterfaceType]
+trait Priced
   @[Field]
   abstract def worth : Int32
 end
 
+@[ObjectType]
 class Dear
-  graphql_type implements: [Priced]
 end
 
 impl Priced for Dear
@@ -87,8 +87,8 @@ impl Priced for Dear
   end
 end
 
+@[ObjectType(name: "Node")]
 class Node
-  graphql_type "Node"
   @[Field]
   def child : Node
     Node.new

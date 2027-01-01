@@ -1,25 +1,29 @@
 module blog/users
 
 # A user. It cannot name a post: posts import users, and imports form a DAG.
-# `blog/posts` adds `posts` to it with `graphql_extend`.
+# `blog/posts` adds `posts` to it with a `@[TypeExtension]`.
 
 import graphql/dsl::*
-import graphql/execution::{ObjectType, ID}
+import graphql/execution::{ID}
 import graphql/relay::{Node, GlobalID}
 import blog/app_ctx::{AppCtx}
 import blog/store::{UserRow}
 
+@[ObjectType(description: "Someone who writes")]
 pub class User
-  graphql_type implements: [Node], description: "Someone who writes"
-
   # Only the user may read their own email.
-  authorize AppCtx do |ctx, user|
+  @[Authorize]
+  def self.access(ctx : AppCtx, user : User?) : Access
     user && ctx.viewer == user.key ? Access.all : Access.only("id", "name", "posts")
   end
 
   getter key : String
-  field name : String
-  field email : String?
+
+  @[Field]
+  getter name : String
+
+  @[Field]
+  getter email : String?
 
   def initialize(row : UserRow)
     @key = row.key

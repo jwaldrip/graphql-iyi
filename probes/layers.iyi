@@ -7,8 +7,8 @@ import graphql/wire::{Request, Payload, Service, stream}
 import std/digest::{SHA256}
 import std/json::{JSON, Any}
 
+@[ObjectType]
 class Query
-  graphql_type
   @[Field]
   def hi : String
     "x"

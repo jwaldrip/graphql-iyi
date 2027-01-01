@@ -1,28 +1,21 @@
 module bad/raw_union
-
-# A union written as an iyi union instead of a `graphql_union` struct.
 import graphql/dsl::*
 import graphql/engine
-
+import graphql/execution::{ID}
+@[ObjectType]
 class User
-  graphql_type
-  field name : String = "ada"
-
-  def initialize
-  end
+  @[Field]
+  getter name : String = "a"
 end
 
+@[ObjectType]
 class Post
-  graphql_type
-  field title : String = "hello"
-
-  def initialize
-  end
+  @[Field]
+  getter title : String = "a"
 end
 
+@[ObjectType]
 class Query
-  graphql_type
-
   @[Field]
   def search(post : Bool) : User | Post
     post ? Post.new : User.new

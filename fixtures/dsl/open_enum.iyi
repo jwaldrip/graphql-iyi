@@ -3,9 +3,10 @@ module fixtures/dsl/open_enum
 # An open enum declared away from the program's root module, for `dsl_open_enum_test.iyi`:
 # codegen puts every enum in a generated module.
 
-import execution::{Values}
+import dsl::{EnumType}
+import execution
 
-@[Values(open: true)]
+@[EnumType(open: true)]
 pub enum Shade
   Red
   Unknown

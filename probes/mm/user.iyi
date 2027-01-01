@@ -1,0 +1,182 @@
+module mm/user
+
+# Private types, an enum named as the prelude's `Channel`, a constant and a string that
+# holds a type's name: all written in this module, and read from `mmain.iyi`.
+
+import graphql/dsl::*
+import graphql/execution::{ID}
+import graphql/relay::{Node, GlobalID}
+import graphql/wire::{Context, GraphQLError}
+import std/json::{Any}
+import mm/named::{Named}
+
+LIMIT = 4
+
+private enum Channel
+  Web
+  Mail
+end
+
+@[EnumType(names: {"Admin" => "SUPERUSER"})]
+private enum Role
+  Admin
+  Guest
+end
+
+@[ScalarType(name: "Date")]
+private struct Day
+  def initialize(@text : String)
+  end
+
+  def self.parse(v : Any) : Day | GraphQLError
+    s = v.as_s?
+    s ? Day.new(s) : GraphQLError.new("Expected a date.", "BAD_USER_INPUT")
+  end
+
+  def serialize : Any | GraphQLError
+    Any.new(@text)
+  end
+end
+
+private class Via
+  getter channel : Channel
+  getter days : Array(Day)
+
+  # A scalar's iyi default has no GraphQL literal of its own: `default_value:` writes it.
+  def initialize(@[Arg(description: "where")] @channel : Channel = Channel::Mail, @[Arg(default_value: "[\"2026-01-01\"]")] @days : Array(Day) = [Day.new("2026-01-01")])
+  end
+end
+
+@[InputType(one_of: true)]
+private class Pick
+  getter id : Int32?
+  getter called : String?
+
+  def initialize(@id : Int32? = nil, @called : String? = nil)
+  end
+end
+
+@[InterfaceType(implements: [Named])]
+trait Titled : Named
+  @[Field]
+  abstract def label(loud : Bool = false) : String
+
+  @[Field]
+  abstract def title : String
+end
+
+private class Post
+  @[Field]
+  getter title : String
+
+  def initialize(@title : String)
+  end
+
+  @[Field]
+  def sent(via : Via, n : Int32 = LIMIT, role : Role? = Role::Guest, pick : Pick? = nil, also : Array(Channel) = [Channel::Web], text : String = "Role::Admin 'x' \"Day\"") : String
+    "#{via.channel} #{via.days.size} #{n} #{role} #{pick ? pick.called : "-"} #{also.size} #{text}"
+  end
+
+  @[Field]
+  def me : Post
+    self
+  end
+
+  @[Field]
+  def via : Channel
+    Channel::Mail
+  end
+end
+
+impl Named for Post
+  @[Field]
+  def label(loud : Bool = false) : String
+    loud ? "POST" : "post"
+  end
+end
+
+impl Titled for Post
+  @[Field]
+  def author : User
+    User.new
+  end
+
+  @[Field]
+  def shout(mark : String = "!") : String?
+    "name of #{@title}#{mark}"
+  end
+end
+
+private class Ghost
+  @[Field]
+  def boo : Bool
+    true
+  end
+end
+
+impl Named for Ghost
+  @[Field]
+  def label(loud : Bool = false) : String
+    "ghost"
+  end
+end
+
+@[UnionType(User, Post)]
+private struct Found
+  include GraphqlIyi::Dsl::Union
+end
+
+pub class Ctx
+  def initialize
+  end
+end
+
+impl Context for Ctx
+end
+
+@[ObjectType(name: "Person", adds: [Ghost])]
+pub class User
+  def initialize
+  end
+
+  @[Field]
+  def mail : String
+    "a@b.c"
+  end
+
+  @[Field]
+  def posts : Array(Post)
+    [Post.new("a")]
+  end
+
+  @[Field]
+  def found : Array(Found)
+    [Found.new(User.new), Found.new(Post.new("p"))]
+  end
+
+  def self.find(key : String, ctx : Ctx) : User | GraphQLError | Nil
+    key == "1" ? User.new : nil
+  end
+end
+
+impl Named for User
+  @[Field]
+  def label(loud : Bool = false) : String
+    "user"
+  end
+end
+
+impl Node for User
+  @[Field]
+  def id : ID
+    GlobalID.new("Person", "1").to_id
+  end
+end
+
+pub def everyone : Array(Named)
+  r = [] of Named
+  r << User.new
+  r << Post.new("z")
+  r << Ghost.new
+  r
+end

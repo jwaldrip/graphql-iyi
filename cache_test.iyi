@@ -7,25 +7,31 @@ import cache
 import cache::{CacheHints}
 import wire::{Request, Payload, Service, GraphQLError, Incremental, stream}
 
+@[ObjectType(directives: "@cacheControl(maxAge: 300, scope: PRIVATE)")]
 class Secret
-  graphql_type directives: "@cacheControl(maxAge: 300, scope: PRIVATE)"
-  field code : String = "s", directives: "@cacheControl(maxAge: 300)"
+  @[Field(directives: "@cacheControl(maxAge: 300)")]
+  getter code : String = "s"
 end
 
+@[ObjectType(directives: "@cacheControl(maxAge: 120)")]
 class Book
-  graphql_type directives: "@cacheControl(maxAge: 120)"
-  field title : String = "t", directives: "@cacheControl(maxAge: 30)"
-  field pages : Int32 = 3, directives: "@cacheControl(maxAge: 90)"
-  field draft : String = "d"
+  @[Field(directives: "@cacheControl(maxAge: 30)")]
+  getter title : String = "t"
+
+  @[Field(directives: "@cacheControl(maxAge: 90)")]
+  getter pages : Int32 = 3
+
+  @[Field]
+  getter draft : String = "d"
 end
 
+@[UnionType(Book, Secret)]
 struct Hit
-  graphql_union Book, Secret
+  include GraphqlIyi::Dsl::Union
 end
 
+@[ObjectType]
 class Query
-  graphql_type
-
   @[Field]
   def book : Book
     Book.new

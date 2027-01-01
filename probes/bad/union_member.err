@@ -1,0 +1,1 @@
+union Probes::Bad::UnionMember::Hit: member `Probes::Bad::UnionMember::User` is not an object type: mark a getter or method of it `@[Field]`

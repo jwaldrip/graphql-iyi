@@ -2,6 +2,7 @@ module cql/memory
 
 import std/text
 import std/time::{Time}
+import cql/model::{Row}
 import cql/tree::{Datum, Op, Where, Compare, All, AnyOf, Not, Raw, Record}
 import cql/model::{Table, OrderKey, Kind}
 
@@ -147,7 +148,7 @@ end
 # Rows ordered by *keys*, equal ones as they came.
 pub def arrange(items : Array(T), keys : Array(OrderKey)) : Array(T) forall T
   return items if keys.empty?
-  items.sorted { |a, b| between(a, b, keys) }
+  items.sorted { |a, b| between(Row(T).new(a), Row(T).new(b), keys) }
 end
 
 private def between(a : Record, b : Record, keys : Array(OrderKey)) : Int32

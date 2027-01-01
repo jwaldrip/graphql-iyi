@@ -2,17 +2,17 @@
 module fixtures/codegen/stubs/server
 
 import dsl::*
-import execution::{ObjectType, ID, Source, Values}
+import execution::{ID, Source}
 import wire::{GraphQLError}
 import std/json::{Any}
 
-@[Values(name: "level", description: "Read by a directive alone.")]
+@[EnumType(name: "level", description: "Read by a directive alone.")]
 pub enum Level
   Low
   High
 end
 
-@[Values(name: "type", names: {"NilValue" => "nil", "IsAValue" => "is_a", "RespondsToValue" => "responds_to", "AsValue" => "as", "Unknown" => "Unknown", "Unknown2" => "UNKNOWN", "End" => "end", "Self" => "self", "Class" => "class", "String" => "String", "AB2" => "a_b", "X" => "_x", "V12" => "v1"}, descriptions: {"AB2" => "Lower."}, deprecated: {"X" => "old"}, value_directives: {"V12" => "@tag(name: \"v1\")"})]
+@[EnumType(name: "type", names: {"NilValue" => "nil", "IsAValue" => "is_a", "RespondsToValue" => "responds_to", "AsValue" => "as", "Unknown" => "Unknown", "Unknown2" => "UNKNOWN", "End" => "end", "Self" => "self", "Class" => "class", "String" => "String", "AB2" => "a_b", "X" => "_x", "V12" => "v1"}, descriptions: {"AB2" => "Lower."}, deprecated: {"X" => "old"}, value_directives: {"V12" => "@tag(name: \"v1\")"})]
 pub enum Type
   NilValue
   IsAValue
@@ -31,8 +31,8 @@ pub enum Type
   V12
 end
 
+@[ScalarType]
 pub struct Date
-  graphql_scalar
   getter value : Any
 
   def initialize(@value : Any)
@@ -47,8 +47,8 @@ pub struct Date
   end
 end
 
+@[ScalarType(name: "unsafe", directives: "@tag(name: \"scalar\")")]
 pub struct Unsafe
-  graphql_scalar "unsafe", directives: "@tag(name: \"scalar\")"
   getter value : Any
 
   def initialize(@value : Any)
@@ -63,9 +63,8 @@ pub struct Unsafe
   end
 end
 
-pub trait Node : ObjectType
-  graphql_interface name: "node"
-
+@[InterfaceType(name: "node")]
+pub trait Node
   @[Field]
   abstract def id : ID | GraphQLError
 
@@ -79,9 +78,8 @@ pub trait Node : ObjectType
   abstract def one : Node? | GraphQLError
 end
 
+@[InterfaceType(implements: [Node])]
 pub trait Pet : Node
-  graphql_interface implements: [Node]
-
   @[Field]
   abstract def id : ID | GraphQLError
 
@@ -104,45 +102,60 @@ pub trait Pet : Node
   abstract def name(short : Bool? = false) : String? | GraphQLError
 end
 
-pub trait Lonely : ObjectType
-  graphql_interface name: "lonely"
-
+@[InterfaceType(name: "lonely")]
+pub trait Lonely
   @[Field]
   abstract def begin_ : Int32? | GraphQLError
 end
 
+@[InputType(name: "group_in", directives: "@tag(name: \"input\")")]
 pub class GroupIn
-  graphql_input name: "group_in", directives: "@tag(name: \"input\")"
-  field x : Int32?, directives: "@tag(name: \"x\")"
+  getter x : Int32?
+
+  def initialize(*, @[Arg(directives: "@tag(name: \"x\")")] @x : Int32?)
+  end
 end
 
+@[InputType(name: "in")]
 pub class In
-  graphql_input name: "in"
-  field in_ : In?
-  field nil_ : Int32? = 3
-  field type_ : Type? = Type::End
-  field array : Array(Type)? = [Type::NilValue, Type::Self] of Type, name: "Array"
-  field float : Float64? = 2.5_f64
-  field if_ : Array(String?)?, default_value: "[\"a\"]"
-  field x_gql_values : Int32?, name: "gql_values"
-  field h : Int32?
-  field v : Int32?
+  getter in_ : In?
+  getter nil_ : Int32?
+  getter type_ : Type?
+  getter array : Array(Type)?
+  getter float : Float64?
+  getter if_ : Array(String?)?
+  getter x_gql_values : Int32?
+  getter h : Int32?
+  getter v : Int32?
+
+  def initialize(*, @in_ : In?, @nil_ : Int32? = 3, @type_ : Type? = Type::End, @[Arg(name: "Array")] @array : Array(Type)? = [Type::NilValue, Type::Self] of Type, @float : Float64? = 2.5_f64, @[Arg(default_value: "[\"a\"]")] @if_ : Array(String?)?, @[Arg(name: "gql_values")] @x_gql_values : Int32?, @h : Int32?, @v : Int32?)
+  end
 end
 
+@[UnionType(Group, Defer, Out, name: "u", directives: "@tag(name: \"union\")")]
 pub struct U
-  graphql_union Group, Defer, Out, name: "u", directives: "@tag(name: \"union\")"
+  include GraphqlIyi::Dsl::Union
 end
 
 pub class Dog
-  graphql_type implements: [Pet, Node]
+  @[Field]
+  getter id : ID
 
-  field id : ID
-  field self_ : Dog
-  field as_ : Array(Node)
-  field one : Group?
-  field mate : Dog?
+  @[Field]
+  getter self_ : Dog
+
+  @[Field]
+  getter as_ : Array(Node)
+
+  @[Field]
+  getter one : Group?
+
+  @[Field]
+  getter mate : Dog?
+
   # gqlgen: `Dog.litter` is `[Dog!]!` in the schema; iyi needs `Pet`'s `[Pet!]!` here.
-  field litter : Array(Pet)
+  @[Field]
+  getter litter : Array(Pet)
 
   def initialize(@id : ID, @self_ : Dog, @as_ : Array(Node), @litter : Array(Pet), @one : Group? = nil, @mate : Dog? = nil)
   end
@@ -154,36 +167,33 @@ pub class Dog
   end
 end
 
+@[ObjectType(name: "Int32")]
 pub class Int32Type
-  graphql_type "Int32"
-
-  field int32 : Int32Type?, name: "Int32"
+  @[Field(name: "Int32")]
+  getter int32 : Int32Type?
 
   def initialize(@int32 : Int32Type? = nil)
   end
 end
 
 pub class Mutation
-  graphql_type
-
   @[Field(description: "Takes an argument described.", deprecated: "gone")]
   def send(@[Arg(description: "The input.")] in_ : In, @[Arg(deprecated: "no")] raise : String? = "x") : Int32? | GraphQLError
     GraphQLError.new("not implemented", "INTERNAL_SERVER_ERROR")
   end
 end
 
+@[ObjectType(name: "Nil")]
 pub class NilType
-  graphql_type "Nil"
-
-  field nil_ : NilType?
+  @[Field]
+  getter nil_ : NilType?
 
   def initialize(@nil_ : NilType? = nil)
   end
 end
 
+@[ObjectType(description: "Every name a reserved word, and \"quotes\" with \#{braces} and \\ in text.", sdl: "\"The \#{schema} itself.\" schema @tag(name: \"root\") { query: Query }\n\"\"\"Marks a thing.\"\"\"\ndirective @tag(name: String!, level: level = LOW) repeatable on SCHEMA | SCALAR | OBJECT | FIELD_DEFINITION | ARGUMENT_DEFINITION | INTERFACE | UNION | ENUM | ENUM_VALUE | INPUT_OBJECT | INPUT_FIELD_DEFINITION", adds: [Dog, Impl, Level])]
 pub class Query
-  graphql_type description: "Every name a reserved word, and \"quotes\" with \#{braces} and \\ in text.", sdl: "\"The \#{schema} itself.\" schema @tag(name: \"root\") { query: Query }\n\"\"\"Marks a thing.\"\"\"\ndirective @tag(name: String!, level: level = LOW) repeatable on SCHEMA | SCALAR | OBJECT | FIELD_DEFINITION | ARGUMENT_DEFINITION | INTERFACE | UNION | ENUM | ENUM_VALUE | INPUT_OBJECT | INPUT_FIELD_DEFINITION"
-
   @[Field(description: "Names no parameter camelCases to, and defaults no iyi literal writes.", directives: "@tag(name: \"named\") @tag(name: \"twice\", level: HIGH)")]
   def named(@[Arg(name: "order_by")] order_by : String?, @[Arg(name: "URL", directives: "@tag(name: \"url\")")] url : Int32?, @[Arg(name: "Page")] page_ : Int32?, @[Arg(default_value: "{ x: 1 }")] filter : GroupIn?, @[Arg(default_value: "\"k\"")] key : ID?, @[Arg(default_value: "[\"a\"]")] keys : Array(ID?)?, @[Arg(default_value: "[{ x: 2 }]")] rows : Array(GroupIn)?) : Int32? | GraphQLError
     GraphQLError.new("not implemented", "INTERNAL_SERVER_ERROR")
@@ -328,89 +338,93 @@ pub class Query
   def shelter : Shelter? | GraphQLError
     GraphQLError.new("not implemented", "INTERNAL_SERVER_ERROR")
   end
-
-  # Types no field reaches, which would otherwise be left out of the schema.
-  def self.gql_reach(reg : ::GraphqlIyi::Dsl::Registry) : Nil
-    reg.describe(Dog)
-    reg.describe(Impl)
-    reg.ref(Level)
-  end
 end
 
 pub class Shelter
-  graphql_type
-
-  field pets : Array(Pet)
+  @[Field]
+  getter pets : Array(Pet)
 
   def initialize(@pets : Array(Pet))
   end
 end
 
+@[ObjectType(name: "String_t")]
 pub class StringT
-  graphql_type "String_t"
-
-  field string : Int32?, name: "String"
+  @[Field(name: "String")]
+  getter string : Int32?
 
   def initialize(@string : Int32? = nil)
   end
 end
 
 pub class Subscription
-  graphql_type
-
   @[Field]
   def end_(next_ : Int32?) : Source(Node?) | GraphQLError
     GraphQLError.new("not implemented", "INTERNAL_SERVER_ERROR")
   end
 end
 
+@[ObjectType(name: "Time")]
 pub class TimeType
-  graphql_type "Time"
+  @[Field]
+  getter raw : Unsafe?
 
-  field raw : Unsafe?
-  field d : Date
+  @[Field]
+  getter d : Date
 
   def initialize(@d : Date, @raw : Unsafe? = nil)
   end
 end
 
+@[ObjectType(name: "class")]
 pub class ClassType
-  graphql_type "class"
-
-  field then_ : Int32
+  @[Field]
+  getter then_ : Int32
 
   def initialize(@then_ : Int32)
   end
 end
 
+@[ObjectType(name: "def")]
 pub class Def
-  graphql_type "def"
-
-  field self_ : SelfType?
+  @[Field]
+  getter self_ : SelfType?
 
   def initialize(@self_ : SelfType? = nil)
   end
 end
 
+@[ObjectType(name: "defer")]
 pub class Defer
-  graphql_type "defer"
+  @[Field]
+  getter class_ : ClassType?
 
-  field class_ : ClassType?
-  field yield_ : Int32?
+  @[Field]
+  getter yield_ : Int32?
 
   def initialize(@class_ : ClassType? = nil, @yield_ : Int32? = nil)
   end
 end
 
+@[ObjectType(name: "group")]
 pub class Group
-  graphql_type "group", implements: [Node]
+  @[Field]
+  getter id : ID
 
-  field id : ID
-  field self_ : Group?
-  field as_ : Array(Node)
-  field one : Node?
-  field end_ : String?
-  field type_ : Type
+  @[Field]
+  getter self_ : Group?
+
+  @[Field]
+  getter as_ : Array(Node)
+
+  @[Field]
+  getter one : Node?
+
+  @[Field]
+  getter end_ : String?
+
+  @[Field]
+  getter type_ : Type
 
   def initialize(@id : ID, @as_ : Array(Node), @type_ : Type, @self_ : Group? = nil, @one : Node? = nil, @end_ : String? = nil)
   end
@@ -421,40 +435,45 @@ pub class Group
   end
 end
 
+@[ObjectType(name: "impl", description: "An orphan no field reaches.")]
 pub class Impl
-  graphql_type "impl", implements: [Node], description: "An orphan no field reaches."
+  @[Field]
+  getter id : ID
 
-  field id : ID
-  field self_ : Node?
-  field as_ : Array(Node)
-  field one : Node?
+  @[Field]
+  getter self_ : Node?
+
+  @[Field]
+  getter as_ : Array(Node)
+
+  @[Field]
+  getter one : Node?
 
   def initialize(@id : ID, @as_ : Array(Node), @self_ : Node? = nil, @one : Node? = nil)
   end
 end
 
+@[ObjectType(name: "lonelyStandIn", description: "No type implements lonely; iyi needs one here.")]
 pub class LonelyStandIn
-  graphql_type "lonelyStandIn", implements: [Lonely], description: "No type implements lonely; iyi needs one here."
-
-  field begin_ : Int32?
+  @[Field]
+  getter begin_ : Int32?
 
   def initialize(@begin_ : Int32? = nil)
   end
 end
 
+@[ObjectType(name: "out")]
 pub class Out
-  graphql_type "out"
-
   @[Field]
   def module_(require_ : Array(Array(In)?)) : Int32? | GraphQLError
     GraphQLError.new("not implemented", "INTERNAL_SERVER_ERROR")
   end
 end
 
+@[ObjectType(name: "self")]
 pub class SelfType
-  graphql_type "self"
-
-  field def_ : Def?
+  @[Field]
+  getter def_ : Def?
 
   def initialize(@def_ : Def? = nil)
   end

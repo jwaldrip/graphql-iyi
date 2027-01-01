@@ -1,0 +1,33 @@
+module bad/guard_extension
+import graphql/dsl::*
+import graphql/engine
+class Post
+  @[Field]
+  getter title : String = "a"
+end
+
+@[TypeExtension]
+class PostMore
+  def initialize(@on : Post)
+  end
+
+  @[Authorize]
+  def self.access(ctx : String) : Access
+    Access.none
+  end
+
+  @[Field]
+  def more : String
+    "m"
+  end
+end
+
+@[ObjectType(adds: [PostMore])]
+class Query
+  @[Field]
+  def post : Post
+    Post.new
+  end
+end
+
+GraphqlIyi::Engine.build(query: Query.new)

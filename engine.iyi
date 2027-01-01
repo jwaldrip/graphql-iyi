@@ -14,8 +14,8 @@ import coercion
 import introspection
 import wire::{Service, Shape, Sink, Request, Payload, GraphQLError, Context}
 import schema::{Schema}
-import execution::{Exec, ObjectType, AddedField}
-import dsl::{Registry}
+import execution::{Exec, AddedField}
+import dsl::{Registry, Reflect, name_of}
 
 # A document that parsed, with what validation said of it.
 @[Share]
@@ -176,18 +176,18 @@ impl Service for Engine(Q, M, S) forall Q, M, S
         return refuse(sink, [no])
       end
     end
-    e = Exec.new(@schema, p.document, request, vars, @added, Introspection.root(@schema), hooks)
+    e = Exec.new(Reflect.new, @schema, p.document, request, vars, @added, Introspection.root(@schema), hooks)
     case op.kind
-    when OperationKind::Query then e.run(@query, op, sink)
+    when OperationKind::Query then e.run(Reflect.root(@query), op, sink)
     when OperationKind::Mutation
       if r = @mutation
-        e.run(r, op, sink)
+        e.run(Reflect.root(r), op, sink)
       else
         unconfigured(sink, "mutation")
       end
     when OperationKind::Subscription
       if r = @subscription
-        e.subscribe(r, op, sink)
+        e.subscribe(Reflect.root(r), op, sink)
       else
         unconfigured(sink, "subscription")
       end
@@ -213,17 +213,17 @@ pub def build(*, query : Q, mutation : M, subscription : S, limits : Limits = Li
 end
 
 def assemble(query : Q, mutation : M, subscription : S, limits : Limits) : Engine(Q, M, S) forall Q, M, S
-  s = Schema.new(query.gql_type)
+  s = Schema.new(name_of(Q))
   s.add_builtins
   reg = Registry.new(s)
   reg.ref(Q)
   {% if M != Nil %}
     reg.ref(M)
-    s.mutation = mutation.gql_type
+    s.mutation = name_of(M)
   {% end %}
   {% if S != Nil %}
     reg.ref(S)
-    s.subscription = subscription.gql_type
+    s.subscription = name_of(S)
   {% end %}
   Introspection.add_types(s)
   bad = Validation::Types.check(s)

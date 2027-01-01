@@ -1,0 +1,31 @@
+module bad/guard_parent
+import graphql/dsl::*
+import graphql/engine
+import graphql/wire::{NoContext}
+@[ObjectType]
+class Base
+  @[Field]
+  getter name : String = "a"
+  @[Authorize]
+  def self.a(ctx : NoContext) : Access
+    Access.none
+  end
+end
+
+@[ObjectType]
+class User < Base
+  @[Field]
+  def x : Int32
+    1
+  end
+end
+
+@[ObjectType]
+class Query
+  @[Field]
+  def me : User
+    User.new
+  end
+end
+
+GraphqlIyi::Engine.build(query: Query.new)

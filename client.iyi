@@ -290,9 +290,9 @@ end
 
 # A deferred fragment's fields: nil until they have arrived.
 #
-# It has arrived when the server said so, or when every response key `T` declares with `field` is
+# It has arrived when the server said so, or when every response key `T`'s `initialize` reads is
 # there (`arrived?`). The second is the only sign Legacy gives, and the only one for a fragment the
-# server ran inline. A `T` that declares no `field` and no `gql_arrived?` has arrived only when the
+# server ran inline. A `T` with no such `initialize` and no `gql_arrived?` has arrived only when the
 # server said so.
 #
 # Data that arrived and does not decode as `T` answers nil, and the result's errors name the path.
@@ -315,7 +315,7 @@ end
 # Whether *v* already holds every response key a `T` reads, all the way down. A field that `@skip`
 # or `@include` may leave out is a `Maybe(U)` and is not waited for, unless every field is one.
 #
-# A type whose keys are not its `field`s, such as a union read by `__typename`, answers for itself
+# A type whose keys are not its members, such as a union read by `__typename`, answers for itself
 # with `def self.gql_arrived?(v : Any) : Bool`, usually by asking this of the member it names.
 pub def arrived?(t : Array(U).class, v : Any) : Bool forall U
   a = v.as_a?
@@ -331,32 +331,61 @@ pub def arrived?(t : T.class, v : Any) : Bool forall T
     v.raw.nil? || arrived?(typeof(Coerce.non_nil(nil.as(T))), v)
   {% elsif T.class.has_method?("gql_arrived?") %}
     T.gql_arrived?(v)
-  {% elsif T.methods.any? { |m| m.annotation(::GraphqlIyi::Dsl::Field) } %}
-    h = v.as_h?
-    h ? complete?(T, h) : false
   {% else %}
-    true
+    arrived_keys?(keys_of(T), t, v)
   {% end %}
+end
+
+# :nodoc: whether `T` is a client's data, read by `initialize`: marked `@[DataType]`, or a class
+# with no annotation and no reading of its own whose `initialize` takes its instance variables.
+struct Keyed
+end
+
+struct Opaque
+end
+
+def keys_of(t : T.class) forall T
+  {% begin %}
+  {% name = T.name(generic_args: false).stringify %}
+  {% init = T.methods.find { |m| m.name == "initialize" } %}
+  {% args = init ? init.args.reject { |a| a.name == "" } : [] of Nil %}
+  {% other = T.annotation(::GraphqlIyi::Dsl::InputType) || T.annotation(::GraphqlIyi::Dsl::ObjectType) || T.annotation(::GraphqlIyi::Dsl::InterfaceType) || T.annotation(::GraphqlIyi::Dsl::UnionType) || T.annotation(::GraphqlIyi::Dsl::ScalarType) %}
+  {% library = name == "String" || name.starts_with?("Std::") || name.starts_with?("GraphqlIyi::Dsl::") || name.starts_with?("GraphqlIyi::Execution::") || name.starts_with?("GraphqlIyi::Wire::") %}
+  {% if T.annotation(::GraphqlIyi::Dsl::DataType) || (!other && !library && !T.module? && !(T < Enum) && !T.class.has_method?("gql_input") && args.size > 0 && args.all? { |a| T.instance_vars.any? { |v| v.name.stringify == a.name.stringify } }) %}
+    Keyed.new
+  {% else %}
+    Opaque.new
+  {% end %}
+  {% end %}
+end
+
+def arrived_keys?(k : Keyed, t : T.class, v : Any) : Bool forall T
+  h = v.as_h?
+  h ? complete?(T, h) : false
+end
+
+def arrived_keys?(k : Opaque, t : T.class, v : Any) : Bool forall T
+  true
 end
 
 # Whether `T` says which keys it reads.
 def declares?(t : T.class) : Bool forall T
-  {{ T.class.has_method?("gql_arrived?") || T.methods.any? { |m| m.annotation(::GraphqlIyi::Dsl::Field) } }}
+  {{ T.class.has_method?("gql_arrived?") }} || keys_of(T).is_a?(Keyed)
 end
 
 def complete?(t : T.class, h : Hash(String, Any)) : Bool forall T
   needed = 0
-  {% for m in T.methods %}{% if ann = m.annotation(::GraphqlIyi::Dsl::Field) %}
-    unless optional?(typeof(Coerce.non_nil(nil.as(T?)).{{ m.name }}))
+  {% for m in T.methods.find { |x| x.name == "initialize" }.args.reject { |a| a.name == "" } %}{% if (ann = m.annotation(::GraphqlIyi::Dsl::Arg)) || true %}
+    unless optional?(typeof(Coerce.non_nil(nil.as(T?)).@{{ m.name }}))
       needed += 1
-      x = h[{{ ann[:name] || m.name.stringify.camelcase(lower: true) }}]?
-      return false unless x && arrived?(typeof(Coerce.non_nil(nil.as(T?)).{{ m.name }}), x)
+      x = h[{{ (ann && ann[:name]) || m.name.stringify.camelcase(lower: true) }}]?
+      return false unless x && arrived?(typeof(Coerce.non_nil(nil.as(T?)).@{{ m.name }}), x)
     end
   {% end %}{% end %}
   # All optional: nothing tells an early read from a late one, so wait for every one.
   if needed == 0
-    {% for m in T.methods %}{% if ann = m.annotation(::GraphqlIyi::Dsl::Field) %}
-      return false unless h.has_key?({{ ann[:name] || m.name.stringify.camelcase(lower: true) }})
+    {% for m in T.methods.find { |x| x.name == "initialize" }.args.reject { |a| a.name == "" } %}{% if (ann = m.annotation(::GraphqlIyi::Dsl::Arg)) || true %}
+      return false unless h.has_key?({{ (ann && ann[:name]) || m.name.stringify.camelcase(lower: true) }})
     {% end %}{% end %}
   end
   true
@@ -370,7 +399,8 @@ def optional?(t : T.class) : Bool forall T
   false
 end
 
-# Where `Coerce.to(T, v)` fails and why: the deepest field or item that `field`s let us follow.
+# Where `Coerce.to(T, v)` fails and why: the deepest field or item that a type's
+# `initialize` lets us follow.
 def locate(t : Array(U).class, v : Any?, path : Array(Any)) : GraphQLError forall U
   if v && (a = v.as_a?)
     i = 0
@@ -386,20 +416,26 @@ def locate(t : T.class, v : Any?, path : Array(Any)) : GraphQLError forall T
   {% if T.nilable? %}
     locate(typeof(Coerce.non_nil(nil.as(T))), v, path)
   {% else %}
-    {% if T.methods.any? { |m| m.annotation(::GraphqlIyi::Dsl::Field) } %}
-      if v && (h = v.as_h?)
-        {% for m in T.methods %}{% if ann = m.annotation(::GraphqlIyi::Dsl::Field) %}
-          key = {{ ann[:name] || m.name.stringify.camelcase(lower: true) }}
-          if h.has_key?(key) || {{ !ann.named_args.keys.any? { |k| k.stringify == "default" } }}
-            if Coerce.to(typeof(Coerce.non_nil(nil.as(T?)).{{ m.name }}), h[key]?).is_a?(GraphQLError)
-              return locate(typeof(Coerce.non_nil(nil.as(T?)).{{ m.name }}), h[key]?, path + [Any.new(key)])
-            end
-          end
-        {% end %}{% end %}
-      end
-    {% end %}
-    refused(Coerce.to(T, v), path)
+    locate_keys(keys_of(T), t, v, path)
   {% end %}
+end
+
+def locate_keys(k : Keyed, t : T.class, v : Any?, path : Array(Any)) : GraphQLError forall T
+  if v && (h = v.as_h?)
+    {% for m in T.methods.find { |x| x.name == "initialize" }.args.reject { |a| a.name == "" } %}{% if (ann = m.annotation(::GraphqlIyi::Dsl::Arg)) || true %}
+      key = {{ (ann && ann[:name]) || m.name.stringify.camelcase(lower: true) }}
+      if h.has_key?(key) || {{ m.default_value.is_a?(Nop) }}
+        if Coerce.to(typeof(Coerce.non_nil(nil.as(T?)).@{{ m.name }}), h[key]?).is_a?(GraphQLError)
+          return locate(typeof(Coerce.non_nil(nil.as(T?)).@{{ m.name }}), h[key]?, path + [Any.new(key)])
+        end
+      end
+    {% end %}{% end %}
+  end
+  refused(Coerce.to(T, v), path)
+end
+
+def locate_keys(k : Opaque, t : T.class, v : Any?, path : Array(Any)) : GraphQLError forall T
+  refused(Coerce.to(T, v), path)
 end
 
 def refused(result : T, path : Array(Any)) : GraphQLError forall T

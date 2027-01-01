@@ -8,9 +8,10 @@ import std/time::{Time}
 import execution::{ID, Call}
 import wire::{Context, GraphQLError}
 import relay::{Connection}
-import cql::{graphql_table, graphql_row, custom_filter, Filter, Order, list, connection}
-import cql/tree::{compare, any_of, Where}
+import cql::{Table, CustomFilter, record_of, Filter, Order, list, connection}
+import cql/tree::{compare, any_of, Where, Op, Datum}
 
+@[EnumType]
 enum Role
   Admin
   Member
@@ -27,34 +28,42 @@ end
 impl Context for Ctx
 end
 
+@[ObjectType]
+@[Table("users")]
 class User
-  graphql_type
-  graphql_table "users"
-
-  authorize Ctx do |ctx|
+  @[Authorize]
+  def self.access(ctx : Ctx) : Access
     ctx.admin ? Access.all : Access.only("id", "nickName", "age", "role", "score", "joinedAt", "handle")
   end
 
-  field id : ID
-  field nick_name : String?
-  field age : Int32
-  field role : Role
-  field score : Float64?
-  field joined_at : Time
-  field email : String
+  @[Field]
+  getter id : ID
+  @[Field]
+  getter nick_name : String?
+  @[Field]
+  getter age : Int32
+  @[Field]
+  getter role : Role
+  @[Field]
+  getter score : Float64?
+  @[Field]
+  getter joined_at : Time
+  @[Field]
+  getter email : String
 
   def initialize(@id : ID, @nick_name : String?, @age : Int32, @role : Role, @score : Float64?, @joined_at : Time, @email : String)
   end
 
   # Either name; `email` is hidden from all but admins.
-  custom_filter "handle", String, ["eq", "starts_with"] do |op, values|
+  @[CustomFilter("handle", String, ["eq", "starts_with"])]
+  def self.by_handle(op : Op, values : Array(Datum)) : Where
     either = [compare("nickName", op, values), compare("email", op, values)] of Where
     any_of(either)
   end
 end
 
+@[ObjectType]
 class Query
-  graphql_type
   @[Field]
   def users(info : Call, ctx : Ctx, where : Filter(User)? = nil, order_by : Array(Order(User))? = nil) : Array(User) | GraphQLError
     list(ctx.users, info, where, order_by)

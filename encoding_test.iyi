@@ -4,7 +4,8 @@ import std/json::{JSON, Any}
 import ast::*
 import wire::{Payload, GraphQLError, Request, Incremental, BlockSink, Location, PendingEntry, IncrementalEntry, CompletedEntry}
 import schema::{Schema, TypeRef, TypeDef, FieldDef}
-import execution::{Exec, Call, ObjectType, Later, Loader}
+import dsl::{Reflect}
+import execution::{Exec, Call, Later, Loader, ObjectLike}
 import encoding::{Encoder, Decoder}
 import client::{Assembler}
 
@@ -13,7 +14,7 @@ class Person
   end
 end
 
-impl ObjectType for Person
+impl ObjectLike for Person
   def gql_type : String
     "Person"
   end
@@ -40,7 +41,7 @@ class Query
   end
 end
 
-impl ObjectType for Query
+impl ObjectLike for Query
   def gql_type : String
     "Query"
   end
@@ -80,7 +81,7 @@ def run(inc : Incremental, sels : Array(Selection)) : Array(Payload)
   l = Loader(Int32, String).new { |ks| h = {} of Int32 => String; ks.each { |k| h[k] = "p#{k}" }; h }
   out = [] of Payload
   req = Request.new(incremental: inc)
-  Exec.new(schema, Document.new([op] of Definition), req, {} of String => Any).run(Query.new(l), op, BlockSink.new(->(p : Payload) { out << p; true }))
+  Exec.new(Reflect.new, schema, Document.new([op] of Definition), req, {} of String => Any).run(Query.new(l), op, BlockSink.new(->(p : Payload) { out << p; true }))
   out
 end
 

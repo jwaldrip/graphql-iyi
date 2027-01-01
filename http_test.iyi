@@ -18,8 +18,8 @@ import cache::{CacheHints}
 import execution::{Later, Call, Source}
 import wire::{Service, Shape, Sink, Request, Payload, GraphQLError, NoContext, Incremental, PendingEntry, IncrementalEntry, CompletedEntry, BlockSink, stream}
 
+@[ObjectType]
 class Query
-  graphql_type
   @[Field]
   def hello(name : String = "world") : String
     "hello, " + name
@@ -49,8 +49,8 @@ class Query
   end
 end
 
+@[ObjectType]
 class Mutation
-  graphql_type
   @[Field]
   def bump : Int32
     1
@@ -63,9 +63,8 @@ class Mutation
   end
 end
 
+@[ObjectType]
 class Subscription
-  graphql_type
-
   # Receives 1 when `first` is closed and 2 when `ticks` is.
   def initialize(@closed : Channel(Int32))
   end
@@ -444,10 +443,13 @@ test "section 5.4: an operation that cannot be determined is 422" do
   request_error(%({"query":"query A { hello }","operationName":"B"}), JSON_TYPE, 422)
 end
 
+@[DataType]
 pub struct Greeting
-  graphql_data
-  field hello : String
-  field boom : String?
+  getter hello : String
+  getter boom : String?
+
+  def initialize(@hello : String, @boom : String?)
+  end
 end
 
 test "section 5.4: data with errors is 294, in the media type asked for" do

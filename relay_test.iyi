@@ -8,7 +8,7 @@ import std/json::{JSON, Any}
 import execution::{ID}
 import validation/limits::{Limits}
 import wire::{Context, GraphQLError}
-import relay::{Node, GlobalID, PageInfo, Edge, Connection, node_field, expose, client_mutation_id}
+import relay::{Node, GlobalID, PageInfo, Edge, Connection, find_node, find_nodes}
 
 class Ctx
   getter counted : Int32
@@ -28,9 +28,10 @@ end
 impl Context for Ctx
 end
 
+@[ObjectType]
 class Film
-  graphql_type implements: [Node]
-  field title : String
+  @[Field]
+  getter title : String
 
   def initialize(@key : String, @title : String)
   end
@@ -52,10 +53,11 @@ impl Node for Film
   end
 end
 
-# Reachable from nothing but `node_field`.
+# Reachable from nothing but `node`.
+@[ObjectType]
 class Person
-  graphql_type implements: [Node]
-  field name : String
+  @[Field]
+  getter name : String
 
   def initialize(@key : String, @name : String)
   end
@@ -73,16 +75,22 @@ impl Node for Person
   end
 end
 
+@[InputType]
 class AddFilmInput
-  graphql_input
-  client_mutation_id
-  field title : String
+  getter client_mutation_id : String?
+  getter title : String
+
+  def initialize(@client_mutation_id : String?, @title : String)
+  end
 end
 
+@[ObjectType]
 class AddFilmPayload
-  graphql_type
-  client_mutation_id
-  field film : Film
+  @[Field]
+  getter client_mutation_id : String?
+
+  @[Field]
+  getter film : Film
 
   def initialize(@client_mutation_id : String?, @film : Film)
   end
@@ -92,10 +100,22 @@ def films : Array(Film)
   ["a", "b", "c", "d", "e"].map { |t| Film.new(t, t) }
 end
 
+@[ObjectType(adds: [Film, Person])]
 class Query
-  graphql_type
-  expose Film, Ctx, film, id : ID
-  node_field Ctx, Film, Person
+  @[Field]
+  def film(ctx : Ctx, id : ID) : Film | GraphQLError | Nil
+    Film.find(id.to_s, ctx)
+  end
+
+  @[Field(description: "Fetches an object by its global ID.")]
+  def node(ctx : Ctx, id : ID) : Node | GraphQLError | Nil
+    find_node(id, ctx, Film, Person)
+  end
+
+  @[Field(description: "Fetches objects by their global IDs, null where there is none.")]
+  def nodes(ctx : Ctx, ids : Array(ID)) : Array(Node | GraphQLError | Nil) | GraphQLError
+    find_nodes(ids, ctx, Film, Person)
+  end
 
   @[Field]
   def films(page : Page) : Connection(Film)
@@ -134,9 +154,8 @@ class Query
   end
 end
 
+@[ObjectType]
 class Mutation
-  graphql_type
-
   @[Field]
   def add_film(input : AddFilmInput) : AddFilmPayload
     AddFilmPayload.new(input.client_mutation_id, Film.new("2", input.title))
@@ -367,7 +386,7 @@ test "nodes answers one entry per id, in order, with null where there is none" d
   assert_eq %({"errors":[{"message":"Not a global ID.","locations":[{"line":1,"column":3}],"path":["nodes",2],"extensions":{"code":"BAD_USER_INPUT"}},{"message":"No.","locations":[{"line":1,"column":3}],"path":["nodes",3],"extensions":{"code":"FORBIDDEN"}}],"data":{"nodes":[{"id":"#{global("Film", "1")}"},null,null,null,{"id":"#{global("Person", "2")}"}]}}), ask(q)
 end
 
-test "expose finds one object by its argument" do
+test "a field finds one object by its argument" do
   assert_eq %({"data":{"film":{"title":"a"}}}), ask("{ film(id: 1) { title } }")
 end
 

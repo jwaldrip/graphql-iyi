@@ -1,0 +1,1 @@
+Probes::Bad::GuardInstance::User: `@[Authorize]` is on an instance method: write `def self.`

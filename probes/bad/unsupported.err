@@ -1,1 +1,1 @@
-Query.initial: `Char` is not a GraphQL type: use Int32
+Query.initial: `Char` is not a GraphQL type: use Int32, Int64, Float64, Bool, String, ID, Time, UUID, Any, an enum, an Array of these, or a type you mark `@[ScalarType]`

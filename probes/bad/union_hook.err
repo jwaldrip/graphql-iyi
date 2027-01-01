@@ -1,0 +1,1 @@
+Probes::Bad::UnionHook::Hit is an `@[UnionType]` and has no members' code: add `include GraphqlIyi::Dsl::Union` to it

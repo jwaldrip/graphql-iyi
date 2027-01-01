@@ -12,9 +12,8 @@ enum CacheControlScope
 end
 
 # The application's own scope type, described before the directive that names it.
+@[ObjectType(name: "Query")]
 class Early
-  graphql_type "Query"
-
   @[Field]
   def scope : CacheControlScope
     CacheControlScope::Team
@@ -27,9 +26,8 @@ class Early
 end
 
 # The same, described after it.
+@[ObjectType(name: "Query")]
 class Late
-  graphql_type "Query"
-
   @[Field(directives: "@cacheControl(maxAge: 60, scope: PRIVATE)")]
   def held : String
     "held"
@@ -41,9 +39,8 @@ class Late
   end
 end
 
+@[ObjectType(name: "Query", directives: "@cacheControl(maxAge: 300)")]
 class Cached
-  graphql_type "Query", directives: "@cacheControl(maxAge: 300)"
-
   @[Field(directives: "@cacheControl(maxAge: 60, scope: PRIVATE)")]
   def held : String
     "held"

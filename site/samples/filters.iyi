@@ -3,14 +3,17 @@ import graphql/engine
 import graphql/execution::{Call}
 import graphql/wire::{GraphQLError}
 import graphql/relay::{Connection}
-import graphql/cql::{graphql_table, Filter, Order, connection}
+import graphql/cql::{Table, Filter, Order, connection}
 import graphql/testing
 
+@[ObjectType]
+@[Table("films", key: "title")]
 class Film
-  graphql_type
-  graphql_table "films", key: "title"
-  field title : String
-  field year : Int32
+  @[Field]
+  getter title : String
+
+  @[Field]
+  getter year : Int32
 
   def initialize(@title : String, @year : Int32)
   end
@@ -18,9 +21,8 @@ end
 
 FILMS = {"Solaris" => 1972, "Stalker" => 1979, "Contact" => 1997, "Arrival" => 2016}
 
+@[ObjectType]
 class Query
-  graphql_type
-
   @[Field]
   def films(info : Call, page : Page, where : Filter(Film)? = nil, order_by : Array(Order(Film))? = nil) : Connection(Film) | GraphQLError
     films = FILMS.map { |title, year| Film.new(title, year) }

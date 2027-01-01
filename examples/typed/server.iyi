@@ -4,7 +4,7 @@ module typed/server
 
 import graphql/dsl::*
 import graphql/engine
-import graphql/execution::{ObjectType, ID, Call, Later, Source}
+import graphql/execution::{ID, Call, Later, Source}
 import graphql/wire::{Service}
 
 enum Genre
@@ -12,26 +12,32 @@ enum Genre
   SciFi
 end
 
-trait Titled : ObjectType
-  graphql_interface
+@[InterfaceType]
+trait Titled
   @[Field]
   abstract def title : String
 end
 
 class Person
-  graphql_type
-  field name : String
+  @[Field]
+  getter name : String
 
   def initialize(@name : String)
   end
 end
 
 class Film
-  graphql_type implements: [Titled]
-  field id : ID
-  field title : String
-  field genre : Genre
-  field director : Person
+  @[Field]
+  getter id : ID
+
+  @[Field]
+  getter title : String
+
+  @[Field]
+  getter genre : Genre
+
+  @[Field]
+  getter director : Person
 
   def initialize(@id : ID, @title : String, @genre : Genre, @director : Person)
   end
@@ -47,9 +53,11 @@ impl Titled for Film
 end
 
 class Series
-  graphql_type implements: [Titled]
-  field title : String
-  field seasons : Int32
+  @[Field]
+  getter title : String
+
+  @[Field]
+  getter seasons : Int32
 
   def initialize(@title : String, @seasons : Int32)
   end
@@ -58,15 +66,18 @@ end
 impl Titled for Series
 end
 
+@[UnionType(Film, Series)]
 struct Found
-  graphql_union Film, Series
+  include GraphqlIyi::Dsl::Union
 end
 
 class NewFilm
-  graphql_input
-  field title : String
-  field genre : Genre = Genre::Drama
-  field director : String?
+  getter title : String
+  getter genre : Genre
+  getter director : String?
+
+  def initialize(@title : String, @director : String?, @genre : Genre = Genre::Drama)
+  end
 end
 
 def film(n : Int32, title : String, genre : Genre = Genre::SciFi) : Film
@@ -74,7 +85,6 @@ def film(n : Int32, title : String, genre : Genre = Genre::SciFi) : Film
 end
 
 class Query
-  graphql_type
   @[Field]
   def films(first : Int32? = nil) : Array(Film)
     all = [film(1, "Contact"), film(2, "Arrival"), film(3, "Stalker", Genre::Drama)]
@@ -89,7 +99,6 @@ class Query
 end
 
 class Mutation
-  graphql_type
   @[Field]
   def add_film(film : NewFilm) : Film
     Film.new(ID.new("4"), film.title, film.genre, Person.new(film.director || "nobody"))
@@ -97,7 +106,6 @@ class Mutation
 end
 
 class Subscription
-  graphql_type
   @[Field]
   def premiere : Source(Film)
     events = Channel(Film).new(2)

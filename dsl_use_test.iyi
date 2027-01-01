@@ -1,0 +1,99 @@
+module dsl_use_test
+
+# A class is the kind its use makes it, and one class is never both an input and an output.
+
+import dsl::*
+import engine
+import sdl
+import testing
+import wire::{NoContext}
+import client::{deferred}
+import std/json::{JSON}
+import fixtures/dsl/use::{Query}
+
+def engine_of
+  GraphqlIyi::Engine.build(query: Query.new)
+end
+
+def answer(query : String) : String
+  GraphqlIyi::Testing.run(engine_of, query).json
+end
+
+test "use decides a class's kind, and adds: takes what no field reaches" do
+  sdl = GraphqlIyi::Sdl.print(engine_of.schema, sorted: true)
+  assert sdl.includes?("input Ask {\n  times: Int! = 3\n  tone: Tone! = PLAIN\n  word: String!\n}")
+  assert sdl.includes?("input Spare {\n  note: String!\n}")
+  assert sdl.includes?("enum Tone {")
+  assert sdl.includes?("union Found = Note | Person")
+  assert sdl.includes?("type Person implements Named {")
+  assert sdl.includes?("type Animal implements Named {")
+  assert sdl.includes?("type Dog {\n  bark: String!\n}")
+  assert sdl.includes?("say(ask: Ask!, tone: Tone! = LOUD): String!")
+end
+
+test "unannotated classes resolve, and a nil or trait value is bound as what it is" do
+  assert_eq "{\"data\":{\"say\":\"w Plain 3 Loud\"}}", answer("{ say(ask: {word: \"w\"}) }")
+  assert_eq "{\"data\":{\"found\":[{\"__typename\":\"Person\",\"name\":\"Ada\"},{\"__typename\":\"Note\",\"text\":\"n\"}]}}", answer("{ found { __typename ... on Person { name } ... on Note { text } } }")
+  assert_eq "{\"data\":{\"a\":{\"__typename\":\"Person\",\"label\":\"person\"},\"b\":{\"__typename\":\"Animal\",\"label\":\"animal\"},\"c\":null}}", answer("{ a: named(which: 0) { __typename label } b: named(which: 1) { __typename label } c: named(which: 2) { __typename label } }")
+end
+
+class Fetched
+  getter name : String
+
+  def initialize(@name : String)
+  end
+end
+
+test "a subclass with fields of its own is bound as itself, not as its parent" do
+  assert answer("{ pet(dog: true) { __typename } }").includes?("Expected value of type \\\"Base\\\" but got: Dog.")
+  assert_eq "{\"data\":{\"pet\":{\"id\":1}}}", answer("{ pet(dog: false) { id } }")
+end
+
+test "a client's data needs no annotation" do
+  v = JSON.parse("{\"name\": \"f\"}")
+  got = deferred(Fetched, v, "l")
+  assert_eq "f", got.is_a?(Fetched) ? got.name : "nil"
+  missing = deferred(Fetched, JSON.parse("{}"), "l")
+  assert_eq true, missing.nil?
+end
+
+class Both
+  @[Field]
+  getter name : String
+
+  def initialize(@name : String = "a")
+  end
+end
+
+class OutputFirst
+  @[Field]
+  def one : Both
+    Both.new
+  end
+
+  @[Field]
+  def two(both : Both) : String
+    both.name
+  end
+end
+
+class InputFirst
+  @[Field]
+  def one(both : Both) : String
+    both.name
+  end
+
+  @[Field]
+  def two : Both
+    Both.new
+  end
+end
+
+test "one class is never both an input and an output, whichever is reached first" do
+  assert_panics "Both is both an argument and an answer" do
+    GraphqlIyi::Engine.build(query: OutputFirst.new)
+  end
+  assert_panics "Both is both an argument and an answer" do
+    GraphqlIyi::Engine.build(query: InputFirst.new)
+  end
+end

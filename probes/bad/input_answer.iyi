@@ -1,0 +1,17 @@
+module bad/input_answer
+import graphql/dsl::*
+import graphql/engine
+@[InputType]
+class By
+  def initialize(@name : String)
+  end
+end
+
+class Query
+  @[Field]
+  def find : By
+    By.new("a")
+  end
+end
+
+GraphqlIyi::Engine.build(query: Query.new)

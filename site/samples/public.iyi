@@ -13,9 +13,8 @@ import graphql/wire::{NoContext}
 import graphql/ws
 import graphql/ws::{WSOptions}
 
+@[ObjectType]
 class Query
-  graphql_type
-
   @[Field(directives: "@cacheControl(maxAge: 60)")]
   def motto : String
     "Your classes are the schema."

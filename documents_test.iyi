@@ -9,8 +9,8 @@ import documents
 import documents::{PersistedQueries, TrustedDocuments}
 import wire::{Request, Payload, Service, stream}
 
+@[ObjectType]
 class Query
-  graphql_type
   @[Field]
   def hi : String
     "x"

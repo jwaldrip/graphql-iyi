@@ -1,8 +1,8 @@
 module doc
 import graphql/dsl::*
-import graphql/execution::{ObjectType, ID, Loader, Later, Call, Source, Values}
+import graphql/execution::{ID, Loader, Later, Call, Source}
 import graphql/wire::{Context, GraphQLError, Hooks}
-import graphql/relay::{Node, GlobalID, Connection, node_field, expose}
+import graphql/relay::{Node, GlobalID, Connection, find_node, find_nodes}
 import graphql/validation/limits::{Limits}
 import graphql/pubsub::{PubSub}
 import graphql/http/options::{HTTPOptions}
@@ -49,9 +49,10 @@ enum Role
   PendingApproval
 end
 
+@[ObjectType]
 class Post
-  graphql_type implements: [Node]
-  field title : String
+  @[Field]
+  getter title : String
 
   def initialize(@key : String, @title : String)
   end
@@ -68,13 +69,18 @@ impl Node for Post
   end
 end
 
+@[ObjectType(name: "User", description: "A person")]
 class User
-  graphql_type "User", implements: [Node], description: "A person"
-  authorize AppCtx do |ctx, user|
+  @[Authorize]
+  def self.access(ctx : AppCtx, user : User?) : Access
     ctx.admin ? Access.all : Access.only("id", "nickName")
   end
-  field nick_name : String?, description: "Shown on posts"
-  field role : Role
+
+  @[Field(description: "Shown on posts")]
+  getter nick_name : String?
+
+  @[Field]
+  getter role : Role
 
   def initialize(@key : String, @role : Role, @nick_name : String? = nil)
   end
@@ -107,27 +113,40 @@ impl Node for User
   end
 end
 
+@[ObjectType]
 struct PostAdded
-  graphql_type
-  field title : String
+  @[Field]
+  getter title : String
 
   def initialize(@title : String)
   end
 end
 
+@[ObjectType(adds: [User, Post])]
 class Query
-  graphql_type
-  node_field AppCtx, User, Post
-  expose User, AppCtx, user, id : ID
+  @[Field(description: "Fetches an object by its global ID.")]
+  def node(ctx : AppCtx, id : ID) : Node | GraphQLError | Nil
+    find_node(id, ctx, User, Post)
+  end
+
+  @[Field(description: "Fetches objects by their global IDs, null where there is none.")]
+  def nodes(ctx : AppCtx, ids : Array(ID)) : Array(Node | GraphQLError | Nil) | GraphQLError
+    find_nodes(ids, ctx, User, Post)
+  end
+
+  @[Field]
+  def user(ctx : AppCtx, id : ID) : User | GraphQLError | Nil
+    User.find(id.to_s, ctx)
+  end
+
   @[Field]
   def me(ctx : AppCtx) : User?
     ctx.viewer
   end
 end
 
+@[ObjectType]
 class Subscription
-  graphql_type
-
   def initialize(@bus : PubSub(PostAdded))
   end
 

@@ -1,0 +1,1 @@
+Probes::Bad::NoInit::By is an input type and has no `initialize`: its arguments are the input's fields, as in `def initialize(@title : String)`

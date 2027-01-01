@@ -1,5 +1,5 @@
 module cl
-import graphql/dsl::{graphql_type, graphql_data, field, Field, Page, Maybe, Encode}
+import graphql/dsl::{ObjectType, DataType, Arg, Field, Page, Maybe, Encode}
 import graphql/execution::{Later, Call, ID}
 import graphql/relay::{Node, Connection, GlobalID}
 import graphql/client::{Client, Result}
@@ -10,9 +10,10 @@ import graphql/ast
 import graphql/engine
 import std/json::{JSON, Any}
 
+@[ObjectType]
 class Film
-  graphql_type implements: [Node]
-  field title : String
+  @[Field]
+  getter title : String
 
   def initialize(@n : Int32, @title : String)
   end
@@ -31,8 +32,8 @@ impl Node for Film
   end
 end
 
+@[ObjectType]
 class Query
-  graphql_type
   @[Field]
   def films(page : Page) : Connection(Film)
     Connection(Film).of([Film.new(1, "a"), Film.new(2, "b"), Film.new(3, "c")], page)
@@ -62,14 +63,20 @@ pub struct FilmsQuery
   end
 end
 
+@[DataType]
 pub struct FilmsData
-  graphql_data
-  field films : FilmsDataFilms
+  getter films : FilmsDataFilms
+
+  def initialize(@films : FilmsDataFilms)
+  end
 end
 
+@[DataType]
 pub struct FilmsDataFilms
-  graphql_data
-  field nodes : Array(FilmsDataFilmsNodes)
+  getter nodes : Array(FilmsDataFilmsNodes)
+
+  def initialize(@nodes : Array(FilmsDataFilmsNodes))
+  end
 end
 
 pub struct FilmsDataFilmsNodes
@@ -89,9 +96,12 @@ pub struct FilmsDataFilmsNodes
   end
 end
 
+@[DataType]
 pub struct SlowPart
-  graphql_data
-  field slow : String
+  getter slow : String
+
+  def initialize(@slow : String)
+  end
 end
 
 def fd(name : String, sels : Array(Selection) = [] of Selection, args : Array(Argument) = [] of Argument) : Selection
@@ -113,4 +123,4 @@ FilmsQuery.new.each(c) do |r|
   true
 end
 puts FilmsQuery.new.run(c).errors.size
-puts SlowPart.new(gql_values: {"x"}).gql_encode.to_json
+puts Encode.from(SlowPart.new("x")).to_json

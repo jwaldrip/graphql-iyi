@@ -7,9 +7,9 @@ import dsl::*
 import std/json::{Any}
 import language
 import schema::{Schema, TypeDef, TypeRef, FieldDef, InputValueDef, EnumValueDef, DirectiveDef}
-import execution::{ObjectType, Call, Values}
+import execution::{ObjectLike, Call}
 
-@[Values(name: "__TypeKind", description: "An enum describing what kind of type a given `__Type` is.", descriptions: {
+@[EnumType(name: "__TypeKind", description: "An enum describing what kind of type a given `__Type` is.", descriptions: {
   "Scalar"      => "Indicates this type is a scalar.",
   "Object"      => "Indicates this type is an object. `fields` and `interfaces` are valid fields.",
   "Interface"   => "Indicates this type is an interface. `fields`, `interfaces`, and `possibleTypes` are valid fields.",
@@ -30,7 +30,7 @@ enum MetaKind
   NonNull
 end
 
-@[Values(name: "__DirectiveLocation", description: "A Directive can be adjacent to many parts of the GraphQL language, a __DirectiveLocation describes one such possible adjacencies.", descriptions: {
+@[EnumType(name: "__DirectiveLocation", description: "A Directive can be adjacent to many parts of the GraphQL language, a __DirectiveLocation describes one such possible adjacencies.", descriptions: {
   "Query"                => "Location adjacent to a query operation.",
   "Mutation"             => "Location adjacent to a mutation operation.",
   "Subscription"         => "Location adjacent to a subscription operation.",
@@ -110,9 +110,8 @@ def named_type(schema : Schema, name : String) : MetaType
   MetaType.new(schema, TypeRef.named(name))
 end
 
+@[ObjectType(name: "__Schema", description: "A GraphQL Schema defines the capabilities of a GraphQL server. It exposes all available types and directives on the server, as well as the entry points for query, mutation, and subscription operations.")]
 class MetaSchema
-  graphql_type "__Schema", description: "A GraphQL Schema defines the capabilities of a GraphQL server. It exposes all available types and directives on the server, as well as the entry points for query, mutation, and subscription operations."
-
   def initialize(@schema : Schema)
   end
 
@@ -152,9 +151,8 @@ class MetaSchema
 end
 
 # A named type, or the list or non-null wrapping one.
+@[ObjectType(name: "__Type", description: "The fundamental unit of any GraphQL Schema is the type. There are many kinds of types in GraphQL as represented by the `__TypeKind` enum.\n\nDepending on the kind of a type, certain fields describe information about that type. Scalar types provide no information beyond a name, description and optional `specifiedByURL`, while Enum types provide their values. Object and Interface types provide the fields they describe. Abstract types, Union and Interface, provide the Object types possible at runtime. List and NonNull types compose other types.")]
 class MetaType
-  graphql_type "__Type", description: "The fundamental unit of any GraphQL Schema is the type. There are many kinds of types in GraphQL as represented by the `__TypeKind` enum.\n\nDepending on the kind of a type, certain fields describe information about that type. Scalar types provide no information beyond a name, description and optional `specifiedByURL`, while Enum types provide their values. Object and Interface types provide the fields they describe. Abstract types, Union and Interface, provide the Object types possible at runtime. List and NonNull types compose other types."
-
   def initialize(@schema : Schema, @ref : TypeRef)
   end
 
@@ -244,9 +242,8 @@ class MetaType
   end
 end
 
+@[ObjectType(name: "__Field", description: "Object and Interface types are described by a list of Fields, each of which has a name, potentially a list of arguments, and a return type.")]
 class MetaField
-  graphql_type "__Field", description: "Object and Interface types are described by a list of Fields, each of which has a name, potentially a list of arguments, and a return type."
-
   def initialize(@schema : Schema, @field : FieldDef)
   end
 
@@ -281,9 +278,8 @@ class MetaField
   end
 end
 
+@[ObjectType(name: "__InputValue", description: "Arguments provided to Fields or Directives and the input fields of an InputObject are represented as Input Values which describe their type and optionally a default value.")]
 class MetaInputValue
-  graphql_type "__InputValue", description: "Arguments provided to Fields or Directives and the input fields of an InputObject are represented as Input Values which describe their type and optionally a default value."
-
   def initialize(@schema : Schema, @input : InputValueDef)
   end
 
@@ -319,9 +315,8 @@ class MetaInputValue
   end
 end
 
+@[ObjectType(name: "__EnumValue", description: "One possible value for a given Enum. Enum values are unique values, not a placeholder for a string or numeric value. However an Enum value is returned in a JSON response as a string.")]
 class MetaEnumValue
-  graphql_type "__EnumValue", description: "One possible value for a given Enum. Enum values are unique values, not a placeholder for a string or numeric value. However an Enum value is returned in a JSON response as a string."
-
   def initialize(@value : EnumValueDef)
   end
 
@@ -346,9 +341,8 @@ class MetaEnumValue
   end
 end
 
+@[ObjectType(name: "__Directive", description: "A Directive provides a way to describe alternate runtime execution and type validation behavior in a GraphQL document.\n\nIn some cases, you need to provide options to alter GraphQL's execution behavior in ways field arguments will not suffice, such as conditionally including or skipping a field. Directives provide this by describing additional information to the executor.")]
 class MetaDirective
-  graphql_type "__Directive", description: "A Directive provides a way to describe alternate runtime execution and type validation behavior in a GraphQL document.\n\nIn some cases, you need to provide options to alter GraphQL's execution behavior in ways field arguments will not suffice, such as conditionally including or skipping a field. Directives provide this by describing additional information to the executor."
-
   def initialize(@schema : Schema, @directive : DirectiveDef)
   end
 
@@ -394,7 +388,7 @@ class MetaRoot
   end
 end
 
-impl ObjectType for MetaRoot
+impl ObjectLike for MetaRoot
   def gql_type : String
     @schema.query
   end
@@ -429,6 +423,6 @@ pub def add_types(schema : Schema) : Nil
 end
 
 # Resolves the query root's `__schema` and `__type`: Exec hands it those two fields.
-pub def root(schema : Schema) : ObjectType?
+pub def root(schema : Schema) : ObjectLike?
   MetaRoot.new(schema)
 end

@@ -1,0 +1,16 @@
+module bad/object_argument
+import graphql/dsl::*
+import graphql/engine
+class User
+  @[Field]
+  getter name : String = "a"
+end
+
+class Query
+  @[Field]
+  def find(user : User) : String
+    user.name
+  end
+end
+
+GraphqlIyi::Engine.build(query: Query.new)

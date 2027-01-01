@@ -1,10 +1,11 @@
 module cyc/user
-import graphql/dsl::{graphql_type, graphql_extend, field, Field}
+import graphql/dsl::{ObjectType, TypeExtension, Field}
 import cyc/post::{Post}
 
+@[ObjectType(adds: [PostAuthor])]
 pub class User
-  graphql_type adds: [PostAuthor]
-  field name : String
+  @[Field]
+  getter name : String
 
   def initialize(@name : String)
   end
@@ -16,8 +17,13 @@ pub class User
 end
 
 # `Post.author`, written here because post cannot import user.
+@[TypeExtension]
 class PostAuthor
-  graphql_extend Post
+  getter on : Post
+
+  def initialize(@on : Post)
+  end
+
   @[Field]
   def author : User
     User.new("author of " + on.title)

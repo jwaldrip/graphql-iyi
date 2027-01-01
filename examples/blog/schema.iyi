@@ -3,8 +3,8 @@ module blog/schema
 # The roots, and the engine they make.
 
 import graphql/dsl::*
-import graphql/execution::{ObjectType, ID, Source}
-import graphql/relay::{Node, Connection, node_field, expose}
+import graphql/execution::{ID, Source}
+import graphql/relay::{Node, Connection, find_node, find_nodes}
 import graphql/pubsub::{PubSub}
 import graphql/wire::{GraphQLError}
 import graphql/engine
@@ -15,17 +15,35 @@ import blog/users::{User}
 import blog/posts::{Post, UserPosts}
 
 pub class NewPost
-  graphql_input
-  field title : String
-  field body : String
+  getter title : String
+  getter body : String
+
+  def initialize(@title : String, @body : String)
+  end
 end
 
+@[ObjectType(adds: [UserPosts, User, Post])]
 pub class Query
   # `UserPosts` is reached by no field, so it is listed.
-  graphql_type adds: [UserPosts]
-  node_field AppCtx, User, Post
-  expose User, AppCtx, user, id : ID
-  expose Post, AppCtx, post, id : ID
+  @[Field(description: "Fetches an object by its global ID.")]
+  def node(ctx : AppCtx, id : ID) : Node | GraphQLError | Nil
+    find_node(id, ctx, User, Post)
+  end
+
+  @[Field(description: "Fetches objects by their global IDs, null where there is none.")]
+  def nodes(ctx : AppCtx, ids : Array(ID)) : Array(Node | GraphQLError | Nil) | GraphQLError
+    find_nodes(ids, ctx, User, Post)
+  end
+
+  @[Field]
+  def user(ctx : AppCtx, id : ID) : User | GraphQLError | Nil
+    User.find(id.to_s, ctx)
+  end
+
+  @[Field]
+  def post(ctx : AppCtx, id : ID) : Post | GraphQLError | Nil
+    Post.find(id.to_s, ctx)
+  end
 
   @[Field]
   def me(ctx : AppCtx) : User?
@@ -41,8 +59,6 @@ pub class Query
 end
 
 pub class Mutation
-  graphql_type
-
   def initialize(@bus : PubSub(Post))
   end
 
@@ -57,8 +73,6 @@ pub class Mutation
 end
 
 pub class Subscription
-  graphql_type
-
   def initialize(@bus : PubSub(Post))
   end
 

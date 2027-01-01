@@ -1,28 +1,35 @@
 module bad/implements
-
-# `implements:` names an interface the class has no `impl` for.
 import graphql/dsl::*
 import graphql/engine
-import graphql/execution::{ObjectType}
-
-trait Named : ObjectType
-  graphql_interface
-  @[Field]
-  abstract def name : String
+import graphql/execution::{ID}
+trait Node2
 end
 
-class User
-  graphql_type implements: [Named]
-
+@[InterfaceType]
+trait Node
   @[Field]
-  def name : String
-    "ada"
+  abstract def id : ID
+end
+
+@[InterfaceType(implements: [Node])]
+trait Named
+  @[Field]
+  abstract def id : ID
+end
+
+@[ObjectType]
+class User
+end
+
+impl Named for User
+  @[Field]
+  def id : ID
+    ID.new("1")
   end
 end
 
+@[ObjectType]
 class Query
-  graphql_type
-
   @[Field]
   def me : User
     User.new

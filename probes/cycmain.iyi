@@ -1,12 +1,12 @@
 module cycmain
 import cyc/user::{User}
-import graphql/dsl::{graphql_type, Field}
+import graphql/dsl::{ObjectType, Field}
 import graphql/engine
 import graphql/wire::{Request, stream}
 import graphql/ast::{Document, Definition, OperationDefinition, OperationKind, VariableDefinition, Directive, Selection, Argument}
 
+@[ObjectType]
 class Query
-  graphql_type
   @[Field]
   def me : User
     User.new("a")

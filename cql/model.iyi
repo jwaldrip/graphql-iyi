@@ -8,11 +8,11 @@ import std/enum
 import std/text
 import std/tuple
 import wire::{GraphQLError}
-import execution::{ID, ScalarType, Names, Values}
-import dsl::{Coerce}
-import cql/tree::{Datum, Op, Where, op_named, op_name}
+import execution::{ID}
+import dsl::{Coerce, Names, Field, ScalarType, EnumType, name_of}
+import cql/tree::{Datum, Op, Where, Record, op_named, op_name}
 
-# What `graphql_table` records of a type, and the conversions between GraphQL
+# What `@[Table]` records of a type, and the conversions between GraphQL
 # input, stored values and `Datum`.
 
 # What a column holds, which decides its operators.
@@ -102,8 +102,8 @@ pub def kind_of(t : T.class) : Kind forall T
     kind_of(typeof(Coerce.non_nil(nil.as(T))))
   {% elsif T < Enum %}
     Kind::Choice
-  {% elsif T <= ::GraphqlIyi::Execution::ScalarType %}
-    T.gql_name == "Date" ? Kind::Day : Kind::Opaque
+  {% elsif T.annotation(ScalarType) %}
+    name_of(T) == "Date" ? Kind::Day : Kind::Opaque
   {% else %}
     Kind::Other
   {% end %}
@@ -150,10 +150,9 @@ pub def type_name_of(t : T.class) : String forall T
   {% if T.nilable? %}
     type_name_of(typeof(Coerce.non_nil(nil.as(T))))
   {% elsif T < Enum %}
-    {% a = T.annotation(Values) %}
-    {{ (a && a[:name]) || T.name.stringify.split("::").last }}
-  {% elsif T <= ::GraphqlIyi::Execution::ScalarType %}
-    T.gql_name
+    name_of(T)
+  {% elsif T.annotation(ScalarType) %}
+    name_of(T)
   {% else %}
     ""
   {% end %}
@@ -173,7 +172,7 @@ pub class Column
   end
 end
 
-# A filter of your own, which `custom_filter` declares: it rewrites one operator
+# A filter of your own, which `@[CustomFilter]` declares: it rewrites one operator
 # into conditions on stored fields, or into `raw` SQL.
 pub class Custom
   getter name : String
@@ -186,7 +185,7 @@ pub class Custom
     list = [] of Op
     operators.each do |o|
       op = op_named(o)
-      raise "custom_filter #{@name}: its type takes no operator `#{o}`" unless op && allowed.includes?(op)
+      raise "@[CustomFilter] #{@name}: its type takes no operator `#{o}`" unless op && allowed.includes?(op)
       list << op
     end
     @ops = list
@@ -203,12 +202,12 @@ pub class Custom
     when Kind::Identifier then "ID"
     when Kind::Instant    then "DateTime"
     when Kind::Uuid       then "UUID"
-    else                       raise "custom_filter #{@name}: take Int32, Float64, Int64, Bool, String, ID, Time or UUID"
+    else                       raise "@[CustomFilter] #{@name}: take Int32, Float64, Int64, Bool, String, ID, Time or UUID"
     end
   end
 end
 
-# A type's table: what `graphql_table` answers as `gql_table`.
+# A type's table: what `table_of` answers.
 pub class Table
   getter name : String
   # The GraphQL name of the field that tells rows apart.
@@ -219,12 +218,12 @@ pub class Table
 
   def initialize(@name : String, @key : String, @columns : Array(Column), @customs : Array(Custom), renames : Hash(String, String))
     renames.each do |field_name, _|
-      raise "graphql_table #{@name}: `columns:` names `#{field_name}`, which is no stored field" unless column?(field_name)
+      raise "@[Table] #{@name}: `columns:` names `#{field_name}`, which is no stored field" unless column?(field_name)
       nil
     end
-    raise "graphql_table #{@name}: `key:` names `#{@key}`, which is no stored field" unless column?(@key)
+    raise "@[Table] #{@name}: `key:` names `#{@key}`, which is no stored field" unless column?(@key)
     @customs.each do |c|
-      raise "graphql_table #{@name}: `#{c.name}` is both a stored field and a custom filter" if column?(c.name)
+      raise "@[Table] #{@name}: `#{c.name}` is both a stored field and a custom filter" if column?(c.name)
       nil
     end
   end
@@ -242,6 +241,24 @@ end
 pub def add(columns : Array(Column), renames : Hash(String, String), name : String, column : String, kind : Kind, nilable : Bool, type_name : String) : Nil
   columns << Column.new(name, renames[name]? || column, kind, nilable, type_name) unless kind.other?
   nil
+end
+
+# :nodoc: a value of a `@[Table]` type as the in-memory adapter and cursors read it.
+pub struct Row(T)
+  def initialize(@value : T)
+  end
+end
+
+impl Record for Row(T) forall T
+  def gql_datum(name : String) : Datum
+    {% for iv in T.instance_vars %}{% if a = iv.annotation(Field) %}
+      if name == {{ a[:name] || iv.name.stringify.camelcase(lower: true) }}
+        v = @value.@{{ iv.name }}
+        return v.nil? ? nil : datum_of(v)
+      end
+    {% end %}{% end %}
+    nil
+  end
 end
 
 # One column of an ordering.
@@ -350,15 +367,15 @@ end
 pub def datum_of(v : T) : Datum forall T
   {% if T < Enum %}
     Names.enum_output(v)
-  {% elsif T <= ::GraphqlIyi::Execution::ScalarType %}
-    o = v.gql_output
+  {% elsif T.annotation(ScalarType) %}
+    o = v.serialize
     o.is_a?(Any) ? primitive(o) : nil
   {% else %}
     nil
   {% end %}
 end
 
-# A column's value as the field's type, for the constructor `graphql_row` writes.
+# A column's value as the field's type, for the `initialize` `record_of` calls.
 # Booleans may arrive as 0 and 1, times and UUIDs as text.
 pub def read(t : Int32.class, d : Datum) : Int32 | GraphQLError
   d.is_a?(Int64) && d >= -2147483648_i64 && d <= 2147483647_i64 ? d.to_i32 : unreadable("Int")

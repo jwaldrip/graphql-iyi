@@ -1,0 +1,8 @@
+module bad/root
+import graphql/dsl::*
+import graphql/engine
+import graphql/execution::{ID}
+class Query
+end
+
+GraphqlIyi::Engine.build(query: Query.new)

@@ -1,0 +1,21 @@
+module bad/union_member
+import graphql/dsl::*
+import graphql/engine
+import graphql/execution::{ID}
+class User
+end
+
+@[UnionType(User)]
+struct Hit
+  include GraphqlIyi::Dsl::Union
+end
+
+@[ObjectType]
+class Query
+  @[Field]
+  def find : Hit
+    Hit.new(User.new)
+  end
+end
+
+GraphqlIyi::Engine.build(query: Query.new)

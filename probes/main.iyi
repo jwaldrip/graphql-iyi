@@ -1,22 +1,21 @@
 module main
 
-import graphql/dsl::{graphql_type, graphql_interface, graphql_union, graphql_input, graphql_scalar, authorize, field, Field, Maybe, Access}
-import graphql/execution::{ObjectType, ID, Loader, Later, Source, Call, Values}
+import graphql/dsl::*
+import graphql/execution::{ID, Loader, Later, Source, Call}
 import graphql/wire::{Context, GraphQLError, Request, Payload, stream, Incremental}
 import graphql/ast::{Document, Definition, OperationDefinition, OperationKind, VariableDefinition, Directive, Selection, Argument, IntValue, ObjectValue, StringValue, Value}
 import graphql/ast
 import graphql/engine
 import std/json::{JSON, Any}
 
-@[Values(names: {"Admin" => "SUPERUSER"})]
+@[EnumType(names: {"Admin" => "SUPERUSER"})]
 enum Role
   Admin
   PendingApproval
 end
 
+@[ScalarType(name: "Date", specified_by: "https://example.com/date")]
 struct Day
-  graphql_scalar "Date", specified_by: "https://example.com/date"
-
   def initialize(@text : String)
   end
 
@@ -42,33 +41,41 @@ end
 impl Context for AppCtx
 end
 
-trait Named : ObjectType
-  graphql_interface description: "Has a name"
+@[InterfaceType(description: "Has a name")]
+trait Named
   @[Field]
   abstract def full_name(ctx : AppCtx) : Later(String?)
 end
 
+@[ObjectType]
 class Post
-  graphql_type
-  field title : String
-  field at : Day
+  @[Field]
+  getter title : String
+  @[Field]
+  getter at : Day
 
   def initialize(@title : String, @at : Day = Day.new("2026-01-01"))
   end
 end
 
+@[UnionType(User, Post, description: "A search hit")]
 struct Hit
-  graphql_union User, Post, description: "A search hit"
+  include GraphqlIyi::Dsl::Union
 end
 
+@[ObjectType(name: "User", description: "A person")]
 class User
-  graphql_type "User", implements: [Named], description: "A person"
-  authorize AppCtx do |viewer|
+  @[Authorize]
+  def self.access(viewer : AppCtx) : Access
     viewer.user == "ada" ? Access.all : Access.only("id", "fullName")
   end
-  field id : ID, description: "global"
-  field nick_name : String?
-  field role : Role
+
+  @[Field(description: "global")]
+  getter id : ID
+  @[Field]
+  getter nick_name : String?
+  @[Field]
+  getter role : Role
 
   def initialize(@id : ID, @role : Role, @nick_name : String? = nil)
   end
@@ -101,15 +108,18 @@ impl Named for User
   end
 end
 
+@[InputType(description: "what to post")]
 class NewPost
-  graphql_input description: "what to post"
-  field title : String
-  field role : Role = Role::Admin
-  field nick : Maybe(String?)
+  getter title : String
+  getter role : Role
+  getter nick : Maybe(String?)
+
+  def initialize(@title : String, @nick : Maybe(String?), @role : Role = Role::Admin)
+  end
 end
 
+@[ObjectType]
 class Query
-  graphql_type
   @[Field]
   def me : User
     User.new(ID.new("1"), Role::Admin, "al")
@@ -121,8 +131,8 @@ class Query
   end
 end
 
+@[ObjectType]
 class Mutation
-  graphql_type
   @[Field]
   def add_post(input : NewPost) : Post | GraphQLError
     return GraphQLError.new("empty", "BAD_USER_INPUT") if input.title == ""
@@ -130,8 +140,8 @@ class Mutation
   end
 end
 
+@[ObjectType]
 class Subscription
-  graphql_type
   @[Field]
   def ticks(to : Int32) : Source(Post)
     c = Channel(Post).new(16)

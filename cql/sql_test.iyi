@@ -8,7 +8,7 @@ import dsl::*
 import execution::{ID}
 import wire::{GraphQLError}
 import relay::{Connection}
-import cql::{graphql_table, graphql_row, custom_filter, Filter, unchecked, fetch, Store}
+import cql::{Table, CustomFilter, record_of, Filter, unchecked, fetch, Store}
 import cql/tree::{compare, negate, raw, any_of, Where, Datum, Op, SqlWriter, Record}
 import cql/model::{OrderKey, Kind, json}
 import cql/memory::{order}
@@ -20,19 +20,28 @@ enum State
   OnHold
 end
 
+@[ObjectType]
+@[Table("shop.items", columns: {"label" => "display\"name"})]
 class Item
-  graphql_type
-  graphql_table "shop.items", columns: {"label" => "display\"name"}
-  graphql_row
+  def initialize(@id : ID, @label : String?, @price : Float64, @count : Int32, @big : Int64, @live : Bool, @state : State, @at : Time)
+  end
 
-  field id : ID
-  field label : String?
-  field price : Float64
-  field count : Int32
-  field big : Int64
-  field live : Bool
-  field state : State
-  field at : Time
+  @[Field]
+  getter id : ID
+  @[Field]
+  getter label : String?
+  @[Field]
+  getter price : Float64
+  @[Field]
+  getter count : Int32
+  @[Field]
+  getter big : Int64
+  @[Field]
+  getter live : Bool
+  @[Field]
+  getter state : State
+  @[Field]
+  getter at : Time
 
   # Not a column: no filter, no `select`.
   @[Field]
@@ -40,12 +49,14 @@ class Item
     count * 2
   end
 
-  custom_filter "cheap", Bool, ["eq"] do |op, values|
+  @[CustomFilter("cheap", Bool, ["eq"])]
+  def self.cheap(op : Op, values : Array(Datum)) : Where
     under = compare("price", Op::Lt, 10.0)
     values[0] == true ? under : negate(under)
   end
 
-  custom_filter "code", String, ["eq"] do |op, values|
+  @[CustomFilter("code", String, ["eq"])]
+  def self.code(op : Op, values : Array(Datum)) : Where
     wanted = values[0]
     sql = ->(s : SqlWriter) do
       s.text("lower(")
@@ -328,7 +339,7 @@ test "a store's rows become the type" do
 end
 
 def item(id : Int64, label : Datum, count : Int64) : Item
-  r = Item.gql_record(stored(id, label, count))
+  r = record_of(Item, stored(id, label, count))
   raise r.text if r.is_a?(GraphQLError)
   r
 end
@@ -415,7 +426,7 @@ end
 def keyed_item(id : String, label : Datum) : Item
   values = stored(1_i64, label, 1_i64)
   values[0] = id
-  r = Item.gql_record(values)
+  r = record_of(Item, values)
   raise r.text if r.is_a?(GraphQLError)
   r
 end

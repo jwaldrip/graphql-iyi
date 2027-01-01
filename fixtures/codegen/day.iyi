@@ -6,8 +6,8 @@ import dsl::*
 import std/json::{Any}
 import wire::{GraphQLError}
 
+@[ScalarType(name: "Date")]
 pub struct Day
-  graphql_scalar "Date"
   getter text : String
 
   def initialize(@text : String)

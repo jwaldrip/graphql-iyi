@@ -8,17 +8,17 @@ import validation/types
 import language
 import schema
 import ast
-import execution::{ObjectType, ID, Values}
+import execution::{ID}
 
-trait Pet : ObjectType
-  graphql_interface adds: [Dog], directives: "@tag(name: \"pet\")"
+@[InterfaceType(adds: [Dog], directives: "@tag(name: \"pet\")")]
+trait Pet
   @[Field]
   abstract def name : String
 end
 
 # Reached only through the interface: `adds:` is what puts it in the schema.
+@[ObjectType(directives: "@tag(name: \"dog\")")]
 class Dog
-  graphql_type implements: [Pet], directives: "@tag(name: \"dog\")"
 end
 
 impl Pet for Dog
@@ -28,20 +28,22 @@ impl Pet for Dog
   end
 end
 
-@[Values(directives: "@tag(name: \"size\")", value_directives: {"Small" => "@tag(name: \"s\")"})]
+@[EnumType(directives: "@tag(name: \"size\")", value_directives: {"Small" => "@tag(name: \"s\")"})]
 enum Size
   Small
   Large
 end
 
+@[InputType(directives: "@tag(name: \"range\")")]
 class Range
-  graphql_input directives: "@tag(name: \"range\")"
-  field from : Int32, default_value: "1"
-  field upto : Int32? = nil
+  getter from : Int32
+  getter upto : Int32?
+
+  def initialize(@[Arg(default_value: "1")] @from : Int32, @upto : Int32? = nil)
+  end
 end
 
-class Query
-  graphql_type sdl: <<-SDL
+@[ObjectType(sdl: <<-SDL)]
     "The whole of it"
     schema @tag(name: "root") {
       query: Query
@@ -49,7 +51,7 @@ class Query
     "Marks a thing"
     directive @tag(name: String!) repeatable on SCHEMA | OBJECT | INTERFACE | ENUM | ENUM_VALUE | INPUT_OBJECT | ARGUMENT_DEFINITION
     SDL
-
+class Query
   @[Field]
   def pet : Pet
     Dog.new
