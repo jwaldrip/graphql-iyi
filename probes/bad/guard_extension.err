@@ -1,0 +1,1 @@
+Probes::Bad::GuardExtension::PostMore: `@[Authorize]` on a `@[TypeExtension]` guards nothing: `Probes::Bad::GuardExtension::Post`'s own guard covers the fields it adds, so write the rule there

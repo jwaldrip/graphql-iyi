@@ -1,12 +1,9 @@
 module bad/unsupported
-
-# A field of a type GraphQL has no name for.
 import graphql/dsl::*
 import graphql/engine
-
+import graphql/execution::{ID}
+@[ObjectType]
 class Query
-  graphql_type
-
   @[Field]
   def initial(name : String) : Char
     name[0]

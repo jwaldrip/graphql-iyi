@@ -1,0 +1,123 @@
+module fixtures/dsl/use
+
+# No kind annotation anywhere a use decides it: objects, an input, an enum, a union's
+# members, an interface's implementer, a subclass and an unreached input. The types are
+# private and `Query` is not, so the library writes them only through `as_written`.
+
+import dsl::*
+import std/json::{Any}
+
+LIMIT = 3
+
+private enum Tone
+  Plain
+  Loud
+end
+
+private class Ask
+  getter word : String
+  getter tone : Tone
+  getter times : Int32
+
+  def initialize(@word : String, @tone : Tone = Tone::Plain, @times : Int32 = LIMIT)
+  end
+end
+
+# Reached by no field: `adds:` puts it in the schema, as an input.
+private class Spare
+  def initialize(@note : String)
+  end
+end
+
+@[InterfaceType]
+trait Named
+  @[Field]
+  abstract def label : String
+end
+
+private class Person
+  @[Field]
+  getter name : String = "Ada"
+end
+
+impl Named for Person
+  @[Field]
+  def label : String
+    "person"
+  end
+end
+
+private class Animal
+  @[Field]
+  getter legs : Int32 = 4
+end
+
+impl Named for Animal
+  @[Field]
+  def label : String
+    "animal"
+  end
+end
+
+# A subclass with fields of its own is a type of its own.
+private class Base
+  @[Field]
+  getter id : Int32 = 1
+end
+
+private class Dog < Base
+  @[Field]
+  def bark : String
+    "woof"
+  end
+end
+
+# One with no fields of its own is answered as its parent.
+private class Bare < Base
+end
+
+private class Note
+  @[Field]
+  getter text : String = "n"
+end
+
+@[UnionType(Person, Note)]
+private struct Found
+  include GraphqlIyi::Dsl::Union
+end
+
+@[ObjectType(adds: [Spare, Dog, Animal])]
+pub class Query
+  @[Field]
+  def say(ask : Ask, tone : Tone = Tone::Loud) : String
+    "#{ask.word} #{ask.tone} #{ask.times} #{tone}"
+  end
+
+  @[Field]
+  def found : Array(Found)
+    [Found.new(Person.new), Found.new(Note.new)]
+  end
+
+  @[Field]
+  def pet(dog : Bool) : Base
+    dog ? Dog.new : Base.new
+  end
+
+  # The subclass is what these return: iyi types the call by what it returns.
+  @[Field]
+  def bare : Base
+    Bare.new
+  end
+
+  @[Field]
+  def bare_or_none(none : Bool = false) : Base?
+    none ? nil : Bare.new
+  end
+
+  # A trait value that may be nil is the union of its implementers.
+  @[Field]
+  def named(which : Int32) : Named?
+    return Person.new if which == 0
+    which == 1 ? Animal.new : nil
+  end
+end

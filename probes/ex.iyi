@@ -2,14 +2,15 @@ module ex
 import graphql/ast::*
 import graphql/wire::{Payload, GraphQLError, Request, stream, Incremental, BlockSink}
 import graphql/schema::{Schema, TypeRef, TypeDef, FieldDef, InputValueDef}
-import graphql/execution::{Exec, Call, ObjectType, Later, Loader, ID}
+import graphql/execution::{Exec, Call, Later, Loader, ID, ObjectLike}
+import graphql/dsl::{Reflect}
 
 class Person
   def initialize(@n : Int32, @l : Loader(Int32, String))
   end
 end
 
-impl ObjectType for Person
+impl ObjectLike for Person
   def gql_type : String
     "Person"
   end
@@ -37,7 +38,7 @@ class Query
   end
 end
 
-impl ObjectType for Query
+impl ObjectLike for Query
   def gql_type : String
     "Query"
   end
@@ -72,7 +73,7 @@ def go(s : Schema, title : String, inc : Incremental, sels : Array(Selection)) :
   batches = [] of Int32
   l = Loader(Int32, String).new { |ks| batches << ks.size; h = {} of Int32 => String; ks.each { |k| h[k] = "p#{k}" }; h }
   req = Request.new(incremental: inc)
-  Exec.new(s, Document.new(defs), req, {} of String => Std::Json::Any).run(Query.new(l), op, BlockSink.new(->(p : Payload) { puts p.to_any.to_json; true }))
+  Exec.new(Reflect.new, s, Document.new(defs), req, {} of String => Std::Json::Any).run(Query.new(l), op, BlockSink.new(->(p : Payload) { puts p.to_any.to_json; true }))
   puts "batches #{batches}"
 end
 

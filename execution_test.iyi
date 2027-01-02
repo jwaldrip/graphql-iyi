@@ -8,13 +8,13 @@ import language
 import coercion
 import encoding::{Encoder, Decoder}
 import schema::{Schema, TypeRef, TypeDef, FieldDef, InputValueDef, EnumValueDef}
-import execution::{Exec, Call, ObjectType, Later, Source, Loader, ID}
+import execution::{Exec, Call, Later, Source, Loader, ID, ObjectLike}
 import wire::{Request, Payload, Sink, BlockSink, GraphQLError, Incremental, Context, Hooks}
 import std/json::{JSON, Any}
 import std/file
 import std/time::{Time}
 import std/list::{List}
-import dsl::{graphql_type, authorize, Access}
+import dsl::{Reflect, ObjectType, Authorize, Access}
 import engine
 import testing
 import pubsub::{PubSub}
@@ -99,7 +99,7 @@ class Obj
   end
 end
 
-impl ObjectType for Obj
+impl ObjectLike for Obj
   def gql_type : String
     @type
   end
@@ -323,7 +323,7 @@ def execute(schema : Schema, query : String, root : Any?, incremental : Incremen
     run.payloads << p
     stop_after == 0 || run.payloads.size < stop_after
   })
-  exec = Exec.new(schema, doc, request, coerced)
+  exec = Exec.new(Reflect.new, schema, doc, request, coerced)
   o = Obj.new(root_type, data, world)
   op.kind.subscription? ? exec.subscribe(o, op, sink) : exec.run(o, op, sink)
   run.payloads
@@ -715,7 +715,7 @@ class Rig
   end
 end
 
-impl ObjectType for Rig
+impl ObjectLike for Rig
   def gql_type : String
     @type
   end
@@ -809,7 +809,7 @@ def drive(rig : Rig, request : Request, stop_after : Int32 = 0) : Array(Payload)
     run.payloads << p
     stop_after == 0 || run.payloads.size < stop_after
   })
-  exec = Exec.new(schema_of(RIG_SDL), doc, request, {} of String => Any)
+  exec = Exec.new(Reflect.new, schema_of(RIG_SDL), doc, request, {} of String => Any)
   op.kind.subscription? ? exec.subscribe(rig, op, sink) : exec.run(rig, op, sink)
   run.payloads
 end
@@ -1002,9 +1002,10 @@ end
 impl Context for GateCtx
 end
 
+@[ObjectType(name: "Query")]
 class GatedQuery
-  graphql_type "Query"
-  authorize GateCtx do |ctx, query|
+  @[Authorize]
+  def self.access(ctx : GateCtx, query : GatedQuery?) : Access
     ctx.admin ? Access.all : Access.only("open")
   end
 
@@ -1019,9 +1020,8 @@ class GatedQuery
   end
 end
 
+@[ObjectType(name: "Subscription")]
 class Ticker
-  graphql_type "Subscription"
-
   @[GraphqlIyi::Dsl::Field]
   def tick(from : Int32? = nil) : String
     "t"

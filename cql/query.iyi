@@ -160,7 +160,7 @@ pub class Plan
   def matches(items : Array(T)) : Array(T) forall T
     kept = [] of T
     items.each do |item|
-      kept << item if holds(@where, item, @table) == true
+      kept << item if holds(@where, ::GraphqlIyi::Cql::Model::Row(T).new(item), @table) == true
       nil
     end
     kept
@@ -278,10 +278,11 @@ end
 
 # The cursor of *row* under *keys*. A row whose ordered values do not fit in
 # `MAX_CURSOR` bytes has none, since `read_cursor` would refuse it.
-pub def cursor(keys : Array(OrderKey), row : Record) : String | GraphQLError
+pub def cursor(keys : Array(OrderKey), row : T) : String | GraphQLError forall T
+  kept = ::GraphqlIyi::Cql::Model::Row(T).new(row)
   body = {} of String => Any
   body["k"] = Any.new(specs(keys).map { |s| Any.new(s) })
-  body["v"] = Any.new(keys.map { |k| json(row.gql_datum(k.name)) })
+  body["v"] = Any.new(keys.map { |k| json(kept.gql_datum(k.name)) })
   text = Base64.encode(Any.new(body).to_json)
   return text if text.bytesize <= MAX_CURSOR
   GraphQLError.new("Cannot page this list: a value it is ordered by is too long for a cursor.", "BAD_USER_INPUT")

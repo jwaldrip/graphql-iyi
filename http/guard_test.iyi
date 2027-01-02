@@ -11,17 +11,16 @@ import http/guard
 import http/options::{HTTPOptions}
 import wire::{NoContext}
 
+@[ObjectType]
 class Query
-  graphql_type
   @[Field]
   def hello : String
     "hello"
   end
 end
 
+@[ObjectType]
 class Mutation
-  graphql_type
-
   # Says so each time it runs.
   def initialize(@ran : Channel(Int32))
   end

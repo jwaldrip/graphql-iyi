@@ -1,0 +1,17 @@
+module bad/bare_default
+import graphql/dsl::*
+import graphql/engine
+import graphql/execution::{ID}
+def few : Int32
+  3
+end
+
+@[ObjectType]
+class Query
+  @[Field]
+  def find(n : Int32 = few) : Int32
+    n
+  end
+end
+
+GraphqlIyi::Engine.build(query: Query.new)

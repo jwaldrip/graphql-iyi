@@ -1,9 +1,10 @@
 module cyc/post
-import graphql/dsl::{graphql_type, field, Field}
+import graphql/dsl::{ObjectType, Field}
 
+@[ObjectType]
 pub class Post
-  graphql_type
-  field title : String
+  @[Field]
+  getter title : String
 
   def initialize(@title : String)
   end

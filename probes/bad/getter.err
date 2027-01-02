@@ -1,1 +1,1 @@
-Query.name: `@[Field]` on a getter marks the instance variable, not a method: write `field name : String`
+Query.name: `@[Field]` is on an instance variable nothing reads: write `getter name : String`

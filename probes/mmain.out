@@ -1,0 +1,72 @@
+type Query {
+  me: Person!
+  all: [Named]!
+  node(id: ID!): Node
+  nodes(ids: [ID!]!): [Node]!
+}
+
+type Person implements Named & Node {
+  mail: String!
+  posts: [Post!]!
+  found: [Found!]!
+  label(loud: Boolean! = false): String!
+  id: ID!
+}
+
+interface Named {
+  label(loud: Boolean! = false): String!
+}
+
+"""An object with a globally unique ID."""
+interface Node {
+  id: ID!
+}
+
+type Post implements Named & Titled {
+  title: String!
+  sent(via: Via!, n: Int! = 4, role: Role = GUEST, pick: Pick = null, also: [Channel!]! = [WEB], text: String! = "Role::Admin 'x' \"Day\""): String!
+  me: Post!
+  via: Channel!
+  label(loud: Boolean! = false): String!
+  author: Person!
+  shout(mark: String! = "!"): String
+}
+
+interface Titled implements Named {
+  label(loud: Boolean! = false): String!
+  title: String!
+}
+
+input Via {
+  """where"""
+  channel: Channel! = MAIL
+  days: [Date!]! = ["2026-01-01"]
+}
+
+enum Channel {
+  WEB
+  MAIL
+}
+
+scalar Date
+
+enum Role {
+  SUPERUSER
+  GUEST
+}
+
+input Pick @oneOf {
+  id: Int
+  called: String
+}
+
+union Found = Person | Post
+
+type Ghost implements Named {
+  boo: Boolean!
+  label(loud: Boolean! = false): String!
+}
+{"data":{"me":{"__typename":"Person","id":"UGVyc29uOjE=","mail":"a@b.c","posts":[{"title":"a","author":{"mail":"a@b.c"},"shout":"name of a!"}],"found":[{"__typename":"Person","mail":"a@b.c"},{"__typename":"Post","title":"p"}]}}}
+{"data":{"all":[null,{"__typename":"Person","label":"user"},{"__typename":"Post","label":"POST","shout":"name of z?"},{"__typename":"Ghost","label":"ghost","boo":true}]}}
+{"data":{"me":{"posts":[{"me":{"via":"MAIL"},"sent":"Mail 1 4 Guest - 1 Role::Admin 'x' \"Day\"","b":"Web 0 1  k 2 t"}]}}}
+{"data":{"node":{"id":"UGVyc29uOjE=","mail":"a@b.c"},"nodes":[{"__typename":"Person"}]}}

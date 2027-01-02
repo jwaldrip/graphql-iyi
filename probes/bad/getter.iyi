@@ -1,17 +1,16 @@
 module bad/getter
-
-# `@[Field]` on a getter lands on the instance variable.
 import graphql/dsl::*
 import graphql/engine
-
+import graphql/execution::{ID}
+@[ObjectType]
 class Query
-  graphql_type
+  @[Field]
+  def x : Int32
+    1
+  end
 
   @[Field]
-  getter name : String
-
-  def initialize(@name : String)
-  end
+  @name : String = "a"
 end
 
-GraphqlIyi::Engine.build(query: Query.new("ada"))
+GraphqlIyi::Engine.build(query: Query.new)

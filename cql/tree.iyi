@@ -70,7 +70,7 @@ pub trait SqlWriter
 end
 
 # A row the in-memory adapter and keyset cursors read, by GraphQL field name.
-# `graphql_table` writes it.
+# A row of a `@[Table]` type is one.
 pub trait Record
   abstract def gql_datum(name : String) : Datum
 end

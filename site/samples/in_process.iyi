@@ -3,8 +3,6 @@ import graphql/engine
 import graphql/testing
 
 class Query
-  graphql_type
-
   @[Field]
   def hello(name : String = "world") : String
     "hello, " + name

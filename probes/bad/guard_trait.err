@@ -1,0 +1,1 @@
+Probes::Bad::GuardTrait::User is a Probes::Bad::GuardTrait::Named, whose `@[Authorize]` does not cover it: write its own

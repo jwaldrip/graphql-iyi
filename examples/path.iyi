@@ -10,7 +10,6 @@ import graphql/client::{Client, Result}
 import graphql/wire::{Request, NoContext}
 
 class Query
-  graphql_type
   @[Field]
   def hello(name : String) : String
     "hello, " + name
@@ -35,8 +34,10 @@ pub struct HelloQuery
 end
 
 pub struct HelloData
-  graphql_data
-  field hello : String
+  getter hello : String
+
+  def initialize(@hello : String)
+  end
 end
 
 def serve(socket : IyiSocket) : Nil

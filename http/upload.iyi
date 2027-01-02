@@ -81,7 +81,6 @@ pub def read(request : ::Std::Http::Request, options : HTTPOptions) : Request | 
 end
 
 # The next part, which must be *name* and hold JSON.
-# Not `field`: in a consumer's build that name is the DSL's macro.
 def json_part(part : Part | Nil | Cancelled | SocketError | ::Std::Http::HTTPError, name : String, options : HTTPOptions) : Any | GraphQLError
   return bad("The multipart body ends before \"#{name}\".") if part.nil?
   return bad(part.message) unless part.is_a?(Part)

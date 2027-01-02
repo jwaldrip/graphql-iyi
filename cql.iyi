@@ -18,21 +18,28 @@ import std/text
 import ast::{TypeKind}
 import wire::{GraphQLError}
 import schema::{TypeRef, InputValueDef}
-import execution::{Call, Values}
-import dsl::{Registry, Coerce, Access, Page}
+import std/time::{Time}
+import std/uuid::{UUID}
+import execution::{Call, ID}
+import dsl::{Registry, Coerce, Access, Page, Field, EnumType, ScalarType, name_of, access_for}
 import relay::{Connection}
 import cql/tree::{Datum, Op, op_named, op_name, Where, Compare, All, AnyOf, Not, Raw}
-import cql/model::{Table, Column, Custom, OrderKey, ops, filterable?, input}
+import cql/model::{Column, Custom, OrderKey, ops, filterable?, input}
 import cql/sql::{Dialect, Statement}
 import cql/query::{Plan, Paged}
 
 # Filtering and ordering from a type's stored fields, GreenFairy's CQL:
 #
+#     @[Table("users")]
 #     class User
-#       graphql_type
-#       graphql_table "users"
-#       field id : ID
-#       field nick_name : String?
+#       @[Field]
+#       getter id : ID
+#
+#       @[Field]
+#       getter nick_name : String?
+#
+#       def initialize(@id : ID, @nick_name : String?)
+#       end
 #     end
 #
 #     @[Field]
@@ -43,107 +50,66 @@ import cql/query::{Plan, Paged}
 # No database is imported. `list` and `connection` answer from an array; `plan`
 # answers the same query for a database package to run through a `Store`.
 #
-#     import graphql/cql::{graphql_table, custom_filter, Filter, Order, list, connection, plan}
+#     import graphql/cql::{Table, CustomFilter, Filter, Order, list, connection, plan}
 #     import graphql/cql/tree::{compare, any_of, Op, Where}   # inside custom filters
 #     import graphql/cql/sql::{Postgres}                      # a `Store`'s dialect
 
-# Says where a type's rows are kept: a column per stored field (`field x : T`),
-# named as the field is in iyi. `columns:` renames by GraphQL name
-# (`{"nickName" => "display_name"}`), `key:` names the field that tells rows
-# apart. Table and column names come from here and nowhere else.
-pub macro graphql_table(name, key = "id", columns = nil)
-  def self.gql_table : ::GraphqlIyi::Cql::Model::Table
-    list_ = [] of ::GraphqlIyi::Cql::Model::Column
-    renames_ = {{ columns || "{} of ::String => ::String".id }}
-    \{% for m in @type.methods %}
-      \{% if (ann = m.annotation(::GraphqlIyi::Dsl::Field)) && ann[:stored] %}
-        ::GraphqlIyi::Cql::Model.add(list_, renames_, \{{ ann[:name] || m.name.stringify.camelcase(lower: true) }}, \{{ m.name.stringify }}, ::GraphqlIyi::Cql::Model.kind_of(\{{ m.return_type }}), \{{ m.return_type.resolve.nilable? }}, ::GraphqlIyi::Cql::Model.type_name_of(\{{ m.return_type }}))
-      \{% end %}
-    \{% end %}
-    customs_ = [] of ::GraphqlIyi::Cql::Model::Custom
-    \{% for m in @type.class.methods %}
-      \{% if m.annotation(::GraphqlIyi::Cql::CustomFilter) %}
-        customs_ << \{{ m.name }}
-      \{% end %}
-    \{% end %}
-    ::GraphqlIyi::Cql::Model::Table.new({{ name }}, {{ key }}, list_, customs_, renames_)
-  end
-  impl ::GraphqlIyi::Cql::Tree::Record for {{ @type.name.split("::").last.id }}
-    def gql_datum(name : String) : ::GraphqlIyi::Cql::Tree::Datum
-      \{% for m in @type.methods %}
-        \{% if (ann = m.annotation(::GraphqlIyi::Dsl::Field)) && ann[:stored] %}
-          if name == \{{ ann[:name] || m.name.stringify.camelcase(lower: true) }}
-            v = @\{{ m.name }}
-            return v.nil? ? nil : ::GraphqlIyi::Cql::Model.datum_of(v)
-          end
-        \{% end %}
-      \{% end %}
-      nil
-    end
-  end
+# Says where a type's rows are kept, `@[Table("users")]`: a column per `@[Field]` getter, named
+# as the getter is in iyi. `columns:` renames by GraphQL name (`{"nickName" => "display_name"}`),
+# `key:` names the field that tells rows apart. Table and column names come from here and
+# nowhere else.
+pub annotation Table
 end
 
-# Writes `self.gql_record(values)`, which builds the type from a row in
-# `gql_table.columns` order: what a database package calls. Every other instance
-# variable of the type needs a default.
-pub macro graphql_row
-  def initialize(*, gql_row : V) forall V
-    \{% begin %}
-    \{% i = 0 %}
-    \{% for m in @type.methods %}
-      \{% if (ann = m.annotation(::GraphqlIyi::Dsl::Field)) && ann[:stored] %}
-        @\{{ m.name }} = gql_row[\{{ i }}]
-        \{% i = i + 1 %}
-      \{% end %}
-    \{% end %}
-    \{% end %}
-  end
-  def self.gql_record(values : ::Array(::GraphqlIyi::Cql::Tree::Datum)) : {{ @type.name.split("::").last.id }} | ::GraphqlIyi::Wire::GraphQLError
-    \{% begin %}
-    \{% i = 0 %}
-    \{% for m in @type.methods %}
-      \{% if (ann = m.annotation(::GraphqlIyi::Dsl::Field)) && ann[:stored] %}
-        \{% t = m.return_type.resolve %}
-        \{% if t.union? %}
-          \{% t = t.union_types.find { |u| u.stringify != "Nil" } %}
-        \{% end %}
-        \{% unless t < ::Enum || t <= ::GraphqlIyi::Execution::ScalarType || ["Int32", "Int64", "Float64", "Bool", "String", "GraphqlIyi::Execution::ID", "Std::Time::Time", "Std::Uuid::UUID", "Std::Json::Any"].includes?(t.stringify) %}
-          \{% raise "#{@type}.#{m.name}: `graphql_row` cannot read a `#{m.return_type}` from a column" %}
-        \{% end %}
-        \{{ m.name }}_ = ::GraphqlIyi::Cql::Model.read(\{{ m.return_type }}, values[\{{ i }}])
-        if \{{ m.name }}_.is_a?(::GraphqlIyi::Wire::GraphQLError)
-          return \{{ m.name }}_
-        end
-        \{% i = i + 1 %}
-      \{% end %}
-    \{% end %}
-    \{% end %}
-    \{% begin %}
-    new(gql_row: { \{% for m in @type.methods %}\{% if (ann = m.annotation(::GraphqlIyi::Dsl::Field)) && ann[:stored] %}\{{ m.name }}_, \{% end %}\{% end %} })
-    \{% end %}
-  end
-end
-
-# Marks the class methods `custom_filter` writes.
-pub annotation CustomFilter
-end
-
-# A filter of your own, on a `graphql_table` type:
+# A filter of your own, on a class method of a `@[Table]` type:
 #
-#     custom_filter "handle", String, ["eq", "starts_with"] do |op, values|
+#     @[CustomFilter("handle", String, ["eq", "starts_with"])]
+#     def self.by_handle(op : Op, values : Array(Datum)) : Where
 #       any_of([compare("firstName", op, values), compare("nickName", op, values)] of Where)
 #     end
 #
-# The block rewrites one operator and its values into conditions on stored fields,
-# or `raw` SQL. The viewer needs *name* and every field the answer reads.
-pub macro custom_filter(name, type, operators, &block)
-  @[::GraphqlIyi::Cql::CustomFilter]
-  def self.gql_cql_custom_{{ name.id }} : ::GraphqlIyi::Cql::Model::Custom
-    ::GraphqlIyi::Cql::Model::Custom.new({{ name }}, ::GraphqlIyi::Cql::Model.kind_of({{ type }}), {{ operators }}, ->(op : ::GraphqlIyi::Cql::Tree::Op, values : ::Array(::GraphqlIyi::Cql::Tree::Datum)) { gql_cql_where_{{ name.id }}(op, values) })
-  end
-  def self.gql_cql_where_{{ name.id }}({{ block.args[0] }} : ::GraphqlIyi::Cql::Tree::Op, {{ block.args[1] }} : ::Array(::GraphqlIyi::Cql::Tree::Datum)) : ::GraphqlIyi::Cql::Tree::Where
-    {{ block.body }}
-  end
+# It rewrites one operator and its values into conditions on stored fields, or `raw` SQL. The
+# viewer needs the name and every field the answer reads.
+pub annotation CustomFilter
+end
+
+# What `@[Table]` says of *t*.
+pub def table_of(t : T.class) : ::GraphqlIyi::Cql::Model::Table forall T
+  {% begin %}
+    {% a = T.annotation(Table) %}
+    {% raise "`#{T}` has no table: add `@[Table(\"...\")]` to it" unless a %}
+    list = [] of Column
+    renames = {{ a[:columns] || "{} of String => String".id }}
+    {% for iv in T.instance_vars %}{% if f = iv.annotation(Field) %}
+      ::GraphqlIyi::Cql::Model.add(list, renames, {{ f[:name] || iv.name.stringify.camelcase(lower: true) }}, {{ iv.name.stringify }}, ::GraphqlIyi::Cql::Model.kind_of(typeof(Registry.one(T).@{{ iv.name }})), {{ iv.type.nilable? }}, ::GraphqlIyi::Cql::Model.type_name_of(typeof(Registry.one(T).@{{ iv.name }})))
+    {% end %}{% end %}
+    customs = [] of Custom
+    {% for m in T.class.methods %}{% if f = m.annotation(CustomFilter) %}
+      {% raise "#{T}.#{m.name}: a custom filter takes Int32, Float64, Int64, Bool, String, ID, Time or UUID, not #{f.args[1]}" unless ["Int32", "Float64", "Int64", "Bool", "String", "ID", "Time", "UUID"].includes?(f.args[1].stringify) %}
+      customs << Custom.new({{ f.args[0] }}, ::GraphqlIyi::Cql::Model.kind_of({{ f.args[1].stringify.id }}), {{ f.args[2] }}, ->(op : Op, values : Array(Datum)) { T.{{ m.name }}(op, values) })
+    {% end %}{% end %}
+    ::GraphqlIyi::Cql::Model::Table.new({{ a.args[0] }}, {{ a[:key] || "id" }}, list, customs, renames)
+  {% end %}
+end
+
+# A row, in `table_of(T).columns` order, as a *t*: `initialize`, given each stored field by name.
+pub def record_of(t : T.class, values : Array(Datum)) : T | GraphQLError forall T
+  {% begin %}
+    {% stored = T.instance_vars.select { |iv| iv.annotation(Field) } %}
+    {% made = T.methods.find { |m| m.name == "initialize" } %}
+    {% taken = made ? made.args.map { |a| a.name.stringify } : [] of Nil %}
+    {% for iv, i in stored %}
+      {% k = iv.type.union? ? iv.type.union_types.find { |u| u != Nil } : iv.type %}
+      {% raise "#{T}.#{iv.name}: a row cannot be read into a `#{iv.type}`" unless k < Enum || k.annotation(ScalarType) || ["Int32", "Int64", "Float64", "Bool", "String", "GraphqlIyi::Execution::ID", "Std::Time::Time", "Std::Uuid::UUID", "Std::Json::Any"].includes?(k.name.stringify) %}
+      {% raise "#{T}: a row's `#{iv.name}` has nowhere to go: give `initialize` an argument `@#{iv.name} : #{iv.type}`" unless taken.includes?(iv.name.stringify) %}
+      a{{ i }} = ::GraphqlIyi::Cql::Model.read(typeof(Registry.one(T).@{{ iv.name }}), values[{{ i }}])
+      return a{{ i }} if a{{ i }}.is_a?(GraphQLError)
+    {% end %}
+    {% for a in made.args %}
+      {% raise "#{T}: a row has no `#{a.name}`: give that argument of `initialize` a default" if a.default_value.is_a?(Nop) && !stored.any? { |iv| iv.name.stringify == a.name.stringify } %}
+    {% end %}
+    T.new({% for iv, i in stored %}{{ iv.name }}: a{{ i }}, {% end %})
+  {% end %}
 end
 
 # What runs statements: a database package implements it.
@@ -153,13 +119,13 @@ pub trait Store
   abstract def rows(statement : Statement) : Array(Array(Datum)) | GraphQLError
 end
 
-# Runs *statement* and builds each row, for a type with `graphql_row`.
+# Runs *statement* and builds each row through the type's `initialize`.
 pub def fetch(store : Store, statement : Statement, t : T.class) : Array(T) | GraphQLError forall T
   got = store.rows(statement)
   return got if got.is_a?(GraphQLError)
   found = [] of T
   got.each do |values|
-    r = T.gql_record(values)
+    r = record_of(T, values)
     return r if r.is_a?(GraphQLError)
     found << r
     nil
@@ -190,22 +156,22 @@ pub class Filter(T)
   end
 
   def self.gql_name : String
-    "CqlFilter" + T.gql_name + "Input"
+    "CqlFilter" + name_of(T) + "Input"
   end
 
   def self.gql_input(v : Any?) : Filter(T) | GraphQLError
-    reader = Reader.new(T.gql_table)
+    reader = Reader.new(table_of(T))
     w = reader.object(v || Any.new(nil), 0)
     w.is_a?(GraphQLError) ? w : Filter(T).new(w, reader.names)
   end
 
   def self.gql_describe(reg : Registry) : Nil
-    {% unless T.class.has_method?("gql_table") %}
-      {% raise "Filter(#{T}): `#{T}` has no table: add `graphql_table` to it" %}
+    {% unless T.annotation(Table) %}
+      {% raise "Filter(#{T}): `#{T}` has no table: add `@[Table(\"...\")]` to it" %}
     {% end %}
     reg.ref(T)
-    table = T.gql_table
-    t = reg.open(TypeKind::InputObject, gql_name, "Which " + T.gql_name + " objects to keep: every entry must hold.")
+    table = table_of(T)
+    t = reg.open(TypeKind::InputObject, gql_name, "Which " + name_of(T) + " objects to keep: every entry must hold.")
     return if t.nil?
     me = TypeRef.named(gql_name)
     t.input_fields << InputValueDef.new("_and", me.non_null.list)
@@ -217,7 +183,7 @@ pub class Filter(T)
       nil
     end
     table.customs.each do |c|
-      own = "CqlOp" + T.gql_name + c.name[0, 1].upcase + c.name[1, c.name.size - 1] + "Input"
+      own = "CqlOp" + name_of(T) + c.name[0, 1].upcase + c.name[1, c.name.size - 1] + "Input"
       t.input_fields << InputValueDef.new(c.name, operator_input(reg, own, c.type_name, c.ops))
       nil
     end
@@ -245,7 +211,7 @@ end
 class Reader
   getter names : Array(String)
 
-  def initialize(@table : Table)
+  def initialize(@table : ::GraphqlIyi::Cql::Model::Table)
     @names = [] of String
     @count = 0
   end
@@ -395,7 +361,7 @@ end
 # ---- the order input ------------------------------------------------------------
 
 # Ascending puts nulls last and descending puts them first, unless said otherwise.
-@[Values(name: "CqlSortDirection")]
+@[EnumType(name: "CqlSortDirection")]
 pub enum SortDirection
   Asc
   Desc
@@ -415,13 +381,13 @@ pub class Order(T)
   end
 
   def self.gql_name : String
-    "CqlOrder" + T.gql_name + "Input"
+    "CqlOrder" + name_of(T) + "Input"
   end
 
   def self.gql_input(v : Any?) : Order(T) | GraphQLError
     h = v ? v.as_h? : nil
     return GraphQLError.new("An order entry names exactly one field.", "BAD_USER_INPUT") unless h && h.size == 1
-    table = T.gql_table
+    table = table_of(T)
     h.each do |key, x|
       c = table.column?(key)
       return GraphQLError.new("`" + key + "` cannot be ordered by.", "BAD_USER_INPUT") unless c && filterable?(c.kind)
@@ -433,12 +399,12 @@ pub class Order(T)
   end
 
   def self.gql_describe(reg : Registry) : Nil
-    {% unless T.class.has_method?("gql_table") %}
-      {% raise "Order(#{T}): `#{T}` has no table: add `graphql_table` to it" %}
+    {% unless T.annotation(Table) %}
+      {% raise "Order(#{T}): `#{T}` has no table: add `@[Table(\"...\")]` to it" %}
     {% end %}
     reg.ref(T)
-    table = T.gql_table
-    t = reg.open(TypeKind::InputObject, gql_name, "One field to order " + T.gql_name + " objects by.")
+    table = table_of(T)
+    t = reg.open(TypeKind::InputObject, gql_name, "One field to order " + name_of(T) + " objects by.")
     return if t.nil?
     t.one_of = true
     direction = reg.ref(SortDirection).nullable
@@ -453,11 +419,7 @@ end
 
 # What the viewer may read of *t*, asked of the type and no object.
 private def access(t : T.class, info : Call) : Access | GraphQLError forall T
-  {% if T.class.has_method?("gql_access_for") %}
-    T.gql_access_for(info, nil)
-  {% else %}
-    Access.all
-  {% end %}
+  access_for(T, info, nil) || Access.all
 end
 
 # The query for *where* and *order_by*, once the viewer may read every field they
@@ -465,7 +427,7 @@ end
 pub def plan(t : T.class, info : Call, where : Filter(T)?, order_by : Array(Order(T))?) : Plan | GraphQLError forall T
   may = access(T, info)
   return may if may.is_a?(GraphQLError)
-  table = T.gql_table
+  table = table_of(T)
   if where
     where.names.each do |n|
       return GraphQLError.new("Not allowed to filter by " + n + ".", "FORBIDDEN") unless may.allows?(n)
@@ -486,17 +448,17 @@ end
 # Every row of *t* by key, with no authorization: for code's own queries, which
 # `restrict` narrows.
 pub def unchecked(t : T.class) : Plan forall T
-  build(T.gql_table, nil, [] of OrderKey, Access.all)
+  build(table_of(T), nil, [] of OrderKey, Access.all)
 end
 
-private def build(table : Table, where : Where?, keys : Array(OrderKey), may : Access) : Plan
+private def build(table : ::GraphqlIyi::Cql::Model::Table, where : Where?, keys : Array(OrderKey), may : Access) : Plan
   append(keys, table, table.key, SortDirection::Asc)
   none = [All.new([] of Where)] of Where
   Plan.new(table, where || none[0], keys, may)
 end
 
 # A field already ordered by cannot break another tie.
-private def append(keys : Array(OrderKey), table : Table, name : String, direction : SortDirection) : Nil
+private def append(keys : Array(OrderKey), table : ::GraphqlIyi::Cql::Model::Table, name : String, direction : SortDirection) : Nil
   return if keys.any? { |k| k.name == name }
   c = table.column?(name)
   return unless c

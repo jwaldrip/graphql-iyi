@@ -1,0 +1,38 @@
+module kw
+import graphql/dsl::*
+import graphql/engine
+import graphql/testing
+import graphql/sdl
+import std/json::{JSON}
+@[InputType]
+class In
+  getter a : Int32
+  getter b : String
+  getter c : Int32?
+
+  def initialize(*, @a : Int32 = 3, @b : String, @[Arg(name: "if")] @c : Int32?)
+  end
+end
+
+@[DataType]
+class Out
+  getter b : Int32
+  getter more : Maybe(Int32)
+
+  def initialize(*, @b : Int32 = 2, @more : Maybe(Int32))
+  end
+end
+
+@[ObjectType]
+class Query
+  @[Field]
+  def f(i : In) : String
+    "#{i.a} #{i.b} #{i.c.inspect}"
+  end
+end
+
+e = GraphqlIyi::Engine.build(query: Query.new)
+puts GraphqlIyi::Sdl.print(e.schema)
+puts GraphqlIyi::Testing.run(e, "{ f(i: {b: \"x\"}) g: f(i: {b: \"y\", a: 1, if: 4}) }").json
+x = Coerce.to(Out, JSON.parse("{\"more\": 4}"))
+puts x.is_a?(Out) ? Encode.from(x).to_json : "bad"

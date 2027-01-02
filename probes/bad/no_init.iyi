@@ -1,0 +1,18 @@
+module bad/no_init
+import graphql/dsl::*
+import graphql/engine
+import graphql/execution::{ID}
+@[InputType]
+class By
+  getter name : String = "a"
+end
+
+@[ObjectType]
+class Query
+  @[Field]
+  def find(by : By) : String
+    by.name
+  end
+end
+
+GraphqlIyi::Engine.build(query: Query.new)

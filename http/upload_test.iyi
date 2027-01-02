@@ -10,21 +10,24 @@ import http
 import http/options::{HTTPOptions}
 import wire::{NoContext, UploadFile}
 
+@[InputType]
 class Attach
-  graphql_input
-  field file : UploadFile
+  getter file : UploadFile
+
+  def initialize(@file : UploadFile)
+  end
 end
 
+@[ObjectType]
 class Query
-  graphql_type
   @[Field]
   def hello : String
     "hello"
   end
 end
 
+@[ObjectType]
 class Mutation
-  graphql_type
   @[Field]
   def size(file : UploadFile) : String
     "#{file.filename} #{file.content_type} #{file.content.bytesize}"

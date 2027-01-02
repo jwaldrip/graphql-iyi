@@ -1,0 +1,28 @@
+module sub
+import graphql/dsl::*
+import graphql/engine
+import graphql/testing
+@[ObjectType]
+class Animal
+  @[Field]
+  getter name : String = "a"
+end
+
+@[ObjectType]
+class Dog < Animal
+  @[Field]
+  def bark : String
+    "woof"
+  end
+end
+
+@[ObjectType(adds: [Dog])]
+class Query
+  @[Field]
+  def pet(dog : Bool) : Animal
+    dog ? Dog.new : Animal.new
+  end
+end
+
+e = GraphqlIyi::Engine.build(query: Query.new)
+puts GraphqlIyi::Testing.run(e, "{ a: pet(dog: false) { __typename name } b: pet(dog: true) { __typename } }").json

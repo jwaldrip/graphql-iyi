@@ -1,0 +1,11 @@
+type Query {
+  f(i: In!): String!
+}
+
+input In {
+  a: Int! = 3
+  b: String!
+  if: Int
+}
+{"data":{"f":"3 x nil","g":"1 y 4"}}
+{"b":2,"more":4}

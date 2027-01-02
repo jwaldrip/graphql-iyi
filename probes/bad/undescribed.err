@@ -1,1 +1,1 @@
-Query.me: `Probes::Bad::Undescribed::User` has no `graphql_type`: add `graphql_type`
+Query.me: `Probes::Bad::Undescribed::User` has nothing to expose: mark a getter or method of it `@[Field]` (or mark it `@[ScalarType]`)

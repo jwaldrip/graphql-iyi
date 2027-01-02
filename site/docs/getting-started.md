@@ -2,12 +2,14 @@
 
 ## Install
 
-You need [iyi](https://iyi.dev) 0.22.0 or later. In a new directory:
+v0.2.0 needs an [iyi](https://iyi.dev) release that has the macro method `as_written`, which the library reads your types with. iyi 0.22.0 does not have it. In a new directory:
 
 ```sh
 iyi init films
-iyi get github.com/jwaldrip/graphql-iyi --as graphql
+iyi get github.com/jwaldrip/graphql-iyi@v0.2.0 --as graphql
 ```
+
+If the compiler stops with `undefined macro method 'TypeNode#as_written'`, your iyi is too old for v0.2.0. Get `@v0.1.1` instead. It declares a schema with macros, and [the changelog](https://github.com/jwaldrip/graphql-iyi/blob/main/CHANGELOG.md#moving-from-011) has the two side by side.
 
 `iyi init` writes `iyi.mod` and `films.iyi`. `--as graphql` is the name your files import the library by, so the DSL is `graphql/dsl` and the engine is `graphql/engine`. The namespace in code is `GraphqlIyi`.
 
@@ -25,17 +27,17 @@ import graphql/http
 import graphql/wire::{NoContext}
 
 class Film
-  graphql_type
-  field title : String
-  field year : Int32?
+  @[Field]
+  getter title : String
+
+  @[Field]
+  getter year : Int32?
 
   def initialize(@title : String, @year : Int32? = nil)
   end
 end
 
 class Query
-  graphql_type
-
   @[Field(description: "Films, newest last")]
   def films(first : Int32 = 10) : Array(Film)
     [Film.new("Contact", 1997), Film.new("Arrival", 2016)][0, first]
@@ -64,9 +66,9 @@ curl -s localhost:4000/graphql -H 'content-type: application/json' \
 
 ## What you just wrote
 
-- `graphql_type` made each class a GraphQL object type, named after the class.
-- `field title : String` stores a value and exposes it. `String` is `String!` in GraphQL, and `String?` is `String`.
-- `@[Field]` exposed a method. Its parameters are the field's arguments, and `first : Int32 = 10` has a default that the schema shows.
+- `Film` and `Query` are plain classes. Each is a GraphQL object type, named after the class, because a field answers it or it is a root, and it has members marked `@[Field]`. Nothing is inherited and nothing is included.
+- `@[Field]` on `getter title : String` exposes a stored value, which `initialize` sets. `String` is `String!` in GraphQL, and `String?` is `String`.
+- `@[Field]` on a method exposes what it answers. Its parameters are the field's arguments, and `first : Int32 = 10` has a default that the schema shows.
 - `stream_bodies: true` leaves each body on the connection until the library reads it, so a body over [`max_body`](reference.md#http-options) is refused before the rest is read. Without it the server holds the whole body first, up to 64 MiB.
 - The block given to `Http.answer` makes the context for one request: who is asking, and the loaders that batch for them. `NoContext` is for a server that needs neither.
 

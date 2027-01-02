@@ -1,0 +1,42 @@
+module mmain
+import graphql/dsl::*
+import graphql/engine
+import graphql/testing
+import graphql/sdl
+import graphql/execution::{ID}
+import graphql/wire::{GraphQLError}
+import graphql/relay::{Node, find_node, find_nodes}
+import mm/user::{User, Ctx, everyone}
+import mm/named::{Named}
+@[ObjectType]
+class Query
+  @[Field]
+  def me : User | GraphQLError
+    User.new
+  end
+
+  @[Field]
+  def all : Array(Named?)
+    r = [nil] of Named?
+    everyone.each { |n| r << n; nil }
+    r
+  end
+
+  @[Field]
+  def node(ctx : Ctx, id : ID) : Node | GraphQLError | Nil
+    find_node(id, ctx, User)
+  end
+
+  @[Field]
+  def nodes(ctx : Ctx, ids : Array(ID)) : Array(Node | GraphQLError | Nil) | GraphQLError
+    find_nodes(ids, ctx, User)
+  end
+end
+
+e = GraphqlIyi::Engine.build(query: Query.new)
+puts GraphqlIyi::Sdl.print(e.schema)
+ask = ->(q : String) { puts GraphqlIyi::Testing.run(e, q, context: Ctx.new).json; nil }
+ask.call("{ me { __typename id mail posts { title author { mail } shout } found { __typename ... on Person { mail } ... on Post { title } } } }")
+ask.call("{ all { __typename label(loud: true) ... on Ghost { boo } ... on Post { shout(mark: \"?\") } } }")
+ask.call("{ me { posts { me { via } sent(via: {}) b: sent(via: {channel: WEB, days: []}, n: 1, role: null, pick: {called: \"k\"}, also: [WEB, MAIL], text: \"t\") } } }")
+ask.call("{ node(id: \"#{User.new.id.value}\") { id ... on Person { mail } } nodes(ids: [\"#{User.new.id.value}\"]) { __typename } }")

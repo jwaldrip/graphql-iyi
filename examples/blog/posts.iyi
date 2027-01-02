@@ -3,18 +3,20 @@ module blog/posts
 # A post, and the `posts` it gives a user.
 
 import graphql/dsl::*
-import graphql/execution::{ObjectType, ID, Call, Later}
+import graphql/execution::{ID, Call, Later}
 import graphql/relay::{Node, GlobalID, Connection}
 import blog/app_ctx::{AppCtx}
 import blog/store::{PostRow}
 import blog/users::{User}
 
 # A struct of strings is `Share`, so a post can be published to other requests.
+@[ObjectType(description: "A blog post")]
 pub struct Post
-  graphql_type implements: [Node], description: "A blog post"
+  @[Field]
+  getter title : String
 
-  field title : String
-  field body : String
+  @[Field]
+  getter body : String
 
   def initialize(row : PostRow)
     @key = row.key
@@ -60,8 +62,12 @@ impl Node for Post
 end
 
 # `on` is the user.
+@[TypeExtension]
 pub class UserPosts
-  graphql_extend User
+  getter on : User
+
+  def initialize(@on : User)
+  end
 
   @[Field(description: "What this user wrote", complexity: 2)]
   def posts(ctx : AppCtx, page : Page) : Connection(Post)

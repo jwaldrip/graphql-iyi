@@ -1,0 +1,1 @@
+{"errors":[{"message":"Expected value of type \"Animal\" but got: Dog.","locations":[{"line":1,"column":42}],"path":["b"],"extensions":{"code":"INTERNAL_SERVER_ERROR"}}],"data":null}

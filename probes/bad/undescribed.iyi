@@ -1,17 +1,12 @@
 module bad/undescribed
-
-# A resolver answers a class that has no `graphql_type`.
 import graphql/dsl::*
 import graphql/engine
-
+import graphql/execution::{ID}
 class User
-  def initialize
-  end
 end
 
+@[ObjectType]
 class Query
-  graphql_type
-
   @[Field]
   def me : User?
     User.new

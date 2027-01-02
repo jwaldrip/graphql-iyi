@@ -1,0 +1,1 @@
+`Probes::Bad::Root::Query` has nothing to expose: mark a getter or method of it `@[Field]`

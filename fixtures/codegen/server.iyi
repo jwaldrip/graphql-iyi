@@ -5,11 +5,11 @@ module fixtures/codegen/server
 import dsl::*
 import engine
 import sdl
-import execution::{ObjectType, ID, Call, Later, Source, Values}
+import execution::{ID, Call, Later, Source}
 import wire::{Service}
 import fixtures/codegen/day::{Day}
 
-@[Values(names: {"Nil_" => "nil", "Self_" => "SELF", "End" => "end"})]
+@[EnumType(names: {"Nil_" => "nil", "Self_" => "SELF", "End" => "end"})]
 enum Group
   Nil_
   Self_
@@ -17,18 +17,25 @@ enum Group
   Extra
 end
 
-trait Node : ObjectType
-  graphql_interface
+@[InterfaceType]
+trait Node
   @[Field]
   abstract def id : ID
 end
 
+@[ObjectType]
 class Film
-  graphql_type implements: [Node]
-  field id : ID
-  field title : String
-  field type_ : Group?
-  field end_ : Int32?
+  @[Field]
+  getter id : ID
+
+  @[Field]
+  getter title : String
+
+  @[Field]
+  getter type_ : Group?
+
+  @[Field]
+  getter end_ : Int32?
 
   def initialize(@id : ID, @title : String, @type_ : Group?, @end_ : Int32? = nil)
   end
@@ -49,11 +56,16 @@ end
 impl Node for Film
 end
 
+@[ObjectType]
 class Person
-  graphql_type implements: [Node]
-  field id : ID
-  field name : String
-  field def_ : String
+  @[Field]
+  getter id : ID
+
+  @[Field]
+  getter name : String
+
+  @[Field]
+  getter def_ : String
 
   def initialize(@id : ID, @name : String, @def_ : String = "person")
   end
@@ -62,17 +74,21 @@ end
 impl Node for Person
 end
 
+@[UnionType(Film, Person)]
 struct Found
-  graphql_union Film, Person
+  include GraphqlIyi::Dsl::Union
 end
 
+@[InputType]
 class Filter
-  graphql_input
-  field type_ : Group?
-  field end_ : Int32?
-  field not_ : Filter?
-  field and_ : Array(Filter)?
-  field if_ : Bool = true
+  getter type_ : Group?
+  getter end_ : Int32?
+  getter not_ : Filter?
+  getter and_ : Array(Filter)?
+  getter if_ : Bool
+
+  def initialize(@type_ : Group?, @end_ : Int32?, @not_ : Filter?, @and_ : Array(Filter)?, @if_ : Bool = true)
+  end
 end
 
 def first_film : Film
@@ -83,8 +99,8 @@ def person : Person
   Person.new(ID.new("p1"), "Ada")
 end
 
+@[ObjectType]
 class Query
-  graphql_type
   @[Field]
   def node(id : ID) : Node?
     return first_film if id.value == "f1"
@@ -115,8 +131,8 @@ class Query
   end
 end
 
+@[ObjectType]
 class Subscription
-  graphql_type
   @[Field]
   def end_ : Source(Node)
     events = Channel(Node).new(2)

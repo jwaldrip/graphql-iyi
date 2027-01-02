@@ -1,1 +1,1 @@
-says `implements: [Named]` and does not implement it: add `impl Named for User`
+Probes::Bad::Implements::Named says `implements: [Node]` and does not implement it: write `trait Named : Node`

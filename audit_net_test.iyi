@@ -21,16 +21,16 @@ import http/options::{HTTPOptions}
 import client::{Client}
 import wire::{Request, Payload, GraphQLError, NoContext, UploadFile, stream}
 
+@[ObjectType]
 class Query
-  graphql_type
   @[Field(directives: "@cacheControl(maxAge: 60)")]
   def price : Int32
     7
   end
 end
 
+@[ObjectType]
 class Mutation
-  graphql_type
   @[Field]
   def size(file : UploadFile) : String
     "#{file.filename} #{file.content_type} #{file.content.bytesize}"
@@ -38,9 +38,12 @@ class Mutation
 end
 
 # `size(file:)` as a typed client asks for it.
+@[DataType]
 class Size
-  graphql_data
-  field size : String
+  getter size : String
+
+  def initialize(@size : String)
+  end
 end
 
 # Serves *use* every transport of one engine, its cache hints included.

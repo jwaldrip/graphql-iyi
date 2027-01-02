@@ -1,0 +1,37 @@
+module bad/guard_trait
+import graphql/dsl::*
+import graphql/engine
+import graphql/wire::{NoContext}
+@[InterfaceType]
+trait Named
+  @[Field]
+  abstract def n : String
+
+  @[Authorize]
+  def self.a(ctx : NoContext) : Access
+    Access.none
+  end
+end
+
+@[ObjectType]
+class User
+  @[Field]
+  getter name : String = "a"
+end
+
+impl Named for User
+  @[Field]
+  def n : String
+    "x"
+  end
+end
+
+@[ObjectType]
+class Query
+  @[Field]
+  def me : User
+    User.new
+  end
+end
+
+GraphqlIyi::Engine.build(query: Query.new)

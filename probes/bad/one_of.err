@@ -1,1 +1,1 @@
-By.name: every field of a `one_of` input is nullable: write `field name : String?`
+By.name: every field of a `one_of` input is nullable: write `@name : String? = nil`

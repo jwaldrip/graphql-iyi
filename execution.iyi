@@ -206,24 +206,35 @@ end
 
 # ---- what the DSL implements ----------------------------------------------
 
-pub trait ObjectType
+pub trait ObjectLike
   abstract def gql_type : String
   abstract def gql_resolve(call : Call) : Nil
+
+  # Why the viewer may not read `call`'s field; nil: allowed.
+  def gql_guard(call : Call) : GraphQLError?
+    nil
+  end
 end
 
-# Resolves a field another module added to the type (`graphql_extend`).
-pub alias AddedField = Proc(ObjectType, Call, Nil)
+# Resolves a field another module added to the type (`@[TypeExtension]`).
+pub alias AddedField = Proc(ObjectLike, Call, Nil)
 
-pub trait UnionType
-  abstract def gql_value : ObjectType
+pub trait UnionLike
+  abstract def gql_value : ObjectLike
 end
 
-pub trait ScalarType
+# What reads a value of an annotated type: `dsl`'s `Reflect`, which imports this module.
+pub trait Binder
+  abstract def bind(v : T) : ObjectLike | Any | GraphQLError forall T
+  abstract def member(v : T) : String forall T
+end
+
+pub trait ScalarLike
   abstract def gql_output : Any | GraphQLError
 end
 
 # `Time` is the `DateTime` scalar, `UUID` the `UUID` scalar, on the way out.
-impl ScalarType for Time
+impl ScalarLike for Time
   def gql_output : ::Std::Json::Any | ::GraphqlIyi::Wire::GraphQLError
     n = nanosecond
     digits = if n == 0
@@ -239,15 +250,10 @@ impl ScalarType for Time
   end
 end
 
-impl ScalarType for UUID
+impl ScalarLike for UUID
   def gql_output : ::Std::Json::Any | ::GraphqlIyi::Wire::GraphQLError
     ::Std::Json::Any.new(to_s)
   end
-end
-
-# Field access by type (GreenFairy's `authorize`). nil: allowed.
-pub trait Guarded
-  abstract def gql_guard(call : Call) : GraphQLError?
 end
 
 pub struct ID
@@ -262,34 +268,6 @@ pub struct ID
 
   def to_s : String
     @value
-  end
-end
-
-# `@[Values(names: {"Admin" => "SUPERUSER"}, descriptions: {...}, deprecated: {...})]` on an enum.
-pub annotation Values
-end
-
-pub struct Names
-  # GraphQL's name for a member: `PendingApproval` is `PENDING_APPROVAL`.
-  def self.enum_value(t : T.class, member : String) : String forall T
-    {% if (a = T.annotation(Values)) && a[:names] %}
-      {{ a[:names] }}[member]? || Names.screaming(member)
-    {% else %}
-      Names.screaming(member)
-    {% end %}
-  end
-
-  def self.enum_output(v : T) : String forall T
-    Names.enum_value(T, v.to_s)
-  end
-
-  def self.screaming(s : String) : String
-    r = ""
-    s.each_char do |c|
-      r += "_" if c >= 'A' && c <= 'Z' && r != ""
-      r += c.to_s
-    end
-    r.upcase
   end
 end
 
@@ -590,7 +568,7 @@ end
 # recursion, so no query can overflow a fiber's stack.
 class Frame
   getter slot : Slot
-  getter value : ObjectType
+  getter value : ObjectLike
   # Set until the object's selections are collected and placed.
   getter picks : FieldGroup?
   getter collected : Collected?
@@ -605,7 +583,7 @@ class Frame
   # known once everything below the object has run.
   getter found : Array(Fragment)?
 
-  def initialize(@slot : Slot, @value : ObjectType, @picks : FieldGroup? = nil, @collected : Collected? = nil, @map : Hash(String, Any) = {} of String => Any, @groups : Hash(String, FieldGroup) = {} of String => FieldGroup, @serial : Bool = false, @found : Array(Fragment)? = nil)
+  def initialize(@slot : Slot, @value : ObjectLike, @picks : FieldGroup? = nil, @collected : Collected? = nil, @map : Hash(String, Any) = {} of String => Any, @groups : Hash(String, FieldGroup) = {} of String => FieldGroup, @serial : Bool = false, @found : Array(Fragment)? = nil)
     @keys = @groups.keys
     @at = 0
     @floor = 0
@@ -681,7 +659,7 @@ pub class Exec
   @fragment_defs : Hash(String, FragmentDefinition)?
 
   # *hooks* are the request's, when the caller has already asked for them.
-  def initialize(@schema : Schema, @document : Document, @request : Request, @variables : Hash(String, Any), @added : Hash(String, AddedField) = {} of String => AddedField, @meta : ObjectType? = nil, hooks : Array(Hooks)? = nil)
+  def initialize(@binder : Binder, @schema : Schema, @document : Document, @request : Request, @variables : Hash(String, Any), @added : Hash(String, AddedField) = {} of String => AddedField, @meta : ObjectLike? = nil, hooks : Array(Hooks)? = nil)
     @tasks = nil.as(IyiGroup?)
     @done = Channel(Settles).new(1024)
     @live = 0
@@ -860,7 +838,7 @@ pub class Exec
   # --- run ---
 
   # Runs a query or a mutation and answers it on *sink*.
-  def run(root : ObjectType, op : OperationDefinition, sink : Sink) : Nil
+  def run(root : ObjectLike, op : OperationDefinition, sink : Sink) : Nil
     return if @request.cancel.cancelled
     guarded(sink, true) { execute(root, op, sink) }
     nil
@@ -868,7 +846,7 @@ pub class Exec
 
   # A subscription: the root field answers a `Source`, and each event runs the
   # selection anew.
-  def subscribe(root : ObjectType, op : OperationDefinition, sink : Sink) : Nil
+  def subscribe(root : ObjectLike, op : OperationDefinition, sink : Sink) : Nil
     return if @request.cancel.cancelled
     @subscribing = true
     guarded(sink, true) { events(root, op, sink) }
@@ -876,7 +854,7 @@ pub class Exec
   end
 
   # One event of a subscription. false: the reader is gone.
-  def event(root : ObjectType, op : OperationDefinition, sink : Sink, deliver : Proc(Exec, Slot, Nil)) : Bool
+  def event(root : ObjectLike, op : OperationDefinition, sink : Sink, deliver : Proc(Exec, Slot, Nil)) : Bool
     guarded(sink, false) do
       c = Collected.new
       collect(root.gql_type, op.selections, nil, c)
@@ -949,7 +927,7 @@ pub class Exec
     end
   end
 
-  private def execute(root : ObjectType, op : OperationDefinition, sink : Sink) : Bool
+  private def execute(root : ObjectLike, op : OperationDefinition, sink : Sink) : Bool
     work = Work.new
     work.started = true
     box = {} of String => Any
@@ -1315,7 +1293,7 @@ pub class Exec
   end
 
   # --- completion ---
-  private def fill_object(slot : Slot, v : ObjectType, c : Collected, within : Array(DeferUsage), serial : Bool = false) : Nil
+  private def fill_object(slot : Slot, v : ObjectLike, c : Collected, within : Array(DeferUsage), serial : Bool = false) : Nil
     map = {} of String => Any
     slot.put(Any.new(map))
     found = c.usages.empty? ? nil : c.usages.map { |u| new_fragment(slot, u) }
@@ -1358,7 +1336,7 @@ pub class Exec
     f
   end
 
-  private def defer_fields(slot : Slot, v : ObjectType, set : Array(DeferUsage), groups : Hash(String, FieldGroup)) : Nil
+  private def defer_fields(slot : Slot, v : ObjectLike, set : Array(DeferUsage), groups : Hash(String, FieldGroup)) : Nil
     w = Work.new
     w.at = slot
     w.path = slot.path
@@ -1381,7 +1359,7 @@ pub class Exec
 
   # Legacy: the fragment runs whole, duplicates and all. One with no field of its
   # own is left out, and the fragments it defers take its place.
-  private def defer_whole(slot : Slot, v : ObjectType, usage : DeferUsage, sels : Array(Selection), found : Array(Fragment)) : Nil
+  private def defer_whole(slot : Slot, v : ObjectLike, usage : DeferUsage, sels : Array(Selection), found : Array(Fragment)) : Nil
     c = Collected.new
     collect(v.gql_type, sels, nil, c)
     if c.groups.empty?
@@ -1450,14 +1428,14 @@ pub class Exec
     end
   end
 
-  private def resolve(v : ObjectType, type : String, call : Call) : Nil
+  private def resolve(v : ObjectLike, type : String, call : Call) : Nil
     name = call.name
     # Introspection is not a field of the root: its `authorize` does not apply.
     if (name == "__schema" || name == "__type") && (meta = @meta)
       meta.gql_resolve(call)
       return
     end
-    if v.is_a?(Guarded) && (no = v.gql_guard(call))
+    if no = v.gql_guard(call)
       fail(call.slot, call.picks, no)
       return
     end
@@ -1652,7 +1630,7 @@ pub class Exec
 
   # A name the schema's enum does not list, an open enum's `Unknown` among them, is an error.
   def complete(slot : Slot, picks : FieldGroup, v : Enum) : Nil
-    name = Names.enum_output(v)
+    name = @binder.member(v)
     t = @schema.type?(slot.type.name)
     if t && t.kind.enum? && !t.values.any? { |e| e.name == name }
       fail(slot, picks, internal("Enum \"#{t.name}\" cannot represent value: #{name}"))
@@ -1672,12 +1650,12 @@ pub class Exec
     end
   end
 
-  def complete(slot : Slot, picks : FieldGroup, v : ScalarType) : Nil
+  def complete(slot : Slot, picks : FieldGroup, v : ScalarLike) : Nil
     o = v.gql_output
     o.is_a?(Any) ? complete(slot, picks, o) : fail(slot, picks, o)
   end
 
-  def complete(slot : Slot, picks : FieldGroup, v : UnionType) : Nil
+  def complete(slot : Slot, picks : FieldGroup, v : UnionLike) : Nil
     complete(slot, picks, v.gql_value)
   end
 
@@ -1700,7 +1678,24 @@ pub class Exec
     end
   end
 
-  def complete(slot : Slot, picks : FieldGroup, v : ObjectType) : Nil
+  # Anything else is a value of an annotated type, or a union with one.
+  def complete(slot : Slot, picks : FieldGroup, v : T) : Nil forall T
+    # Nil and errors come off first, and the overloads take what they cover. A union left
+    # of implementers has no overload: the binder's.
+    {% if T.union? && T.union_types.any? { |u| u == Nil || u < Error || u <= ObjectLike || u <= Any } %}
+      if v.is_a?(Nil)
+        complete(slot, picks, nil)
+      elsif v.is_a?(Error)
+        complete(slot, picks, v)
+      else
+        complete(slot, picks, v)
+      end
+    {% else %}
+      complete(slot, picks, @binder.bind(v))
+    {% end %}
+  end
+
+  def complete(slot : Slot, picks : FieldGroup, v : ObjectLike) : Nil
     return if slot.dead?
     if no = mismatch(slot, v.gql_type)
       fail(slot, picks, no)
@@ -1963,7 +1958,7 @@ pub class Exec
 
   # The source stage, then one response per event. A source stage that answers no
   # source is one payload of errors and no `data`.
-  private def events(root : ObjectType, op : OperationDefinition, sink : Sink) : Bool
+  private def events(root : ObjectLike, op : OperationDefinition, sink : Sink) : Bool
     work = Work.new
     work.started = true
     box = {} of String => Any
@@ -1993,7 +1988,7 @@ pub class Exec
     while !stopped?
       deliver = feed.pull.call
       break if deliver.nil?
-      e = Exec.new(@schema, @document, @request, @variables, @added, @meta, @hooks)
+      e = Exec.new(@binder, @schema, @document, @request, @variables, @added, @meta, @hooks)
       e.inline = true
       unless e.event(root, op, sink, deliver)
         @stopped = true

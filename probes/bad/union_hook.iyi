@@ -1,0 +1,25 @@
+module bad/union_hook
+import graphql/dsl::*
+import graphql/engine
+import graphql/execution::{ID}
+@[ObjectType]
+class User
+  @[Field]
+  getter name : String = "a"
+end
+
+@[UnionType(User)]
+struct Hit
+  def initialize(@v : User)
+  end
+end
+
+@[ObjectType]
+class Query
+  @[Field]
+  def find : Hit
+    Hit.new(User.new)
+  end
+end
+
+GraphqlIyi::Engine.build(query: Query.new)

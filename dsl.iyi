@@ -17,7 +17,68 @@ import sdl
 import ast::{TypeKind, Directive, Value, IntValue, FloatValue, StringValue, BooleanValue, NullValue, EnumValue, ListValue, DirectiveDefinition, SchemaDefinition}
 import wire::{GraphQLError, Context, UploadFile}
 import schema::{Schema, TypeDef, TypeRef, FieldDef, InputValueDef, EnumValueDef, DirectiveDef, ScalarCheck}
-import execution::{Call, ObjectType, UnionType, ScalarType, Guarded, AddedField, Later, Source, ID, Names, Values}
+import execution::{Call, Binder, ObjectLike, UnionLike, ScalarLike, AddedField, Later, Source, ID}
+
+# A class is the kind its use makes it. Answered, with `@[Field]` members, it is an object
+# type; taken as an argument or an input field, an input type whose fields are the arguments
+# of `initialize`; read into by a client, its data; and an enum is an enum. So
+# `ObjectType`, `InputType`, `EnumType` and `DataType` are written only for their options.
+# One class is never both an input and an output.
+pub annotation ObjectType
+end
+
+pub annotation InterfaceType
+end
+
+pub annotation UnionType
+end
+
+pub annotation EnumType
+end
+
+# The arguments of `initialize` are the fields.
+pub annotation InputType
+end
+
+# `def self.parse(v : Any) : T | GraphQLError` and `def serialize : Any | GraphQLError`.
+pub annotation ScalarType
+end
+
+# What a client reads a response into; `initialize` as `InputType`'s.
+pub annotation DataType
+end
+
+# Fields this module gives a type it imports; `initialize` takes the object.
+pub annotation TypeExtension
+end
+
+# On `def self.x(ctx : AppCtx) : Access`, or `(ctx : AppCtx, object : User?)`.
+pub annotation Authorize
+end
+
+pub struct Names
+  # GraphQL's name for a member: `PendingApproval` is `PENDING_APPROVAL`.
+  def self.enum_value(t : T.class, member : String) : String forall T
+    {% if (a = T.annotation(EnumType)) && a[:names] %}
+      {{ a[:names] }}[member]? || Names.screaming(member)
+    {% else %}
+      Names.screaming(member)
+    {% end %}
+  end
+
+  def self.enum_output(v : T) : String forall T
+    Names.enum_value(T, v.to_s)
+  end
+
+  def self.screaming(s : String) : String
+    r = ""
+    s.each_char do |c|
+      r += "_" if c >= 'A' && c <= 'Z' && r != ""
+      r += c.to_s
+    end
+    r.upcase
+  end
+end
 
 # Marks a method as a GraphQL field: `@[Field(name:, description:, deprecated:, complexity:, directives:)]`.
 pub annotation Field
@@ -312,7 +373,7 @@ pub struct Coerce
         Coerce.to(typeof(Coerce.non_nil(nil.as(T))), v)
       end
     {% elsif T < Enum %}
-      {% a = T.annotation(Values) %}
+      {% a = T.annotation(EnumType) %}
       s = v ? v.as_s? : nil
       {% for c in T.constants %}
         if s == Names.enum_value(T, {{ c.stringify }}) && (m = T.parse?({{ c.stringify }}))
@@ -329,8 +390,14 @@ pub struct Coerce
         end
       {% end %}
       GraphQLError.new("Value does not exist in enum " + {{ (a && a[:name]) || T.name.stringify.split("::").last }} + ".", "BAD_USER_INPUT")
-    {% else %}
+    {% elsif T.annotation(InputType) || T.annotation(DataType) %}
+      read(T, v)
+    {% elsif T.annotation(ScalarType) %}
+      v.nil? ? GraphQLError.new("Expected " + name_of(T) + ".", "BAD_USER_INPUT") : T.parse(v)
+    {% elsif T.class.has_method?("gql_input") %}
       T.gql_input(v)
+    {% else %}
+      read(T, v)
     {% end %}
   end
 
@@ -364,9 +431,38 @@ pub class Registry
   # Describes *t* once and answers its GraphQL name. Two iyi types with one name, or a
   # type named like a built-in, panic: the error at build.
   def describe(t : T.class) : String forall T
-    name = T.gql_name
-    T.gql_describe(self) if claim(name, {{ T.stringify }})
+    name = name_of(T)
+    if claim(name, {{ T.stringify }})
+      define_type(self, T, name)
+    else
+      {% unless T.class.has_method?("gql_describe") %}
+        apart(name, false)
+      {% end %}
+    end
     name
+  end
+
+  # `describe`, for a type an argument or an input field takes.
+  def describe_input(t : T.class) : String forall T
+    {% if T.annotation(ScalarType) || T.class.has_method?("gql_describe") %}
+      describe(T)
+    {% else %}
+      name = name_of(T)
+      if claim(name, {{ T.stringify }})
+        define_input(self, T, name)
+      else
+        apart(name, true)
+      end
+      name
+    {% end %}
+  end
+
+  # One class has one GraphQL type, and GraphQL keeps input and output types apart.
+  private def apart(name : String, input : Bool) : Nil
+    t = @schema.types[name]?
+    return if t.nil?
+    return unless input ? t.kind.object? || t.kind.interface? || t.kind.union? : t.kind.input_object?
+    raise "invalid GraphQL schema: #{name} is both an argument and an answer, and GraphQL keeps input and output types apart: write a second class for the argument, whose `initialize` takes its fields."
   end
 
   # true the first time *name* is asked for.
@@ -392,7 +488,7 @@ pub class Registry
   end
 
   # What the schema needs beyond its types, as SDL: directive definitions, and a `schema`
-  # definition's description and directives. `graphql_type sdl:` on a root.
+  # definition's description and directives. `sdl:` of a root's `@[ObjectType]`.
   def define(source : String?) : Nil
     return if source.nil?
     document = Language.parse(source)
@@ -535,15 +631,38 @@ pub class Registry
     ref(T).nullable
   end
 
+  # `ref`, where the type is an argument's or an input field's.
+  def input(t : Array(T).class) : TypeRef forall T
+    input(T).list.non_null
+  end
+
+  def input(t : List(T).class) : TypeRef forall T
+    input(T).list.non_null
+  end
+
+  def input(t : Maybe(T).class) : TypeRef forall T
+    input(T).nullable
+  end
+
+  def input(t : T.class) : TypeRef forall T
+    {% if T.union? && T.nilable? %}
+      input(typeof(Coerce.non_nil(nil.as(T)))).nullable
+    {% elsif T.union? || T < Enum || ["Int32", "Int64", "Float64", "Bool", "String", "GraphqlIyi::Execution::ID", "Std::Time::Time", "Std::Uuid::UUID", "Std::Json::Any", "GraphqlIyi::Wire::UploadFile"].includes?(T.name(generic_args: false).stringify) %}
+      ref(T)
+    {% else %}
+      TypeRef.named(describe_input(T)).non_null
+    {% end %}
+  end
+
   def ref(t : T.class) : TypeRef forall T
     {% if T.union? && T.union_types.any? { |u| u < Error } %}
       ref(typeof(no_error(Registry.one(T))))
     {% elsif T.nilable? %}
       ref(typeof(Coerce.non_nil(nil.as(T)))).nullable
     {% elsif T.union? %}
-      {% raise "GraphQL needs one named type here, not the union #{T}: declare a struct with `graphql_union`" %}
+      {% raise "GraphQL needs one named type here, not the union #{T}: use a struct marked `@[UnionType]`" %}
     {% elsif T < Enum %}
-      {% a = T.annotation(Values) %}
+      {% a = T.annotation(EnumType) %}
       n = {{ (a && a[:name]) || T.name.stringify.split("::").last }}
       if claim(n, {{ T.stringify }})
         if d = open(TypeKind::Enum, n, {{ a ? a[:description] : nil }})
@@ -659,16 +778,23 @@ pub struct Check
     {% elsif T.union? && T.nilable? %}
       Check.output(typeof(Coerce.non_nil(nil.as(T))), at)
     {% elsif T.union? %}
-      {% raise "#{N.keys[0].id} is the union `#{T}`, and GraphQL needs one named type: declare a struct with `graphql_union #{T.union_types.join(", ").id}` and use that" %}
+      {% raise "#{N.keys[0].id} is the union `#{T}`, and GraphQL needs one named type: write `@[UnionType(#{T.union_types.map { |u| u.name.stringify.split("::").last }.join(", ").id})]` on a struct that includes `GraphqlIyi::Dsl::Union`, and answer that" %}
     {% else %}
       {% name = T.name(generic_args: false).stringify %}
+      {% decl = !T.module? && (sub = T.all_subclasses.find { |x| x.superclass.name == T.name }) ? sub.superclass : T %}
+      {% input = decl.annotation(InputType) || decl.annotation(DataType) %}
       {% if name == "GraphqlIyi::Wire::UploadFile" %}
         {% raise "#{N.keys[0].id}: `UploadFile` (scalar Upload) is input only: answer a URL or a type of your own" %}
-      {% elsif ["Int32", "Int64", "Float64", "Bool", "String", "GraphqlIyi::Execution::ID", "Std::Time::Time", "Std::Uuid::UUID", "Std::Json::Any"].includes?(name) || T < Enum || T.class.has_method?("gql_describe") %}
+      {% elsif ["Int32", "Int64", "Float64", "Bool", "String", "GraphqlIyi::Execution::ID", "Std::Time::Time", "Std::Uuid::UUID", "Std::Json::Any"].includes?(name) || T < Enum || decl.annotation(ObjectType) || decl.annotation(InterfaceType) || decl.annotation(UnionType) || decl.annotation(ScalarType) || T.class.has_method?("gql_describe") %}
+      {% elsif input %}
+        {% raise "#{N.keys[0].id}: `#{T}` is an input type, and GraphQL keeps input and output types apart: answer a class of its own" %}
+      {% elsif decl.methods.any? { |m| m.annotation(Field) || (m.args.empty? && decl.instance_vars.any? { |v| v.name.stringify == m.name.stringify && v.annotation(Field) }) } %}
       {% elsif T <= Number || ["Char", "Symbol", "Nil", "Hash", "Tuple", "NamedTuple", "Proc", "Set"].includes?(name) %}
-        {% raise "#{N.keys[0].id}: `#{T}` is not a GraphQL type: use Int32, Int64, Float64, Bool, String, ID, Time, UUID, Any, an enum, an Array of these, or a type you declare with `graphql_scalar`" %}
+        {% raise "#{N.keys[0].id}: `#{T}` is not a GraphQL type: use Int32, Int64, Float64, Bool, String, ID, Time, UUID, Any, an enum, an Array of these, or a type you mark `@[ScalarType]`" %}
+      {% elsif T.module? %}
+        {% raise "#{N.keys[0].id}: `#{T}` is a trait with no `@[InterfaceType]`: add it above the declaration" %}
       {% else %}
-        {% raise "#{N.keys[0].id}: `#{T}` has no `graphql_type`: add `graphql_type` (or `graphql_scalar`, `graphql_union`, `graphql_interface`) to it" %}
+        {% raise "#{N.keys[0].id}: `#{T}` has nothing to expose: mark a getter or method of it `@[Field]` (or mark it `@[ScalarType]`)" %}
       {% end %}
     {% end %}
   end
@@ -689,378 +815,509 @@ pub struct Check
     {% if T.union? && T.nilable? %}
       Check.input(typeof(Coerce.non_nil(nil.as(T))), at)
     {% elsif T.union? %}
-      {% raise "#{N.keys[0].id} is the union `#{T}`, and a GraphQL input has one named type: use a `graphql_input` with `one_of: true`" %}
+      {% raise "#{N.keys[0].id} is the union `#{T}`, and a GraphQL input has one named type: use an `@[InputType(one_of: true)]`" %}
     {% else %}
       {% name = T.name(generic_args: false).stringify %}
-      {% if ["Int32", "Int64", "Float64", "Bool", "String", "GraphqlIyi::Execution::ID", "Std::Time::Time", "Std::Uuid::UUID", "Std::Json::Any", "GraphqlIyi::Wire::UploadFile"].includes?(name) || T < Enum || T.class.has_method?("gql_input") %}
+      {% decl = !T.module? && (sub = T.all_subclasses.find { |x| x.superclass.name == T.name }) ? sub.superclass : T %}
+      {% output = decl.annotation(ObjectType) || decl.annotation(InterfaceType) || decl.annotation(UnionType) %}
+      {% if ["Int32", "Int64", "Float64", "Bool", "String", "GraphqlIyi::Execution::ID", "Std::Time::Time", "Std::Uuid::UUID", "Std::Json::Any", "GraphqlIyi::Wire::UploadFile"].includes?(name) || T < Enum || decl.annotation(InputType) || decl.annotation(DataType) || decl.annotation(ScalarType) || T.class.has_method?("gql_input") %}
       {% elsif name == "GraphqlIyi::Dsl::Page" %}
         {% raise "#{N.keys[0].id}: a `Page` is Relay's arguments only as the parameter `page : Page`: name it `page`" %}
-      {% elsif T <= Number || ["Char", "Symbol", "Nil", "Hash", "Tuple", "NamedTuple", "Proc", "Set"].includes?(name) %}
-        {% raise "#{N.keys[0].id}: `#{T}` is not a GraphQL type: use Int32, Int64, Float64, Bool, String, ID, Time, UUID, Any, UploadFile, an enum, an Array of these, or a type you declare with `graphql_scalar`" %}
+      {% elsif T <= Number || ["Char", "Symbol", "Nil", "Hash", "Tuple", "NamedTuple", "Proc", "Set", "Range", "Regex", "Slice", "Pointer", "StaticArray", "Deque"].includes?(name) || name.starts_with?("Std::") %}
+        {% raise "#{N.keys[0].id}: `#{T}` is not a GraphQL type: use Int32, Int64, Float64, Bool, String, ID, Time, UUID, Any, UploadFile, an enum, an Array of these, or a type you mark `@[ScalarType]`" %}
+      {% elsif output %}
+        {% raise "#{N.keys[0].id}: `#{T}` is an output type, and GraphQL keeps input and output types apart: take a class of its own, whose `initialize` takes the argument's fields" %}
+      {% elsif decl.methods.any? { |m| m.name == "initialize" } %}
+      {% elsif decl.methods.any? { |m| m.annotation(Field) || (m.args.empty? && decl.instance_vars.any? { |v| v.name.stringify == m.name.stringify && v.annotation(Field) }) } %}
+        {% raise "#{N.keys[0].id}: `#{T}` has `@[Field]` members, which make it an object type, and no `initialize`, which an input type is read by: take a class of its own, whose `initialize` takes the argument's fields" %}
       {% else %}
-        {% raise "#{N.keys[0].id}: `#{T}` is not an input type: add `graphql_input` (or `graphql_scalar`) to it" %}
+        {% raise "#{N.keys[0].id}: `#{T}` is not an input type: an input is read by `initialize`, whose arguments are its fields: write one (or mark it `@[ScalarType]`)" %}
       {% end %}
     {% end %}
   end
 end
 
-# A stored field: `field email : String?, description: "..."`. An input's default is the
-# declaration's value, or `default_value:` written as GraphQL where iyi has no literal for it.
-pub macro field(decl, description = nil, deprecated = nil, name = nil, complexity = nil, directives = nil, default_value = nil)
-  @{{ decl.var }} : {{ decl.type }}{% unless decl.value.is_a?(Nop) %} = {{ decl.value }}{% end %}
+# ---- reading annotated types -----------------------------------------------------
+#
+# A name in a declaration means what it means in the file that wrote it, and this file imports
+# neither that file nor what it imports. So a declaration's type or default is written out with
+# `T.as_written(node)`, which looks its names up from `T`, with the imports of that file
+# (SPEC.md II.11). The rest of the library takes a type from `Tag(A)`.
 
-  @[::GraphqlIyi::Dsl::Field(description: {{ description }}, deprecated: {{ deprecated }}, name: {{ name }}, complexity: {{ complexity }}, directives: {{ directives }}, default_value: {{ default_value }}, stored: true{% unless decl.value.is_a?(Nop) %}, default: {{ decl.value }}{% end %})]
-  def {{ decl.var }} : {{ decl.type }}
-    @{{ decl.var }}
+# :nodoc: a type as a value, for `forall` to take.
+pub struct Tag(T)
+  def initialize
   end
 end
 
-# Makes the class a GraphQL object type. `directives:` is SDL text: "@key(fields: \"id\")".
-# `adds:` lists what no field reaches: `graphql_extend` types, and types only an interface
-# leads to. `sdl:` defines directives and the schema's description and directives.
-pub macro graphql_type(name = nil, implements = nil, description = nil, adds = nil, directives = nil, sdl = nil)
-  ::GraphqlIyi::Dsl.graphql_object_for({{ @type.name.split("::").last.id }}, {{ name || @type.name.stringify.split("::").last }}, {{ implements }}, {{ description }}, {{ adds }}, {{ directives }}, {{ sdl }})
+# The GraphQL name of *t*: its annotation's `name:`, or its own.
+pub def name_of(t : T.class) : String forall T
+  {% begin %}
+  {% decl = !T.module? && (sub = T.all_subclasses.find { |x| x.superclass.name == T.name }) ? sub.superclass : T %}
+  {% mark = decl.annotation(ObjectType) || decl.annotation(InterfaceType) || decl.annotation(UnionType) || decl.annotation(InputType) || decl.annotation(ScalarType) || decl.annotation(EnumType) || decl.annotation(DataType) %}
+  {% if mark || !T.class.has_method?("gql_name") %}
+    {{ (mark && mark[:name]) || T.name.stringify.split("::").last }}
+  {% else %}
+    T.gql_name
+  {% end %}
+  {% end %}
 end
 
-# :nodoc: a macro called through its module sees that module as `@type`, so the names are arguments.
-pub macro graphql_object_for(type, name, implements = nil, description = nil, adds = nil, directives = nil, sdl = nil)
-  def self.gql_name : String
-    {{ name }}
-  end
-  impl ::GraphqlIyi::Execution::ObjectType for {{ type }}
-    def gql_type : String
-      {{ name }}
+# ---- a type's definition ----
+
+def define_type(reg : Registry, t : T.class, name : String) : Nil forall T
+  {% begin %}
+  {% decl = !T.module? && (sub = T.all_subclasses.find { |x| x.superclass.name == T.name }) ? sub.superclass : T %}
+  {% object = decl.annotation(ObjectType) || (!(decl.annotation(InterfaceType) || decl.annotation(UnionType) || decl.annotation(ScalarType) || decl.annotation(InputType) || decl.annotation(DataType) || T.class.has_method?("gql_describe")) && decl.methods.any? { |m| m.annotation(Field) || (m.args.empty? && decl.instance_vars.any? { |v| v.name.stringify == m.name.stringify && v.annotation(Field) }) }) %}
+  # A guard the executor would not find is refused, rather than leaving the type open.
+  {% if decl.methods.any? { |m| m.annotation(Authorize) } %}
+    {% raise "#{T}: `@[Authorize]` is on an instance method: write `def self.`" %}
+  {% end %}
+  {% guards = decl.class.methods.select { |m| m.annotation(Authorize) } %}
+  {% if guards.size > 1 %}
+    {% raise "#{T} has #{guards.size} `@[Authorize]` methods: a type has one" %}
+  {% elsif guards.size == 1 && !object %}
+    {% raise "#{T}: `@[Authorize]` guards an object type: write it on each object type" %}
+  {% elsif guards.size == 1 && (guards[0].args.size < 1 || guards[0].args.size > 2) %}
+    {% raise "#{T}.#{guards[0].name}: an `@[Authorize]` method takes the context, and the object as `#{T.name.split("::").last.id}?` if it asks for it" %}
+  {% elsif guards.empty? %}
+    {% for x in decl.ancestors %}{% if x.class.methods.any? { |m| m.annotation(Authorize) } %}
+      {% raise "#{T} is a #{x}, whose `@[Authorize]` does not cover it: write its own" %}
+    {% end %}{% end %}
+  {% end %}
+  {% if object %}
+    {% a = decl.annotation(ObjectType) %}
+    reg.define({{ a && a[:sdl] }})
+    d = reg.open(TypeKind::Object, name, {{ a && a[:description] }})
+    return if d.nil?
+    d.directives = reg.applied({{ a && a[:directives] }})
+    {% faces = [] of Nil %}
+    {% for x in T.ancestors %}{% faces = [x] + faces if x.annotation(InterfaceType) %}{% end %}
+    {% for i in faces %}
+      d.interfaces << describe_as(reg, Tag({{ T.as_written(i) }}).new)
+    {% end %}
+    define_fields(reg, d, T)
+    {% for x in ((a && a[:adds]) || [] of Nil) %}
+      add_type(reg, Tag({{ decl.as_written(x) }}).new)
+    {% end %}
+  {% elsif a = decl.annotation(InterfaceType) %}
+    d = reg.open(TypeKind::Interface, name, {{ a[:description] }})
+    return if d.nil?
+    d.directives = reg.applied({{ a[:directives] }})
+    {% for x in (a[:implements] || [] of Nil) %}
+      d.interfaces << describe_parent(reg, T, Tag({{ decl.as_written(x) }}).new)
+    {% end %}
+    define_fields(reg, d, T)
+    {% for x in (a[:adds] || [] of Nil) %}
+      add_type(reg, Tag({{ decl.as_written(x) }}).new)
+    {% end %}
+  {% elsif a = decl.annotation(UnionType) %}
+    {% unless T <= UnionLike %}
+      {% raise "#{T} is an `@[UnionType]` and has no members' code: add `include GraphqlIyi::Dsl::Union` to it" %}
+    {% end %}
+    d = reg.open(TypeKind::Union, name, {{ a[:description] }})
+    return if d.nil?
+    d.directives = reg.applied({{ a[:directives] }})
+    {% for x in a.args %}
+      d.members << describe_member(reg, T, Tag({{ decl.as_written(x) }}).new)
+    {% end %}
+  {% elsif a = decl.annotation(ScalarType) %}
+    d = reg.open(TypeKind::Scalar, name, {{ a[:description] }})
+    return if d.nil?
+    d.specified_by = {{ a[:specified_by] }}
+    d.directives = reg.applied({{ a[:directives] }})
+    d.check = ->(v : Any) {
+      r = T.parse(v)
+      r.is_a?(GraphQLError) ? r : v
+    }
+  {% elsif T.class.has_method?("gql_describe") %}
+    T.gql_describe(reg)
+  {% else %}
+    {% raise "`#{T}` has nothing to expose: mark a getter or method of it `@[Field]`" %}
+  {% end %}
+  {% end %}
+end
+
+# A type an argument or an input field takes, whose fields are `initialize`'s arguments.
+def define_input(reg : Registry, t : T.class, name : String) : Nil forall T
+  {% begin %}
+  {% decl = !T.module? && (sub = T.all_subclasses.find { |x| x.superclass.name == T.name }) ? sub.superclass : T %}
+  {% if decl.methods.any? { |m| m.annotation(Authorize) } || decl.class.methods.any? { |m| m.annotation(Authorize) } %}
+    {% raise "#{T}: `@[Authorize]` guards an object type, and #{T} is an input type" %}
+  {% end %}
+  {% a = decl.annotation(InputType) %}
+    d = reg.open(TypeKind::InputObject, name, {{ a && a[:description] }})
+    return if d.nil?
+    d.one_of = {{ (a && a[:one_of]) || false }}
+    d.directives = reg.applied({{ a && a[:directives] }})
+    {% short = T.name.stringify.split("::").last %}
+    {% made = false %}
+    {% for m, mi in decl.methods %}{% if m.name == "initialize" && !made %}
+      {% made = true %}
+      {% for p, pi in m.args %}{% unless p.name == "" %}
+        {% raise "#{short.id}.#{p.name} has no type: write one, as in `@#{p.name} : String`" if p.restriction.is_a?(Nop) %}
+        {% extra = p.annotation(Arg) %}
+        of = Tag({{ decl.as_written(p.restriction) }}).new
+        {% if a && a[:one_of] %}
+          check_one_of(of, { {{ short + "." + p.name.stringify }}: 0 })
+        {% end %}
+        check_input(of, { {{ short + "." + p.name.stringify }}: 0 })
+        {% given = !(extra && extra[:default_value]) && !p.default_value.is_a?(Nop) && !(a && a[:one_of] && p.default_value.is_a?(NilLiteral)) %}
+        {% if given %}
+          # Typed, so `role : Role = :admin` is the member.
+          %default{mi, pi} : {{ decl.as_written(p.restriction) }} = {{ decl.as_written(p.default_value) }}
+        {% end %}
+        d.input_fields << InputValueDef.new({{ (extra && extra[:name]) || p.name.stringify.camelcase(lower: true) }}, input_as(reg, of){% if extra && extra[:default_value] %}, reg.literal({{ extra[:default_value] }}){% elsif given %}, reg.value(%default{mi, pi}){% end %}{% if extra %}, description: {{ extra[:description] }}, deprecated: {{ extra[:deprecated] }}, directives: reg.applied({{ extra[:directives] }}){% end %})
+      {% end %}{% end %}
+    {% end %}{% end %}
+    {% raise "#{T} is an input type and has no `initialize`: its arguments are the input's fields, as in `def initialize(@title : String)`" unless made %}
+  {% end %}
+end
+
+def describe_as(reg : Registry, t : Tag(A)) : String forall A
+  reg.describe(A)
+end
+
+def ref_as(reg : Registry, t : Tag(A)) : TypeRef forall A
+  reg.ref(A)
+end
+
+def input_as(reg : Registry, t : Tag(A)) : TypeRef forall A
+  reg.input(A)
+end
+
+def check_input(t : Tag(A), at : N) : Nil forall A, N
+  Check.input(A, at)
+end
+
+def check_output(t : Tag(A), at : N) : Nil forall A, N
+  Check.output(A, at)
+end
+
+def check_one_of(t : Tag(A), at : N) : Nil forall A, N
+  {% unless A.nilable? || A.name(generic_args: false).stringify == "GraphqlIyi::Dsl::Maybe" %}
+    {% raise "#{N.keys[0].id}: every field of a `one_of` input is nullable: write `@#{N.keys[0].id.stringify.split(".").last.id} : #{A}? = nil`" %}
+  {% end %}
+end
+
+def describe_parent(reg : Registry, t : T.class, parent : Tag(A)) : String forall T, A
+  {% raise "#{T}: `#{A}` in `implements:` has no `@[InterfaceType]`: add it to the trait" unless A.annotation(InterfaceType) %}
+  # A trait's supertraits are not its macro ancestors, so ask its implementers.
+  {% raise "#{T} says `implements: [#{A.name.split("::").last.id}]` and does not implement it: write `trait #{T.name.split("::").last.id} : #{A.name.split("::").last.id}`" unless T.includers.all? { |c| c <= A } %}
+  reg.describe(A)
+end
+
+def describe_member(reg : Registry, t : T.class, member : Tag(A)) : String forall T, A
+  {% raise "union #{T}: member `#{A}` is not an object type: mark a getter or method of it `@[Field]`" unless A.annotation(ObjectType) || A <= ObjectLike || (!(A.annotation(InputType) || A.annotation(DataType) || A.annotation(ScalarType)) && A.methods.any? { |m| m.annotation(Field) || (m.args.empty? && A.instance_vars.any? { |v| v.name.stringify == m.name.stringify && v.annotation(Field) }) }) %}
+  reg.describe(A)
+end
+
+# An entry of `adds:`: a type extension, or a type nothing else reaches.
+def add_type(reg : Registry, t : Tag(A)) : Nil forall A
+  {% if A.annotation(TypeExtension) %}
+    {% for m, mi in A.methods %}{% if m.name == "initialize" %}
+      extend_type(reg, A, Tag({{ A.as_written(m.args[0].restriction) }}).new)
+    {% end %}{% end %}
+  {% elsif A.annotation(InputType) || A.annotation(DataType) || (!(A.annotation(ObjectType) || A.annotation(InterfaceType) || A.annotation(UnionType) || A.annotation(ScalarType) || A.class.has_method?("gql_describe")) && A.methods.any? { |m| m.name == "initialize" } && !A.methods.any? { |m| m.annotation(Field) || (m.args.empty? && A.instance_vars.any? { |v| v.name.stringify == m.name.stringify && v.annotation(Field) }) }) %}
+    reg.input(A)
+  {% else %}
+    reg.ref(A)
+  {% end %}
+  nil
+end
+
+def extend_type(reg : Registry, x : X.class, target : Tag(P)) : Nil forall X, P
+  {% if X.methods.any? { |m| m.annotation(Authorize) } || X.class.methods.any? { |m| m.annotation(Authorize) } %}
+    {% raise "#{X}: `@[Authorize]` on a `@[TypeExtension]` guards nothing: `#{P}`'s own guard covers the fields it adds, so write the rule there" %}
+  {% end %}
+  reg.describe(P)
+  on = name_of(P)
+  t = reg.schema.type?(on)
+  own = on + ":" + {{ X.stringify }}
+  return if t.nil? || reg.added.has_key?(own)
+  first = t.fields.size
+  define_fields(reg, t, X)
+  make = ->(v : ObjectLike, call : Call) {
+    resolve(X.new(v.value), call) if v.is_a?(Bound(P))
+    nil
+  }
+  reg.added[own] = make
+  t.fields[first, t.fields.size - first].each { |f| reg.added[on + "." + f.name] = make; nil }
+end
+
+# The `@[Field]` methods and getters, in the order written.
+def define_fields(reg : Registry, d : TypeDef, t : T.class) : Nil forall T
+  {% begin %}
+  {% decl = !T.module? && (sub = T.all_subclasses.find { |x| x.superclass.name == T.name }) ? sub.superclass : T %}
+  {% short = T.name.stringify.split("::").last %}
+  {% for iv in T.instance_vars %}{% if iv.annotation(Field) && !([decl] + T.ancestors).any? { |x| x.methods.any? { |m| m.name.stringify == iv.name.stringify && m.args.empty? } } %}
+    {% raise "#{short.id}.#{iv.name}: `@[Field]` is on an instance variable nothing reads: write `getter #{iv.name} : #{iv.type}`" %}
+  {% end %}{% end %}
+  {% for m, mi in decl.methods %}
+    {% iv = m.args.empty? ? T.instance_vars.find { |x| x.name.stringify == m.name.stringify && x.annotation(Field) } : nil %}
+    {% if ann = m.annotation(Field) || (iv && iv.annotation(Field)) %}
+      {% at = short + "." + m.name.stringify %}
+      {% raise "#{at.id} has no return type: write one, as in `: String`" if !iv && m.return_type.is_a?(Nop) %}
+      args = [] of InputValueDef
+      {% for a, ai in m.args %}{% if a.name == "page" %}
+        args << InputValueDef.new("first", reg.ref(Int32).nullable)
+        args << InputValueDef.new("after", reg.ref(String).nullable)
+        args << InputValueDef.new("last", reg.ref(Int32).nullable)
+        args << InputValueDef.new("before", reg.ref(String).nullable)
+      {% elsif a.name != "ctx" && a.name != "info" %}
+        {% raise "#{at.id}(#{a.name}:) has no type: write one, as in `#{a.name} : String`" if a.restriction.is_a?(Nop) %}
+        {% extra = a.annotation(Arg) %}
+        {% key = (extra && extra[:name]) || a.name.stringify.camelcase(lower: true) %}
+        of = Tag({{ decl.as_written(a.restriction) }}).new
+        check_input(of, { {{ at + "(" + key + ":)" }}: 0 })
+        {% given = !(extra && extra[:default_value]) && !a.default_value.is_a?(Nop) %}
+        {% if given %}
+          %default{mi, ai} : {{ decl.as_written(a.restriction) }} = {{ decl.as_written(a.default_value) }}
+        {% end %}
+        args << InputValueDef.new({{ key }}, input_as(reg, of){% if extra && extra[:default_value] %}, reg.literal({{ extra[:default_value] }}){% elsif given %}, reg.value(%default{mi, ai}){% end %}{% if extra %}, description: {{ extra[:description] }}, deprecated: {{ extra[:deprecated] }}, directives: reg.applied({{ extra[:directives] }}){% end %})
+      {% end %}{% end %}
+      {% if iv %}
+        answer = Tag(typeof(Registry.one(T).@{{ iv.name }})).new
+      {% else %}
+        answer = Tag({{ decl.as_written(m.return_type) }}).new
+      {% end %}
+      check_output(answer, { {{ at }}: 0 })
+      d.fields << FieldDef.new({{ ann[:name] || m.name.stringify.camelcase(lower: true) }}, ref_as(reg, answer), args, {{ ann[:description] }}, {{ ann[:deprecated] }}, complexity: {{ ann[:complexity] }}, directives: reg.applied({{ ann[:directives] }}))
+    {% end %}
+  {% end %}
+  {% end %}
+end
+
+# ---- a value's fields ----
+
+def resolve(v : T, call : Call) : Nil forall T
+  {% begin %}
+  {% decl = !T.module? && (sub = T.all_subclasses.find { |x| x.superclass.name == T.name }) ? sub.superclass : T %}
+  case call.name
+  {% for m, mi in decl.methods %}
+    {% iv = m.args.empty? ? T.instance_vars.find { |x| x.name.stringify == m.name.stringify && x.annotation(Field) } : nil %}
+    {% if ann = m.annotation(Field) || (iv && iv.annotation(Field)) %}
+  when {{ ann[:name] || m.name.stringify.camelcase(lower: true) }}
+      {% if m.args.any? { |a| a.name != "ctx" && a.name != "info" && a.name != "page" } %}
+    given = Coerce.args(call)
+      {% end %}
+      {% for a, ai in m.args %}
+        {% if a.name == "info" %}
+    a{{ mi }}_{{ ai }} = call
+        {% else %}
+          {% if a.name == "ctx" %}
+    a{{ mi }}_{{ ai }} = context_as(Tag({{ decl.as_written(a.restriction) }}).new, call)
+          {% elsif a.name == "page" %}
+    a{{ mi }}_{{ ai }} = Page.from(call.args)
+          {% else %}
+            {% extra = a.annotation(Arg) %}
+            {% key = (extra && extra[:name]) || a.name.stringify.camelcase(lower: true) %}
+            {% if a.default_value.is_a?(Nop) %}
+    a{{ mi }}_{{ ai }} = coerce_as(Tag({{ decl.as_written(a.restriction) }}).new, given[{{ key }}]?)
+            {% else %}
+    if given.has_key?({{ key }})
+      a{{ mi }}_{{ ai }} = coerce_as(Tag({{ decl.as_written(a.restriction) }}).new, given[{{ key }}]?)
+    else
+      %default{mi, ai} : {{ decl.as_written(a.restriction) }} = {{ decl.as_written(a.default_value) }}
+      a{{ mi }}_{{ ai }} = %default{mi, ai}
     end
-    def gql_resolve(call : ::GraphqlIyi::Execution::Call) : Nil
-      \{% begin %}
-      case call.name
-      \{% for m, mi in @type.methods %}
-        \{% if ann = m.annotation(::GraphqlIyi::Dsl::Field) %}
-      when \{{ ann[:name] || m.name.stringify.camelcase(lower: true) }}
-          # The checks come first, so a type GraphQL cannot take is refused by name.
-          \{% at = @type.name.stringify.split("::").last + "." + m.name.stringify %}
-          \{% unless m.return_type.is_a?(Nop) %}
-        ::GraphqlIyi::Dsl::Check.output(\{{ m.return_type }}, { \{{ at }}: 0 })
-          \{% end %}
-          \{% for a in m.args %}\{% unless a.name == "ctx" || a.name == "info" || a.name == "page" || a.restriction.is_a?(Nop) %}
-            \{% extra = a.annotation(::GraphqlIyi::Dsl::Arg) %}
-        ::GraphqlIyi::Dsl::Check.input(\{{ a.restriction }}, { \{{ at + "(" + ((extra && extra[:name]) || a.name.stringify.camelcase(lower: true)) + ":)" }}: 0 })
-          \{% end %}\{% end %}
-          \{% if m.args.any? { |a| a.name != "ctx" && a.name != "info" && a.name != "page" } %}
-        gql_args_ = ::GraphqlIyi::Dsl::Coerce.args(call)
-          \{% end %}
-          \{% for a in m.args %}
-            \{% if a.name == "ctx" %}
-        ctx_ = call.context(\{{ a.restriction }})
-            \{% elsif a.name == "info" %}
-        info_ = call
-            \{% elsif a.name == "page" %}
-        page_ = ::GraphqlIyi::Dsl::Page.from(call.args)
-            \{% elsif a.default_value.is_a?(Nop) %}
-              \{% extra = a.annotation(::GraphqlIyi::Dsl::Arg) %}
-        \{{ a.name }}_ = ::GraphqlIyi::Dsl::Coerce.to(\{{ a.restriction }}, gql_args_[\{{ (extra && extra[:name]) || a.name.stringify.camelcase(lower: true) }}]?)
-            \{% else %}
-              \{% extra = a.annotation(::GraphqlIyi::Dsl::Arg) %}
-              \{% key = (extra && extra[:name]) || a.name.stringify.camelcase(lower: true) %}
-        # Every field's branch shares this method, so each default has a name of its own.
-        gql_default\{{ mi }}_\{{ a.name }}_ : \{{ a.restriction }} = \{{ a.default_value }}
-        \{{ a.name }}_ = gql_args_.has_key?(\{{ key }}) ? ::GraphqlIyi::Dsl::Coerce.to(\{{ a.restriction }}, gql_args_[\{{ key }}]?) : gql_default\{{ mi }}_\{{ a.name }}_
-            \{% end %}
-            \{% if a.name != "info" %}
-        if \{{ a.name }}_.is_a?(::Error)
-          return call.complete(\{{ a.name }}_)
+            {% end %}
+          {% end %}
+    return call.complete(a{{ mi }}_{{ ai }}) if a{{ mi }}_{{ ai }}.is_a?(Error)
+        {% end %}
+      {% end %}
+    call.complete(v.{{ m.name }}({% for a, ai in m.args %}a{{ mi }}_{{ ai }}, {% end %}))
+    {% end %}
+  {% end %}
+  else
+    call.complete(GraphQLError.new("no field " + call.name))
+  end
+  {% end %}
+end
+
+def context_as(t : Tag(A), call : Call) : A | GraphQLError forall A
+  call.context(A)
+end
+
+def coerce_as(t : Tag(A), v : Any?) : A | GraphQLError forall A
+  Coerce.to(A, v)
+end
+
+# An input or a client's data: `initialize`, called with what *v* holds.
+def read(t : T.class, v : Any?) : T | GraphQLError forall T
+  h = v ? v.as_h? : nil
+  return GraphQLError.new("Expected " + name_of(T) + ".", "BAD_USER_INPUT") if h.nil?
+  {% begin %}
+  {% decl = !T.module? && (sub = T.all_subclasses.find { |x| x.superclass.name == T.name }) ? sub.superclass : T %}
+    {% at = nil %}
+    {% for m, mi in decl.methods %}{% at = mi if m.name == "initialize" && !at %}{% end %}
+    {% raise "#{T} has no `initialize`: its arguments are the fields, as in `def initialize(@title : String)`" unless at %}
+    {% args = decl.methods[at].args %}
+    {% for a, ai in args %}{% unless a.name == "" %}
+      {% extra = a.annotation(Arg) %}
+      {% key = (extra && extra[:name]) || a.name.stringify.camelcase(lower: true) %}
+      {% if a.default_value.is_a?(Nop) %}
+        a{{ ai }} = coerce_as(Tag({{ decl.as_written(a.restriction) }}).new, h[{{ key }}]?)
+      {% else %}
+        if h.has_key?({{ key }})
+          a{{ ai }} = coerce_as(Tag({{ decl.as_written(a.restriction) }}).new, h[{{ key }}]?)
+        else
+          %default{ai} : {{ decl.as_written(a.restriction) }} = {{ decl.as_written(a.default_value) }}
+          a{{ ai }} = %default{ai}
         end
-            \{% end %}
-          \{% end %}
-        call.complete(\{{ m.name }}(\{% for a in m.args %}\{{ a.name }}_,\{% end %}))
-        \{% end %}
-      \{% end %}
-      else
-        call.complete(::GraphqlIyi::Wire::GraphQLError.new("no field " + call.name))
+      {% end %}
+      return a{{ ai }} if a{{ ai }}.is_a?(GraphQLError)
+    {% end %}{% end %}
+    T.new({% for a, ai in args %}{% unless a.name == "" %}{{ a.name }}: a{{ ai }}, {% end %}{% end %})
+  {% end %}
+end
+
+# What *t*'s `@[Authorize]` method answers, nil when it has none. *on* is nil when a filter asks
+# about the type.
+pub def access_for(t : T.class, call : Call, on : T?) : Access | GraphQLError | Nil forall T
+  {% begin %}
+  {% decl = !T.module? && (sub = T.all_subclasses.find { |x| x.superclass.name == T.name }) ? sub.superclass : T %}
+  {% for m in decl.class.methods %}{% if m.annotation(Authorize) %}
+    ctx = context_as(Tag({{ decl.as_written(m.args[0].restriction) }}).new, call)
+    return ctx if ctx.is_a?(GraphQLError)
+    return T.{{ m.name }}(ctx{% if m.args.size > 1 %}, on{% end %})
+  {% end %}{% end %}
+  nil
+  {% end %}
+end
+
+# :nodoc: an object of an annotated type, as the executor takes it.
+pub struct Bound(T)
+  getter value : T
+
+  def initialize(@value : T)
+  end
+end
+
+impl ObjectLike for Bound(T) forall T
+  def gql_type : String
+    name_of(T)
+  end
+
+  def gql_resolve(call : Call) : Nil
+    resolve(@value, call)
+  end
+
+  def gql_guard(call : Call) : GraphQLError?
+    a = access_for(T, call, @value)
+    return a if a.is_a?(GraphQLError)
+    a.nil? || a.allows?(call.name) ? nil : GraphQLError.new("Not allowed to read " + call.name + ".", "FORBIDDEN")
+  end
+end
+
+def bound_if(v : V, t : Tag(A)) : ObjectLike? forall V, A
+  v.is_a?(A) ? bound_of(v) : nil
+end
+
+# As the class it is, where that is an annotated subclass.
+def bound_of(v : T) : ObjectLike forall T
+  {% for c in T.all_subclasses %}
+    # A subclass with fields or a guard of its own is its own type, annotated or not.
+    {% a = c.annotation(ObjectType) %}
+    {% for m in c.methods %}
+      {% iv = m.args.empty? ? c.instance_vars.find { |x| x.name.stringify == m.name.stringify && x.annotation(Field) } : nil %}
+      {% a = a || m.annotation(Field) || (iv && iv.annotation(Field)) %}
+    {% end %}
+    {% for m in c.class.methods %}{% a = a || m.annotation(Authorize) %}{% end %}
+    {% if a %}
+    if b = bound_if(v, Tag({{ T.as_written(c) }}).new)
+      return b
+    end
+    {% end %}
+  {% end %}
+  Bound(T).new(v)
+end
+
+# :nodoc: reads annotated values for the executor, which cannot import this module.
+pub struct Reflect
+  def initialize
+  end
+
+  def self.root(v : T) : ObjectLike forall T
+    {% if T <= ObjectLike %} v {% else %} Bound(T).new(v) {% end %}
+  end
+end
+
+impl Binder for Reflect
+  def bind(v : T) : ObjectLike | Any | GraphQLError forall T
+    {% begin %}
+    {% decl = !T.module? && (sub = T.all_subclasses.find { |x| x.superclass.name == T.name }) ? sub.superclass : T %}
+    # A trait value that may be nil is the union of its implementers once nil is off,
+    # so bind it as the trait, or the base class, they share.
+    {% if T.union? %}
+      {% one = T.union_types.first %}
+      {% face = one.ancestors.find { |x| (x.annotation(InterfaceType) || x.annotation(ObjectType) || x.methods.any? { |m| m.annotation(Field) }) && T.union_types.all? { |u| u <= x } } %}
+      {% raise "`#{T}` has no one GraphQL type: answer a trait with `@[InterfaceType]`, or an `@[UnionType]`" unless face %}
+      bind(v.as({{ one.as_written(face) }}))
+    {% elsif decl.annotation(ScalarType) %}
+      v.serialize
+    {% elsif T.annotation(InterfaceType) %}
+      return v if v.is_a?(ObjectLike)
+      {% for c in T.includers %}
+        {% a = c.annotation(ObjectType) %}
+        {% for m in c.methods %}
+          {% iv = m.args.empty? ? c.instance_vars.find { |x| x.name.stringify == m.name.stringify && x.annotation(Field) } : nil %}
+          {% a = a || m.annotation(Field) || (iv && iv.annotation(Field)) %}
+        {% end %}
+        {% if a %}
+        if b = bound_if(v, Tag({{ T.as_written(c) }}).new)
+          return b
+        end
+        {% end %}
+      {% end %}
+      GraphQLError.new("A {{ T.name.split("::").last.id }} that is no object type.", "INTERNAL_SERVER_ERROR")
+    {% elsif decl.annotation(ObjectType) || decl.methods.any? { |m| m.annotation(Field) || (m.args.empty? && decl.instance_vars.any? { |x| x.name.stringify == m.name.stringify && x.annotation(Field) }) } %}
+      bound_of(v)
+    {% else %}
+      # A subclass with no fields of its own is answered as its parent. A call is typed by
+      # what it returns, so `def x : Base` returning `Sub.new` brings a `Sub` here.
+      {% parent = T.ancestors.find { |x| !x.module? && (x.annotation(ObjectType) || x.methods.any? { |m| m.annotation(Field) || (m.args.empty? && x.instance_vars.any? { |iv| iv.name.stringify == m.name.stringify && iv.annotation(Field) }) }) } %}
+      {% raise "`#{T}` has nothing to expose: mark a getter or method of it `@[Field]`" unless parent %}
+      bind(v.as({{ T.as_written(parent) }}))
+    {% end %}
+    {% end %}
+  end
+
+  def member(v : T) : String forall T
+    Names.enum_output(v)
+  end
+end
+
+# The code of an `@[UnionType(User, Post)]`: `value`, and `new` from any member.
+#
+#     @[UnionType(User, Post)]
+#     struct SearchResult
+#       include GraphqlIyi::Dsl::Union
+#     end
+module Union
+  macro included
+    {% raise "#{@type} includes `GraphqlIyi::Dsl::Union` and names no members: add `@[UnionType(User, Post)]` above it" unless @type.annotation(::GraphqlIyi::Dsl::UnionType) %}
+    {% members = @type.annotation(::GraphqlIyi::Dsl::UnionType).args %}
+    getter value : {{ members.join(" | ").id }}
+
+    def initialize(@value : {{ members.join(" | ").id }})
+    end
+
+    impl ::GraphqlIyi::Execution::UnionLike for {{ @type.name.split("::").last.id }}
+      def gql_value : ::GraphqlIyi::Execution::ObjectLike
+        v = @value
+        case v
+        {% for m in members %}
+        when {{ m }} then ::GraphqlIyi::Dsl::Bound({{ m }}).new(v)
+        {% end %}
+        else raise("unreachable")
+        end
       end
-      \{% end %}
     end
   end
-  def self.gql_describe(reg : ::GraphqlIyi::Dsl::Registry) : Nil
-    \{% for iv in @type.instance_vars %}\{% if iv.annotation(::GraphqlIyi::Dsl::Field) %}
-      \{% raise "#{@type}.#{iv.name}: `@[Field]` on a getter marks the instance variable, not a method: write `field #{iv.name} : #{iv.type}`" %}
-    \{% end %}\{% end %}
-    reg.define({{ sdl }})
-    t = reg.open(::GraphqlIyi::Ast::TypeKind::Object, gql_name, {{ description }})
-    return if t.nil?
-    t.directives = reg.applied({{ directives }})
-    {% if implements %}
-      {% for i in implements %}
-        \{% unless {{ i }}.class.has_method?("gql_describe") %}
-          \{% raise "#{@type}: `{{ i }}` in `implements:` has no `graphql_interface`: add it to the trait" %}
-        \{% end %}
-        \{% unless @type <= {{ i }} %}
-          \{% raise "#{@type} says `implements: [{{ i }}]` and does not implement it: add `impl {{ i }} for #{@type.name.split("::").last.id}`" %}
-        \{% end %}
-        t.interfaces << reg.describe({{ i }})
-      {% end %}
-    {% end %}
-    gql_fields(reg, t)
-    \{% if @type.class.has_method?("gql_reach") %}
-      gql_reach(reg)
-    \{% end %}
-    {% if adds %}
-      {% for a in adds %}
-        \{% if {{ a }}.class.has_method?("gql_add") %}
-          {{ a }}.gql_add(reg)
-        \{% else %}
-          reg.ref({{ a }})
-        \{% end %}
-      {% end %}
-    {% end %}
-  end
-  ::GraphqlIyi::Dsl.graphql_fields
-end
-
-# Fields this module gives a type it imports, which `import`'s DAG keeps from naming us:
-# `class PostAuthor; graphql_extend Post; @[Field] def author : User; ...` and `adds: [PostAuthor]`
-# on any described type. `on` is the Post.
-pub macro graphql_extend(target)
-  getter on : {{ target }}
-  def initialize(@on : {{ target }})
-  end
-  ::GraphqlIyi::Dsl.graphql_object_for({{ @type.name.split("::").last.id }}, {{ @type.name.stringify.split("::").last }})
-  def self.gql_add(reg : ::GraphqlIyi::Dsl::Registry) : Nil
-    reg.describe({{ target }})
-    t = reg.schema.type?({{ target }}.gql_name)
-    return if t.nil? || reg.added.has_key?({{ target }}.gql_name + ":" + gql_name)
-    first = t.fields.size
-    gql_fields(reg, t)
-    make = ->(v : ::GraphqlIyi::Execution::ObjectType, call : ::GraphqlIyi::Execution::Call) {
-      if v.is_a?({{ target }})
-        new(v).gql_resolve(call)
-      end
-      nil
-    }
-    reg.added[{{ target }}.gql_name + ":" + gql_name] = make
-    t.fields[first, t.fields.size - first].each { |f| reg.added[{{ target }}.gql_name + "." + f.name] = make }
-  end
-end
-
-# :nodoc: shared by types and interfaces
-pub macro graphql_fields
-  def self.gql_fields(reg : ::GraphqlIyi::Dsl::Registry, t : ::GraphqlIyi::Schema::TypeDef) : Nil
-    \{% for m in @type.methods %}
-      \{% if ann = m.annotation(::GraphqlIyi::Dsl::Field) %}
-        \{% at = @type.name.stringify.split("::").last + "." + m.name.stringify %}
-        \{% if m.return_type.is_a?(Nop) %}
-          \{% raise "#{at.id} has no return type: write one, as in `: String`" %}
-        \{% end %}
-        ::GraphqlIyi::Dsl::Check.output(\{{ m.return_type }}, { \{{ at }}: 0 })
-        \{% for a in m.args %}\{% unless a.name == "ctx" || a.name == "info" || a.name == "page" %}
-          \{% if a.restriction.is_a?(Nop) %}
-            \{% raise "#{at.id}(#{a.name}:) has no type: write one, as in `#{a.name} : String`" %}
-          \{% end %}
-          \{% extra = a.annotation(::GraphqlIyi::Dsl::Arg) %}
-        ::GraphqlIyi::Dsl::Check.input(\{{ a.restriction }}, { \{{ at + "(" + ((extra && extra[:name]) || a.name.stringify.camelcase(lower: true)) + ":)" }}: 0 })
-        \{% end %}\{% end %}
-        args = [] of ::GraphqlIyi::Schema::InputValueDef
-        \{% for a in m.args %}\{% if a.name == "page" %}
-          args << ::GraphqlIyi::Schema::InputValueDef.new("first", reg.ref(::Int32).nullable)
-          args << ::GraphqlIyi::Schema::InputValueDef.new("after", reg.ref(::String).nullable)
-          args << ::GraphqlIyi::Schema::InputValueDef.new("last", reg.ref(::Int32).nullable)
-          args << ::GraphqlIyi::Schema::InputValueDef.new("before", reg.ref(::String).nullable)
-        \{% elsif a.name != "ctx" && a.name != "info" %}
-          \{% extra = a.annotation(::GraphqlIyi::Dsl::Arg) %}
-          args << ::GraphqlIyi::Schema::InputValueDef.new(\{{ (extra && extra[:name]) || a.name.stringify.camelcase(lower: true) }}, reg.ref(\{{ a.restriction }})\{% if extra && extra[:default_value] %}, reg.literal(\{{ extra[:default_value] }})\{% elsif !a.default_value.is_a?(Nop) %}, reg.value(\{{ a.default_value }})\{% end %}\{% if extra %}, description: \{{ extra[:description] }}, deprecated: \{{ extra[:deprecated] }}, directives: reg.applied(\{{ extra[:directives] }})\{% end %})
-        \{% end %}\{% end %}
-        t.fields << ::GraphqlIyi::Schema::FieldDef.new(\{{ ann[:name] || m.name.stringify.camelcase(lower: true) }}, reg.ref(\{{ m.return_type }}), args, \{{ ann[:description] }}, \{{ ann[:deprecated] }}, complexity: \{{ ann[:complexity] }}, directives: reg.applied(\{{ ann[:directives] }}))
-      \{% end %}
-    \{% end %}
-  end
-end
-
-# Makes the trait a GraphQL interface. The trait needs the supertrait `ObjectType`.
-pub macro graphql_interface(name = nil, description = nil, implements = nil, directives = nil, adds = nil)
-  def self.gql_name : String
-    {{ name || @type.name.stringify.split("::").last }}
-  end
-  def self.gql_describe(reg : ::GraphqlIyi::Dsl::Registry) : Nil
-    t = reg.open(::GraphqlIyi::Ast::TypeKind::Interface, gql_name, {{ description }})
-    return if t.nil?
-    t.directives = reg.applied({{ directives }})
-    {% if implements %}
-      {% for i in implements %}
-        \{% unless {{ i }}.class.has_method?("gql_describe") %}
-          \{% raise "#{@type}: `{{ i }}` in `implements:` has no `graphql_interface`: add it to the trait" %}
-        \{% end %}
-        # A trait's supertraits are not its macro ancestors, so ask its implementers.
-        \{% unless @type.includers.all? { |c| c <= {{ i }} } %}
-          \{% raise "#{@type} says `implements: [{{ i }}]` and does not implement it: write `trait #{@type.name.split("::").last.id} : {{ i }}`" %}
-        \{% end %}
-        t.interfaces << reg.describe({{ i }})
-      {% end %}
-    {% end %}
-    gql_fields(reg, t)
-    {% if adds %}
-      {% for a in adds %}
-        \{% if {{ a }}.class.has_method?("gql_add") %}
-          {{ a }}.gql_add(reg)
-        \{% else %}
-          reg.ref({{ a }})
-        \{% end %}
-      {% end %}
-    {% end %}
-  end
-  ::GraphqlIyi::Dsl.graphql_fields
-end
-
-# Makes the struct a GraphQL union of object types: `graphql_union User, Post`.
-pub macro graphql_union(*members, name = nil, description = nil, directives = nil)
-  getter value : {{ members.join(" | ").id }}
-  def initialize(@value : {{ members.join(" | ").id }})
-  end
-  def self.gql_name : String
-    {{ name || @type.name.stringify.split("::").last }}
-  end
-  impl ::GraphqlIyi::Execution::UnionType for {{ @type.name.split("::").last.id }}
-    def gql_value : ::GraphqlIyi::Execution::ObjectType
-      value
-    end
-  end
-  def self.gql_describe(reg : ::GraphqlIyi::Dsl::Registry) : Nil
-    t = reg.open(::GraphqlIyi::Ast::TypeKind::Union, gql_name, {{ description }})
-    return if t.nil?
-    t.directives = reg.applied({{ directives }})
-    {% for m in members %}
-      \{% unless {{ m }}.class.has_method?("gql_describe") && {{ m }} <= ::GraphqlIyi::Execution::ObjectType %}
-        \{% raise "union #{@type}: member `{{ m }}` is not an object type: add `graphql_type` to it" %}
-      \{% end %}
-      t.members << reg.describe({{ m }})
-    {% end %}
-  end
-end
-
-# :nodoc:
-pub macro graphql_values_for(type, name)
-  def self.gql_name : String
-    {{ name }}
-  end
-  def initialize(*, gql_values : V) forall V
-    \{% begin %}
-    \{% i = 0 %}
-    \{% for m in @type.methods %}\{% if m.annotation(::GraphqlIyi::Dsl::Field) %}
-      @\{{ m.name }} = gql_values[\{{ i }}]
-      \{% i = i + 1 %}
-    \{% end %}\{% end %}
-    \{% end %}
-  end
-  def self.gql_input(v : ::Std::Json::Any?) : {{ type }} | ::GraphqlIyi::Wire::GraphQLError
-    h = v ? v.as_h? : nil
-    return ::GraphqlIyi::Wire::GraphQLError.new("Expected " + gql_name + ".", "BAD_USER_INPUT") if h.nil?
-    \{% for m in @type.methods %}\{% if ann = m.annotation(::GraphqlIyi::Dsl::Field) %}
-      \{% key = ann[:name] || m.name.stringify.camelcase(lower: true) %}
-      ::GraphqlIyi::Dsl::Check.input(\{{ m.return_type }}, { \{{ @type.name.stringify.split("::").last + "." + m.name.stringify }}: 0 })
-      \{% if ann.named_args.keys.any? { |k| k.stringify == "default" } %}
-        \{{ m.name }}_default_ : \{{ m.return_type }} = \{{ ann[:default] }}
-        \{{ m.name }}_ = h.has_key?(\{{ key }}) ? ::GraphqlIyi::Dsl::Coerce.to(\{{ m.return_type }}, h[\{{ key }}]?) : \{{ m.name }}_default_
-      \{% else %}
-        \{{ m.name }}_ = ::GraphqlIyi::Dsl::Coerce.to(\{{ m.return_type }}, h[\{{ key }}]?)
-      \{% end %}
-      if \{{ m.name }}_.is_a?(::GraphqlIyi::Wire::GraphQLError)
-        return \{{ m.name }}_
-      end
-    \{% end %}\{% end %}
-    \{% begin %}
-    new(gql_values: { \{% for m in @type.methods %}\{% if m.annotation(::GraphqlIyi::Dsl::Field) %}\{{ m.name }}_,\{% end %}\{% end %} })
-    \{% end %}
-  end
-  impl ::GraphqlIyi::Dsl::Encodes for {{ type }}
-  def gql_encode : ::Std::Json::Any
-    h = {} of String => ::Std::Json::Any
-    \{% for m in @type.methods %}\{% if ann = m.annotation(::GraphqlIyi::Dsl::Field) %}
-      h[\{{ ann[:name] || m.name.stringify.camelcase(lower: true) }}] = ::GraphqlIyi::Dsl::Encode.from(\{{ m.name }}) if ::GraphqlIyi::Dsl::Encode.given?(\{{ m.name }})
-    \{% end %}\{% end %}
-    ::Std::Json::Any.new(h)
-  end
-  end
-end
-
-# Makes the class an input object; `one_of: true` takes exactly one of its fields.
-pub macro graphql_input(name = nil, description = nil, one_of = false, directives = nil)
-  ::GraphqlIyi::Dsl.graphql_values_for({{ @type.name.split("::").last.id }}, {{ name || @type.name.stringify.split("::").last }})
-  def self.gql_describe(reg : ::GraphqlIyi::Dsl::Registry) : Nil
-    \{% for iv in @type.instance_vars %}\{% if iv.annotation(::GraphqlIyi::Dsl::Field) %}
-      \{% raise "#{@type}.#{iv.name}: `@[Field]` on a getter marks the instance variable, not a method: write `field #{iv.name} : #{iv.type}`" %}
-    \{% end %}\{% end %}
-    t = reg.open(::GraphqlIyi::Ast::TypeKind::InputObject, gql_name, {{ description }})
-    return if t.nil?
-    t.one_of = {{ one_of }}
-    t.directives = reg.applied({{ directives }})
-    \{% for m in @type.methods %}\{% if ann = m.annotation(::GraphqlIyi::Dsl::Field) %}
-      \{% at = @type.name.stringify.split("::").last + "." + m.name.stringify %}
-      {% if one_of %}
-        \{% r = m.return_type.resolve %}
-        \{% unless r.nilable? || r.name(generic_args: false).stringify == "GraphqlIyi::Dsl::Maybe" %}
-          \{% raise "#{at.id}: every field of a `one_of` input is nullable: write `field #{m.name} : #{m.return_type}?`" %}
-        \{% end %}
-      {% end %}
-      ::GraphqlIyi::Dsl::Check.input(\{{ m.return_type }}, { \{{ at }}: 0 })
-      t.input_fields << ::GraphqlIyi::Schema::InputValueDef.new(\{{ ann[:name] || m.name.stringify.camelcase(lower: true) }}, reg.ref(\{{ m.return_type }})\{% if ann[:default_value] %}, reg.literal(\{{ ann[:default_value] }})\{% elsif ann.named_args.keys.any? { |k| k.stringify == "default" } %}, reg.value(\{{ ann[:default] }})\{% end %}, description: \{{ ann[:description] }}, deprecated: \{{ ann[:deprecated] }}, directives: reg.applied(\{{ ann[:directives] }}))
-    \{% end %}\{% end %}
-  end
-end
-
-# The type writes `def self.parse(v : Any) : T | GraphQLError` and `def serialize : Any | GraphQLError`.
-pub macro graphql_scalar(name = nil, description = nil, specified_by = nil, directives = nil)
-  def self.gql_name : String
-    {{ name || @type.name.stringify.split("::").last }}
-  end
-  impl ::GraphqlIyi::Execution::ScalarType for {{ @type.name.split("::").last.id }}
-    def gql_output : ::Std::Json::Any | ::GraphqlIyi::Wire::GraphQLError
-      serialize
-    end
-  end
-  def self.gql_input(v : ::Std::Json::Any?) : {{ @type.name.split("::").last.id }} | ::GraphqlIyi::Wire::GraphQLError
-    v.nil? ? ::GraphqlIyi::Wire::GraphQLError.new("Expected " + gql_name + ".", "BAD_USER_INPUT") : parse(v)
-  end
-  def self.gql_describe(reg : ::GraphqlIyi::Dsl::Registry) : Nil
-    t = reg.open(::GraphqlIyi::Ast::TypeKind::Scalar, gql_name, {{ description }})
-    return if t.nil?
-    t.specified_by = {{ specified_by }}
-    t.directives = reg.applied({{ directives }})
-    t.check = ->(v : ::Std::Json::Any) {
-      r = parse(v)
-      r.is_a?(::GraphqlIyi::Wire::GraphQLError) ? r : v
-    }
-  end
-end
-
-# `authorize AppCtx do |ctx, user| ... end` answers an Access. The second block argument, when
-# taken, is the object, or nil when a filter asks about the type.
-pub macro authorize(context, &block)
-  def self.gql_access({{ block.args[0] }} : {{ context }}, {{ block.args.size > 1 ? block.args[1] : "gql_object".id }} : {{ @type.name.split("::").last.id }}?) : ::GraphqlIyi::Dsl::Access
-    {{ block.body }}
-  end
-  def self.gql_access_for(call : ::GraphqlIyi::Execution::Call, on : {{ @type.name.split("::").last.id }}?) : ::GraphqlIyi::Dsl::Access | ::GraphqlIyi::Wire::GraphQLError
-    c = call.context({{ context }})
-    c.is_a?(::GraphqlIyi::Wire::GraphQLError) ? c : gql_access(c, on)
-  end
-  impl ::GraphqlIyi::Execution::Guarded for {{ @type.name.split("::").last.id }}
-    def gql_guard(call : ::GraphqlIyi::Execution::Call) : ::GraphqlIyi::Wire::GraphQLError?
-      a = {{ @type.name.split("::").last.id }}.gql_access_for(call, self)
-      return a if a.is_a?(::GraphqlIyi::Wire::GraphQLError)
-      a.allows?(call.name) ? nil : ::GraphqlIyi::Wire::GraphQLError.new("Not allowed to read " + call.name + ".", "FORBIDDEN")
-    end
-  end
-end
-
-# What codegen's structs use: `field`s read from a response, or written into variables.
-pub macro graphql_data
-  ::GraphqlIyi::Dsl.graphql_values_for({{ @type.name.split("::").last.id }}, {{ @type.name.stringify.split("::").last }})
 end
 
 # ---- iyi values to variables ----
-
-# What `graphql_input` and `graphql_data` implement: the value as JSON.
-pub trait Encodes
-  abstract def gql_encode : Any
-end
 
 # Turns iyi values back into JSON, for a client's variables.
 pub struct Encode
@@ -1121,11 +1378,24 @@ pub struct Encode
     Encode.from(v.value)
   end
 
-  def self.from(v : Encodes) : Any
-    v.gql_encode
+  # An `@[InputType]`, `@[DataType]` or `@[ScalarType]`.
+  def self.from(v : T) : Any forall T
+    {% if T.annotation(ScalarType) %}
+      o = v.serialize
+      o.is_a?(Any) ? o : Any.new(nil)
+    {% elsif T.nilable? %}
+      v.nil? ? Any.new(nil) : Encode.from(v)
+    {% else %}
+      h = {} of String => Any
+      {% for a in T.methods.find { |m| m.name == "initialize" }.args.reject { |a| a.name == "" } %}
+        {% extra = a.annotation(Arg) %}
+        h[{{ (extra && extra[:name]) || a.name.stringify.camelcase(lower: true) }}] = Encode.from(v.@{{ a.name }}) if Encode.given?(v.@{{ a.name }})
+      {% end %}
+      Any.new(h)
+    {% end %}
   end
 
-  def self.from(v : ScalarType) : Any
+  def self.from(v : ScalarLike) : Any
     o = v.gql_output
     o.is_a?(Any) ? o : Any.new(nil)
   end

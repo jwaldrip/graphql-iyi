@@ -11,8 +11,8 @@ import http/explorer
 import http/options::{HTTPOptions}
 import wire::{NoContext}
 
+@[ObjectType]
 class Query
-  graphql_type
   @[Field]
   def hello : String
     "hello"

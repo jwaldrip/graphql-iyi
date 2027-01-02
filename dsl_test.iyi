@@ -7,41 +7,47 @@ import std/json::{JSON, Any}
 import std/time::{Time}
 import std/uuid::{UUID}
 import std/list::{List}
-import execution::{ID, Values}
+import execution::{ID}
 import wire::{GraphQLError, UploadFile, Request, Payload, stream}
 
-@[Values(name: "Colour", description: "Paint", names: {"Red" => "CRIMSON"}, descriptions: {"Green" => "Leaves"}, deprecated: {"Blue" => "Gone"})]
+@[EnumType(name: "Colour", description: "Paint", names: {"Red" => "CRIMSON"}, descriptions: {"Green" => "Leaves"}, deprecated: {"Blue" => "Gone"})]
 enum Color
   Red
   Green
   Blue
 end
 
-@[Values(open: true)]
+@[EnumType(open: true)]
 enum Status
   Live
   Unknown
 end
 
+@[InputType]
 class Attach
-  graphql_input
-  field file : UploadFile
-  field note : String = "none", directives: "@note"
+  getter file : UploadFile
+  getter note : String
+
+  def initialize(@file : UploadFile, @[Arg(directives: "@note")] @note : String = "none")
+  end
 end
 
+@[InputType]
 class Stamp
-  graphql_input
-  field at : Time?
-  field id : UUID?
-  field big : Int64 = 7
-  field ratio : Float64 = 2
-  field tags : Array(String) = ["a"]
+  getter at : Time?
+  getter id : UUID?
+  getter big : Int64
+  getter ratio : Float64
+  getter tags : Array(String)
+
+  def initialize(@at : Time?, @id : UUID?, @big : Int64 = 7, @ratio : Float64 = 2, @tags : Array(String) = ["a"])
+  end
 end
 
+@[ObjectType(directives: "@key(fields: \"hi\")", description: "The root", sdl: "directive @key(fields: String!) on OBJECT  directive @spy on ARGUMENT_DEFINITION  directive @note on INPUT_FIELD_DEFINITION")]
 class Query
-  graphql_type directives: "@key(fields: \"hi\")", description: "The root", sdl: "directive @key(fields: String!) on OBJECT  directive @spy on ARGUMENT_DEFINITION  directive @note on INPUT_FIELD_DEFINITION"
-
-  field stamps : Int64 = 9223372036854775807_i64
+  @[Field]
+  getter stamps : Int64 = 9223372036854775807_i64
 
   def initialize
   end
@@ -237,59 +243,69 @@ test "directives on types, arguments and input fields reach the schema" do
   assert_eq true, s.directives.has_key?("semanticNonNull")
 end
 
+@[ObjectType(name: "Same")]
 class Twin
-  graphql_type "Same"
-  field a : Int32 = 1
+  @[Field]
+  getter a : Int32 = 1
 
   def initialize
   end
 end
 
+@[ObjectType(name: "Same")]
 class Other
-  graphql_type "Same"
-  field b : Int32 = 1
+  @[Field]
+  getter b : Int32 = 1
 
   def initialize
   end
 end
 
+@[ObjectType]
 class Clash
-  graphql_type
-  field one : Twin
-  field two : Other
+  @[Field]
+  getter one : Twin
+
+  @[Field]
+  getter two : Other
 
   def initialize(@one : Twin = Twin.new, @two : Other = Other.new)
   end
 end
 
+@[ObjectType(name: "String")]
 class Builtin
-  graphql_type "String"
-  field a : Int32 = 1
+  @[Field]
+  getter a : Int32 = 1
 
   def initialize
   end
 end
 
+@[ObjectType]
 class UsesBuiltin
-  graphql_type
-  field a : Builtin
+  @[Field]
+  getter a : Builtin
 
   def initialize(@a : Builtin = Builtin.new)
   end
 end
 
+@[DataType]
 class Row
-  graphql_data
-  field big : Int64
-  field at : Time
-  field id : UUID
-  field tags : List(String)
-  field status : Status
+  getter big : Int64
+  getter at : Time
+  getter id : UUID
+  getter tags : List(String)
+  getter status : Status
+
+  def initialize(@big : Int64, @at : Time, @id : UUID, @tags : List(String), @status : Status)
+  end
 end
 
 test "a client's data reads the new scalars and writes them back" do
   text = %({"big":"9007199254740993","at":"2024-01-01T00:00:00.500Z","id":"0f8fad5b-d9cb-469f-a165-70867728950e","tags":["a"],"status":"LIVE"})
-  row = Row.gql_input(JSON.parse(text))
+  row = Coerce.to(Row, JSON.parse(text))
   assert_eq false, row.is_a?(GraphQLError)
   if row.is_a?(Row)
     assert_eq 9007199254740993_i64, row.big
@@ -307,9 +323,8 @@ test "two types with one name stop the build" do
 end
 
 # Every field's branch is in one resolver method.
+@[ObjectType]
 class Paged
-  graphql_type
-
   def initialize
   end
 
