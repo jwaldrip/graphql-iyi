@@ -1069,8 +1069,7 @@ def define_fields(reg : Registry, d : TypeDef, t : T.class) : Nil forall T
         {% extra = a.annotation(Arg) %}
         {% key = (extra && extra[:name]) || a.name.stringify.camelcase(lower: true) %}
         of = Tag({{ decl.as_written(a.restriction) }}).new
-        # No `:` in the key: 0.23's `.id` of a named tuple's key stops at one.
-        check_input(of, { {{ at + "(" + key + ")" }}: 0 })
+        check_input(of, { {{ at + "(" + key + ":)" }}: 0 })
         {% given = !(extra && extra[:default_value]) && !a.default_value.is_a?(Nop) %}
         {% if given %}
           %default{mi, ai} : {{ decl.as_written(a.restriction) }} = {{ decl.as_written(a.default_value) }}

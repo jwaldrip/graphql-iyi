@@ -13,7 +13,6 @@ The macros that declared a schema are gone, with no compatibility layer. A schem
 - The one `include` left is `GraphqlIyi::Dsl::Union`, on a union's struct.
 - A guard that would not run is a compile error: on an instance method, on a parent class or a trait, on a `@[TypeExtension]`, or a second one on the same type.
 - A field that answers a trait value that may be nil no longer overflows the stack.
-- A compile error about an argument names it `Query.find(by)`. It was `Query.find(by:)`.
 - `gqlgen` writes the new syntax. Generate your clients and stubs again.
 - A database package reads a row with `record_of(User, values)`, which calls the type's `initialize`.
 

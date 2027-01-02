@@ -1,1 +1,1 @@
-Query.find(user): `Probes::Bad::ObjectArgument::User` has `@[Field]` members, which make it an object type, and no `initialize`, which an input type is read by: take a class of its own, whose `initialize` takes the argument's fields
+Query.find(user:): `Probes::Bad::ObjectArgument::User` has `@[Field]` members, which make it an object type, and no `initialize`, which an input type is read by: take a class of its own, whose `initialize` takes the argument's fields
